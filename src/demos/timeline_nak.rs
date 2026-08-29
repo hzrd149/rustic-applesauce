@@ -1,6 +1,6 @@
 use futures_util::StreamExt;
 use nostr_streams::{
-  AsyncEventStoreWrite, AsyncStore, Event, EventMemory, Filter, MultiplexSocket, NakConfig, Relay,
+  AsyncEventStoreWrite, AsyncStore, Event, EventMemory, Filter, Multiplex, NakConfig, Relay,
   ReqEvent, StoreInsertOutcome, SyncStore, TimelineOptions, nak_socket, timeline,
 };
 use std::num::NonZeroUsize;
@@ -42,7 +42,7 @@ pub async fn run(url: Option<String>) {
 
   let (socket, driver) = nak_socket(url, NakConfig::default());
   let driver = tokio::spawn(driver);
-  let relay = Relay::new(MultiplexSocket::new(socket));
+  let relay = Relay::new(Multiplex::new(socket));
   let request = relay.request(vec![filter]);
   futures_util::pin_mut!(request);
 

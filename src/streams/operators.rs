@@ -1,0 +1,488 @@
+//! Stream operators — the transformations rxjs gives you as pipeable operators.
+//!
+//! `futures_util::StreamExt` already covers the pointwise ones: `map`, `filter`,
+//! `take_while`, `scan`, `chain`, `fold`. What it does not cover is the family
+//! that depends on *time* and on values from more than one source. Those are
+//! here, as free functions taking their sources by value.
+//!
+//! Two of them ([`share`] and [`share_replay`]) return a driver alongside their
+//! result. That is the cold/hot distinction made concrete: rxjs `share()` is
+//! free because an `Observable` is a cold factory the operator can subscribe to
+//! itself. A Rust `Stream` is inert and single-consumer, so turning one into a
+//! shared source means *someone* has to poll it — and this crate never decides
+//! that for you.
+
+use super::{BoxStream, Driver, Multicast, Replay, StreamError};
+use async_stream::stream;
+use futures_util::{Stream, StreamExt, pin_mut, stream::iter};
+use std::pin::Pin;
+
+/// Emits `value`, then everything `source` emits.
+///
+/// rxjs `startWith`.
+pub fn start_with<S>(source: S, value: S::Item) -> impl Stream<Item = S::Item>
+where
+  S: Stream,
+{
+  iter(std::iter::once(value)).chain(source)
+}
+
+/// Drops any value equal to the one immediately before it.
+///
+/// rxjs `distinctUntilChanged`. Note this only suppresses *consecutive*
+/// duplicates; a value that reappears after a different one is emitted again.
+pub fn distinct_until_changed<S>(source: S) -> impl Stream<Item = S::Item>
+where
+  S: Stream,
+  S::Item: Clone + PartialEq,
+{
+  stream! {
+    pin_mut!(source);
+    let mut previous: Option<S::Item> = None;
+    while let Some(value) = source.next().await {
+      if previous.as_ref() == Some(&value) {
+        continue;
+      }
+      previous = Some(value.clone());
+      yield value;
+    }
+  }
+}
+
+/// Pairs the newest value from each source, emitting whenever either advances.
+///
+/// rxjs `combineLatest`. Nothing is emitted until *both* sources have produced
+/// a value; after that every advance on either side emits a fresh pair. The
+/// result completes once both sources have.
+pub fn combine_latest<A, B>(left: A, right: B) -> impl Stream<Item = (A::Item, B::Item)>
+where
+  A: Stream,
+  A::Item: Clone,
+  B: Stream,
+  B::Item: Clone,
+{
+  stream! {
+    pin_mut!(left);
+    pin_mut!(right);
+    let (mut newest_left, mut newest_right) = (None, None);
+    let (mut left_done, mut right_done) = (false, false);
+
+    loop {
+      let advanced = tokio::select! {
+        value = left.next(), if !left_done => match value {
+          Some(value) => { newest_left = Some(value); true }
+          None => { left_done = true; false }
+        },
+        value = right.next(), if !right_done => match value {
+          Some(value) => { newest_right = Some(value); true }
+          None => { right_done = true; false }
+        },
+        else => break,
+      };
+
+      if !advanced {
+        continue;
+      }
+      if let (Some(left), Some(right)) = (&newest_left, &newest_right) {
+        yield (left.clone(), right.clone());
+      }
+    }
+  }
+}
+
+/// Emits each `source` value paired with the newest value seen from `other`.
+///
+/// rxjs `withLatestFrom`. Unlike [`combine_latest`] this is asymmetric: `other`
+/// advancing never emits on its own, it only updates what the next `source`
+/// value will be paired with. Source values arriving before `other` has
+/// produced anything are dropped.
+///
+/// Polling is biased toward `other`, so when values from both are already
+/// pending the pair carries the freshest `other` value available.
+pub fn with_latest_from<S, O>(source: S, other: O) -> impl Stream<Item = (S::Item, O::Item)>
+where
+  S: Stream,
+  O: Stream,
+  O::Item: Clone,
+{
+  stream! {
+    pin_mut!(source);
+    pin_mut!(other);
+    let mut newest: Option<O::Item> = None;
+    let mut other_done = false;
+
+    loop {
+      tokio::select! {
+        biased;
+        value = other.next(), if !other_done => match value {
+          Some(value) => newest = Some(value),
+          None => other_done = true,
+        },
+        value = source.next() => match value {
+          Some(value) => {
+            if let Some(newest) = newest.clone() {
+              yield (value, newest);
+            }
+          }
+          None => break,
+        },
+      }
+    }
+  }
+}
+
+/// Replaces the inner stream every time `source` emits, dropping the old one.
+///
+/// rxjs `switchMap`. The previous inner stream is dropped the moment a new
+/// source value arrives — in Rust that drop *is* the unsubscribe, so any work
+/// it owned is cancelled. The result completes when the source has completed
+/// and the last inner stream has finished.
+pub fn switch_map<S, F, I>(source: S, mut project: F) -> impl Stream<Item = I::Item>
+where
+  S: Stream,
+  F: FnMut(S::Item) -> I,
+  I: Stream,
+{
+  stream! {
+    pin_mut!(source);
+    let mut inner: Option<Pin<Box<I>>> = None;
+    let mut source_done = false;
+
+    loop {
+      let Some(current) = inner.as_mut() else {
+        if source_done {
+          break;
+        }
+        match source.next().await {
+          Some(value) => {
+            inner = Some(Box::pin(project(value)));
+            continue;
+          }
+          None => break,
+        }
+      };
+
+      let (mut switch_to, mut emit, mut inner_done) = (None, None, false);
+      tokio::select! {
+        biased;
+        value = source.next(), if !source_done => match value {
+          Some(value) => switch_to = Some(value),
+          None => source_done = true,
+        },
+        item = current.next() => match item {
+          Some(item) => emit = Some(item),
+          None => inner_done = true,
+        },
+      }
+
+      if let Some(value) = switch_to {
+        // Dropping the old inner stream here is the unsubscribe.
+        inner = Some(Box::pin(project(value)));
+      } else if inner_done {
+        inner = None;
+      }
+      if let Some(item) = emit {
+        yield item;
+      }
+    }
+  }
+}
+
+/// Rebuilds the stream from `factory` each time it yields an error.
+///
+/// rxjs `retry`. rxjs can resubscribe because an `Observable` is a cold
+/// factory; a Rust `Stream` is single-use, so the factory has to be explicit.
+/// Values already emitted before a failure are *not* replayed. After `attempts`
+/// retries are exhausted the final error is emitted and the stream ends.
+pub fn retry<F, S, T, E>(mut factory: F, attempts: usize) -> impl Stream<Item = Result<T, E>>
+where
+  F: FnMut() -> S,
+  S: Stream<Item = Result<T, E>>,
+{
+  stream! {
+    let mut remaining = attempts;
+    loop {
+      let source = factory();
+      pin_mut!(source);
+      let mut failure = None;
+      while let Some(item) = source.next().await {
+        match item {
+          Ok(value) => yield Ok(value),
+          Err(error) => {
+            failure = Some(error);
+            break;
+          }
+        }
+      }
+      match failure {
+        None => return,
+        Some(error) => {
+          if remaining == 0 {
+            yield Err(error);
+            return;
+          }
+          remaining -= 1;
+        }
+      }
+    }
+  }
+}
+
+/// Turns one inert stream into a shared [`Multicast`] and the driver feeding it.
+///
+/// rxjs `share`. Spawning or awaiting the returned [`Driver`] is what starts the
+/// work; until then the source is not polled and subscribers see nothing. The
+/// driver finishes when the source completes.
+pub fn share<S>(source: S, capacity: usize) -> (Multicast<S::Item>, Driver)
+where
+  S: Stream + Send + 'static,
+  S::Item: Clone + Send + 'static,
+{
+  let shared = Multicast::new(capacity);
+  let sink = shared.clone();
+  let driver: Driver = Box::pin(async move {
+    pin_mut!(source);
+    while let Some(value) = source.next().await {
+      sink.send(value);
+    }
+    Ok(())
+  });
+  (shared, driver)
+}
+
+/// Turns one inert stream into a shared [`Replay`] and the driver feeding it.
+///
+/// rxjs `shareReplay(depth)`. Subscribers joining after the driver has started
+/// receive the last `depth` values before continuing live.
+pub fn share_replay<S>(source: S, depth: usize, capacity: usize) -> (Replay<S::Item>, Driver)
+where
+  S: Stream + Send + 'static,
+  S::Item: Clone + Send + 'static,
+{
+  let shared = Replay::new(depth, capacity);
+  let sink = shared.clone();
+  let driver: Driver = Box::pin(async move {
+    pin_mut!(source);
+    while let Some(value) = source.next().await {
+      sink.send(value);
+    }
+    Ok(())
+  });
+  (shared, driver)
+}
+
+/// Drops the lag reports from a bounded view, keeping only delivered values.
+///
+/// Use this only where losing values silently is genuinely acceptable; the
+/// point of [`StreamError`] is that it usually is not.
+pub fn ignore_lag<S, T>(source: S) -> BoxStream<T>
+where
+  S: Stream<Item = Result<T, StreamError>> + Send + 'static,
+  T: Send + 'static,
+{
+  Box::pin(source.filter_map(|value| std::future::ready(value.ok())))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{
+    combine_latest, distinct_until_changed, retry, share, share_replay, start_with, switch_map,
+    with_latest_from,
+  };
+  use super::super::Multicast;
+  use futures_util::{Stream, StreamExt, stream::iter};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::Arc;
+  use tokio::sync::mpsc;
+  use tokio_stream::wrappers::ReceiverStream;
+
+  fn channel<T>() -> (mpsc::Sender<T>, impl Stream<Item = T>) {
+    let (tx, rx) = mpsc::channel(16);
+    (tx, ReceiverStream::new(rx))
+  }
+
+  async fn collect<S: Stream>(source: S) -> Vec<S::Item> {
+    Box::pin(source).collect().await
+  }
+
+  #[tokio::test]
+  async fn start_with_prepends_before_the_source() {
+    assert_eq!(collect(start_with(iter(1..=3), 0)).await, vec![0, 1, 2, 3]);
+  }
+
+  #[tokio::test]
+  async fn distinct_until_changed_only_drops_consecutive_repeats() {
+    let source = iter(vec![1, 1, 2, 2, 2, 1, 3, 3]);
+    assert_eq!(
+      collect(distinct_until_changed(source)).await,
+      vec![1, 2, 1, 3]
+    );
+  }
+
+  #[tokio::test]
+  async fn combine_latest_waits_for_both_then_emits_on_either() {
+    let (left_tx, left) = channel();
+    let (right_tx, right) = channel();
+    let mut combined = Box::pin(combine_latest(left, right));
+
+    // A lone left value cannot pair with anything yet.
+    left_tx.send("a").await.unwrap();
+    right_tx.send(1).await.unwrap();
+    assert_eq!(combined.next().await, Some(("a", 1)));
+
+    // From here every advance on either side emits a fresh pair.
+    left_tx.send("b").await.unwrap();
+    assert_eq!(combined.next().await, Some(("b", 1)));
+
+    right_tx.send(2).await.unwrap();
+    assert_eq!(combined.next().await, Some(("b", 2)));
+
+    // One side ending does not end the pair stream.
+    drop(left_tx);
+    right_tx.send(3).await.unwrap();
+    assert_eq!(combined.next().await, Some(("b", 3)));
+
+    drop(right_tx);
+    assert_eq!(combined.next().await, None);
+  }
+
+  #[tokio::test]
+  async fn with_latest_from_emits_only_when_the_source_advances() {
+    let (source_tx, source) = channel();
+    let (other_tx, other) = channel();
+    let mut paired = Box::pin(with_latest_from(source, other));
+
+    // `other` has produced nothing, so this source value is dropped.
+    source_tx.send("dropped").await.unwrap();
+    assert!(
+      tokio::time::timeout(std::time::Duration::from_millis(10), paired.next())
+        .await
+        .is_err()
+    );
+
+    // `other` advancing never emits on its own — only the next source value does.
+    other_tx.send(1).await.unwrap();
+    source_tx.send("kept").await.unwrap();
+    assert_eq!(paired.next().await, Some(("kept", 1)));
+
+    other_tx.send(2).await.unwrap();
+    source_tx.send("again").await.unwrap();
+    assert_eq!(paired.next().await, Some(("again", 2)));
+
+    // The source ending ends the pair stream, even though `other` is still open.
+    drop(source_tx);
+    assert_eq!(paired.next().await, None);
+  }
+
+  #[tokio::test]
+  async fn switch_map_abandons_the_previous_inner_stream() {
+    let (outer_tx, outer) = channel();
+    let live: Arc<AtomicUsize> = Arc::default();
+
+    let counter = live.clone();
+    let mut switched = Box::pin(switch_map(outer, move |start: u32| {
+      let counter = counter.clone();
+      counter.fetch_add(1, Ordering::SeqCst);
+      Box::pin(async_stream::stream! {
+        for offset in 0..1_000u32 {
+          tokio::task::yield_now().await;
+          yield start + offset;
+        }
+        counter.fetch_sub(1, Ordering::SeqCst);
+      }) as std::pin::Pin<Box<dyn Stream<Item = u32> + Send>>
+    }));
+
+    outer_tx.send(100).await.unwrap();
+    assert_eq!(switched.next().await, Some(100));
+
+    outer_tx.send(200).await.unwrap();
+    // The first inner stream never ran to completion, so it never decremented.
+    assert_eq!(switched.next().await, Some(200));
+    assert_eq!(live.load(Ordering::SeqCst), 2);
+
+    drop(outer_tx);
+    assert_eq!(switched.next().await, Some(201));
+  }
+
+  #[tokio::test]
+  async fn retry_rebuilds_the_stream_and_gives_up_after_the_budget() {
+    let attempts: Arc<AtomicUsize> = Arc::default();
+    let counter = attempts.clone();
+    let retried = retry(
+      move || {
+        let attempt = counter.fetch_add(1, Ordering::SeqCst);
+        iter(vec![Ok(attempt), Err("boom")])
+      },
+      2,
+    );
+
+    assert_eq!(
+      collect(retried).await,
+      vec![Ok(0), Ok(1), Ok(2), Err("boom")]
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+  }
+
+  #[tokio::test]
+  async fn share_does_nothing_until_its_driver_runs() {
+    let (tx, source) = channel();
+    let (shared, driver) = share(source, 8);
+    let mut view = shared.subscribe();
+
+    tx.send("before").await.unwrap();
+    assert!(
+      tokio::time::timeout(std::time::Duration::from_millis(10), view.next())
+        .await
+        .is_err(),
+      "nothing should flow while the driver is unspawned"
+    );
+
+    let driver = tokio::spawn(driver);
+    assert_eq!(view.next().await, Some(Ok("before")));
+
+    tx.send("after").await.unwrap();
+    assert_eq!(view.next().await, Some(Ok("after")));
+
+    drop(tx);
+    driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn share_replay_hands_late_subscribers_the_recent_values() {
+    let (tx, source) = channel();
+    let (shared, driver) = share_replay(source, 2, 8);
+    let driver = tokio::spawn(driver);
+
+    for value in 1..=3 {
+      tx.send(value).await.unwrap();
+    }
+    // Let the driver drain the channel before subscribing.
+    let mut early = shared.subscribe();
+    assert_eq!(early.next().await, Some(Ok(1)));
+    assert_eq!(early.next().await, Some(Ok(2)));
+    assert_eq!(early.next().await, Some(Ok(3)));
+
+    let mut late = shared.subscribe();
+    assert_eq!(late.next().await, Some(Ok(2)));
+    assert_eq!(late.next().await, Some(Ok(3)));
+
+    drop(tx);
+    driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn share_composes_with_the_multicast_primitive() {
+    let source: Multicast<u8> = Multicast::new(4);
+    assert_eq!(source.subscriber_count(), 0);
+    let (shared, driver) = share(source.subscribe(), 4);
+    let mut view = shared.subscribe();
+    let driver = tokio::spawn(driver);
+
+    tokio::task::yield_now().await;
+    source.send(7);
+    assert_eq!(view.next().await, Some(Ok(Ok(7))));
+
+    drop(source);
+    driver.await.unwrap().unwrap();
+  }
+}

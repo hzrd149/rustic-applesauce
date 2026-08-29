@@ -1,7 +1,7 @@
 use super::relay_common::{print_publish, print_request};
 use futures_util::{SinkExt, StreamExt};
 use nostr_streams::{
-  ConnectionConfig, Event, Filter, MultiplexSocket, Nip01Codec, Relay, unix_socket,
+  ConnectionConfig, Event, Filter, Multiplex, Nip01Codec, Relay, unix_socket,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ pub async fn run() {
 
   let (socket, driver) = unix_socket(&path, ConnectionConfig::default());
   let driver = tokio::spawn(driver);
-  let relay = Relay::new(Nip01Codec::new(MultiplexSocket::new(socket)));
+  let relay = Relay::new(Nip01Codec::new(Multiplex::new(socket)));
   let filter = Filter {
     kinds: Some(vec![1]),
     limit: Some(1),

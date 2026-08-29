@@ -1,7 +1,8 @@
 //! Append-only JSONL relay backend.
 
 use crate::event::{Event, Filter};
-use crate::layered::{BoxEventStream, ParentSignal, Socket, SocketSendError};
+use crate::layered::ParentSignal;
+use crate::streams::{BoxStream, Duplex, Multicast, SendError, Sender, Source, StreamError};
 use crate::nip01::{RelayCapabilities, RelayEvent, RelayMessage, ReqMode, TypedRelaySocket};
 use futures_util::future::BoxFuture;
 use futures_util::{Future, StreamExt};
@@ -14,8 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Debug)]
 /// Buffer and polling settings for an append-only JSONL backend.
@@ -112,7 +112,7 @@ pub enum JsonlCommand {
 /// Cloneable typed relay socket backed by one JSONL event file.
 pub struct JsonlSocket {
   commands: mpsc::Sender<JsonlCommand>,
-  events: broadcast::Sender<RelayEvent<JsonlFileEvent>>,
+  events: Multicast<RelayEvent<JsonlFileEvent>>,
   stopped: Arc<AtomicBool>,
 }
 
@@ -152,7 +152,7 @@ pub fn jsonl_socket(path: impl AsRef<Path>, config: JsonlConfig) -> (JsonlSocket
     "tail poll interval must be non-zero"
   );
   let (commands_tx, commands_rx) = mpsc::channel(64);
-  let (events_tx, _) = broadcast::channel(config.event_capacity);
+  let events_tx = Multicast::new(config.event_capacity);
   let stopped = Arc::new(AtomicBool::new(false));
   let socket = JsonlSocket {
     commands: commands_tx,
@@ -172,40 +172,43 @@ pub fn jsonl_socket(path: impl AsRef<Path>, config: JsonlConfig) -> (JsonlSocket
   (socket, driver)
 }
 
-impl Socket for JsonlSocket {
-  type Outbound = JsonlCommand;
+impl Source for JsonlSocket {
   type Event = RelayEvent<JsonlFileEvent>;
 
-  fn events(&self) -> BoxEventStream<Self::Event> {
+  fn events(&self) -> BoxStream<Self::Event> {
     let initial = futures_util::stream::once(async { RelayEvent::Parent(JsonlFileEvent::Idle) });
-    let live = BroadcastStream::new(self.events.subscribe()).map(|event| match event {
+    let live = self.events.subscribe().map(|event| match event {
       Ok(event) => event,
-      Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(missed)) => {
-        RelayEvent::Parent(JsonlFileEvent::Lagged { missed })
-      }
+      Err(StreamError::Lagged { missed }) => RelayEvent::Parent(JsonlFileEvent::Lagged { missed }),
     });
     Box::pin(initial.chain(live))
   }
+}
 
-  fn send(&self, value: Self::Outbound) -> BoxFuture<'static, Result<(), SocketSendError>> {
+impl Sender for JsonlSocket {
+  type Outbound = JsonlCommand;
+
+  fn send(&self, value: Self::Outbound) -> BoxFuture<'static, Result<(), SendError>> {
     let commands = self.commands.clone();
     Box::pin(async move {
       commands
         .send(value)
         .await
-        .map_err(|_| SocketSendError::Stopped)
+        .map_err(|_| SendError::Stopped)
     })
   }
 
-  fn try_send(&self, value: Self::Outbound) -> Result<(), SocketSendError> {
+  fn try_send(&self, value: Self::Outbound) -> Result<(), SendError> {
     self.commands.try_send(value).map_err(|error| match error {
       mpsc::error::TrySendError::Full(_) => {
-        SocketSendError::Failed("JSONL command queue is full".into())
+        SendError::Failed("JSONL command queue is full".into())
       }
-      mpsc::error::TrySendError::Closed(_) => SocketSendError::Stopped,
+      mpsc::error::TrySendError::Closed(_) => SendError::Stopped,
     })
   }
+}
 
+impl Duplex for JsonlSocket {
   fn shutdown(&self) {
     self.stopped.store(true, Ordering::Release);
     let _ = self.commands.try_send(JsonlCommand::Shutdown);
@@ -215,7 +218,7 @@ impl Socket for JsonlSocket {
 impl TypedRelaySocket for JsonlSocket {
   type ParentEvent = JsonlFileEvent;
 
-  fn relay_events(&self) -> BoxEventStream<RelayEvent<Self::ParentEvent>> {
+  fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
     self.events()
   }
 
@@ -224,15 +227,15 @@ impl TypedRelaySocket for JsonlSocket {
     id: String,
     filters: Vec<Filter>,
     mode: ReqMode,
-  ) -> BoxFuture<'static, Result<(), SocketSendError>> {
+  ) -> BoxFuture<'static, Result<(), SendError>> {
     self.send(JsonlCommand::Req { id, filters, mode })
   }
 
-  fn close_req(&self, id: String) -> Result<(), SocketSendError> {
+  fn close_req(&self, id: String) -> Result<(), SendError> {
     self.try_send(JsonlCommand::Close { id })
   }
 
-  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SocketSendError>> {
+  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
     self.send(JsonlCommand::Event(event))
   }
 
@@ -247,7 +250,7 @@ impl TypedRelaySocket for JsonlSocket {
   }
 
   fn shutdown(&self) {
-    Socket::shutdown(self);
+    Duplex::shutdown(self);
   }
 }
 
@@ -255,7 +258,7 @@ struct JsonlRunner {
   path: PathBuf,
   poll_interval: Duration,
   commands: mpsc::Receiver<JsonlCommand>,
-  events: broadcast::Sender<RelayEvent<JsonlFileEvent>>,
+  events: Multicast<RelayEvent<JsonlFileEvent>>,
   stopped: Arc<AtomicBool>,
 }
 
@@ -317,7 +320,7 @@ struct FileIdentity {
 async fn run_reader(
   path: PathBuf,
   poll_interval: Duration,
-  events: broadcast::Sender<RelayEvent<JsonlFileEvent>>,
+  events: Multicast<RelayEvent<JsonlFileEvent>>,
   id: String,
   filters: Vec<Filter>,
   mode: ReqMode,
@@ -355,7 +358,7 @@ async fn run_reader(
     fail_reader(&events, &id, error.to_string());
     return;
   }
-  let _ = events.send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }));
+  events.send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }));
   if mode == ReqMode::Request {
     emit(&events, JsonlFileEvent::Finished { operation: id });
     return;
@@ -422,7 +425,7 @@ async fn run_reader(
 #[allow(clippy::too_many_arguments)]
 async fn read_available(
   path: &Path,
-  events: &broadcast::Sender<RelayEvent<JsonlFileEvent>>,
+  events: &Multicast<RelayEvent<JsonlFileEvent>>,
   operation: &str,
   filters: &[Filter],
   counts: &mut [usize],
@@ -461,7 +464,7 @@ async fn read_available(
           }
         }
         if matched {
-          let _ = events.send(RelayEvent::Message(RelayMessage::Event {
+          events.send(RelayEvent::Message(RelayMessage::Event {
             id: operation.to_owned(),
             event,
           }));
@@ -485,7 +488,7 @@ async fn read_available(
 
 async fn append_event(
   path: PathBuf,
-  events: broadcast::Sender<RelayEvent<JsonlFileEvent>>,
+  events: Multicast<RelayEvent<JsonlFileEvent>>,
   event: Event,
 ) {
   let operation = event.id.clone();
@@ -506,7 +509,7 @@ async fn append_event(
           bytes,
         },
       );
-      let _ = events.send(RelayEvent::Message(RelayMessage::Ok {
+      events.send(RelayEvent::Message(RelayMessage::Ok {
         event_id: operation.clone(),
         accepted: true,
         message: "appended to JSONL file".into(),
@@ -514,7 +517,7 @@ async fn append_event(
       emit(&events, JsonlFileEvent::Finished { operation });
     }
     Err(error) => {
-      let _ = events.send(RelayEvent::Message(RelayMessage::Ok {
+      events.send(RelayEvent::Message(RelayMessage::Ok {
         event_id: operation.clone(),
         accepted: false,
         message: error.to_string(),
@@ -576,11 +579,11 @@ async fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
 }
 
 fn fail_reader(
-  events: &broadcast::Sender<RelayEvent<JsonlFileEvent>>,
+  events: &Multicast<RelayEvent<JsonlFileEvent>>,
   operation: &str,
   error: String,
 ) {
-  let _ = events.send(RelayEvent::Message(RelayMessage::Closed {
+  events.send(RelayEvent::Message(RelayMessage::Closed {
     id: operation.to_owned(),
     message: error.clone(),
   }));
@@ -593,14 +596,14 @@ fn fail_reader(
   );
 }
 
-fn emit(events: &broadcast::Sender<RelayEvent<JsonlFileEvent>>, event: JsonlFileEvent) {
-  let _ = events.send(RelayEvent::Parent(event));
+fn emit(events: &Multicast<RelayEvent<JsonlFileEvent>>, event: JsonlFileEvent) {
+  events.send(RelayEvent::Parent(event));
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::layered::{MultiplexParent, MultiplexSocket};
+  use crate::streams::{MultiplexParent, Multiplex};
   use crate::nip01::{PublishEvent, Relay, ReqEvent};
   use futures_util::StreamExt;
   use std::sync::atomic::{AtomicU64, Ordering};
@@ -632,7 +635,7 @@ mod tests {
     let path = path("roundtrip.jsonl");
     let (socket, driver) = jsonl_socket(&path, JsonlConfig::default());
     let driver = tokio::spawn(driver);
-    let relay = Relay::new(MultiplexSocket::new(socket));
+    let relay = Relay::new(Multiplex::new(socket));
 
     for expected in [event("one", 1), event("two", 2)] {
       let publish = relay.publish(expected);
@@ -677,7 +680,7 @@ mod tests {
     };
     let (socket, driver) = jsonl_socket(&path, config);
     let driver = tokio::spawn(driver);
-    let relay = Relay::new(MultiplexSocket::new(socket));
+    let relay = Relay::new(Multiplex::new(socket));
     let mut subscription = relay.req(vec![Filter::default()]);
     while !matches!(subscription.next().await, Some(ReqEvent::Eose)) {}
 
@@ -719,13 +722,13 @@ mod tests {
       .unwrap();
     let (socket, driver) = jsonl_socket(&path, JsonlConfig::default());
     let driver = tokio::spawn(driver);
-    let relay = Relay::new(MultiplexSocket::new(socket));
+    let relay = Relay::new(Multiplex::new(socket));
     let mut request = relay.request(vec![Filter::default()]);
     let mut malformed = false;
     let mut valid = false;
     while let Some(item) = request.next().await {
       match item {
-        ReqEvent::Parent(MultiplexParent::Source(JsonlFileEvent::Malformed { .. })) => {
+        ReqEvent::Parent(MultiplexParent::Inner(JsonlFileEvent::Malformed { .. })) => {
           malformed = true
         }
         ReqEvent::Event(event) if event.id == "valid" => valid = true,

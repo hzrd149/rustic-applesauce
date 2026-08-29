@@ -1,0 +1,62 @@
+//! Base traits and primitives for read-only and duplex streams.
+//!
+//! This is the bottom layer of the crate and depends on nothing else in it.
+//! Everything above — [`transport`](crate::transport) and
+//! [`relay`](crate::relay) — is an implementation of, or a transformer over,
+//! the contracts defined here.
+//!
+//! **Views** — a single consumer reading values:
+//!
+//! | Primitive | Role |
+//! |-----------|------|
+//! | [`BoxStream`] | one read-only view, with its concrete type erased |
+//! | [`StreamError`] | a bounded view reporting the values it lost |
+//!
+//! **Hot sources** — shared feeds that hand out views:
+//!
+//! | Primitive | A view opened now receives |
+//! |-----------|---------------------------|
+//! | [`Multicast`] | only values sent from now on |
+//! | [`Latest`] | the current value, then every later one |
+//! | [`Replay`] | the last `n` values, then every later one |
+//!
+//! **Contracts** — what a shared handle offers:
+//!
+//! | Primitive | Role |
+//! |-----------|------|
+//! | [`Source`] | the read half: hands out independent views |
+//! | [`Sender`] | the write half: accepts values from any holder |
+//! | [`SendError`] | the write half's failure modes |
+//! | [`Duplex`] | both halves of one feed, plus shutdown |
+//! | [`Multiplex`] | a type-preserving transformer over any [`Duplex`] |
+//! | [`Driver`] | the explicit future that makes an inert handle run |
+//!
+//! Three conventions run through all of it:
+//!
+//! - **Handles are inert.** Constructing a handle starts nothing. A separate
+//!   [`Driver`] future owns the real work, and the application decides where it
+//!   runs. Views are windows onto what that driver publishes.
+//! - **Reading and writing are separate.** [`Source`] and [`Sender`] are
+//!   independent traits. A caller that only subscribes never sees the write
+//!   half, and a caller that only sends never opens a view.
+//! - **Piping preserves the parent.** A transformer consumes the values it
+//!   understands and replaces them with richer ones; anything it does not
+//!   understand passes through as a parent value with its concrete type intact,
+//!   so no layer erases the one below it.
+
+mod driver;
+mod multicast;
+mod operators;
+mod read;
+mod transform;
+mod write;
+
+pub use driver::{Driver, DriverError};
+pub use multicast::{Latest, Multicast, Replay};
+pub use operators::{
+  combine_latest, distinct_until_changed, ignore_lag, retry, share, share_replay, start_with,
+  switch_map, with_latest_from,
+};
+pub use read::{BoxStream, Source, StreamError};
+pub use transform::{Multiplex, MultiplexEvent, MultiplexParent};
+pub use write::{Duplex, SendError, Sender};

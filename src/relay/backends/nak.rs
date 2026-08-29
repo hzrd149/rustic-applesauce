@@ -1,7 +1,8 @@
 //! Capability-aware NIP-01 backend implemented with `nak` child processes.
 
 use crate::event::{Event, Filter};
-use crate::layered::{BoxEventStream, ParentSignal, Socket, SocketSendError};
+use crate::layered::ParentSignal;
+use crate::streams::{BoxStream, Duplex, Multicast, SendError, Sender, Source, StreamError};
 use crate::nip01::{RelayCapabilities, RelayEvent, RelayMessage, ReqMode, TypedRelaySocket};
 use futures_util::future::BoxFuture;
 use futures_util::{Future, StreamExt};
@@ -15,8 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_stream::wrappers::{BroadcastStream, LinesStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::LinesStream;
 
 #[derive(Clone, Debug)]
 /// Executable and buffering settings for the `nak` process backend.
@@ -104,7 +105,7 @@ pub enum NakCommand {
 /// Cloneable typed relay socket implemented with `nak req` and `nak event`.
 pub struct NakSocket {
   commands: mpsc::Sender<NakCommand>,
-  events: broadcast::Sender<RelayEvent<NakProcessEvent>>,
+  events: Multicast<RelayEvent<NakProcessEvent>>,
   stopped: Arc<AtomicBool>,
 }
 
@@ -137,7 +138,7 @@ impl std::error::Error for NakDriverError {}
 pub fn nak_socket(relay: impl Into<Arc<str>>, config: NakConfig) -> (NakSocket, NakDriver) {
   assert!(config.event_capacity > 0, "event capacity must be non-zero");
   let (commands_tx, commands_rx) = mpsc::channel(64);
-  let (events_tx, _) = broadcast::channel(config.event_capacity);
+  let events_tx = Multicast::new(config.event_capacity);
   let stopped = Arc::new(AtomicBool::new(false));
   let socket = NakSocket {
     commands: commands_tx,
@@ -157,40 +158,43 @@ pub fn nak_socket(relay: impl Into<Arc<str>>, config: NakConfig) -> (NakSocket, 
   (socket, driver)
 }
 
-impl Socket for NakSocket {
-  type Outbound = NakCommand;
+impl Source for NakSocket {
   type Event = RelayEvent<NakProcessEvent>;
 
-  fn events(&self) -> BoxEventStream<Self::Event> {
+  fn events(&self) -> BoxStream<Self::Event> {
     let initial = futures_util::stream::once(async { RelayEvent::Parent(NakProcessEvent::Idle) });
-    let live = BroadcastStream::new(self.events.subscribe()).map(|event| match event {
+    let live = self.events.subscribe().map(|event| match event {
       Ok(event) => event,
-      Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(missed)) => {
-        RelayEvent::Parent(NakProcessEvent::Lagged { missed })
-      }
+      Err(StreamError::Lagged { missed }) => RelayEvent::Parent(NakProcessEvent::Lagged { missed }),
     });
     Box::pin(initial.chain(live))
   }
+}
 
-  fn send(&self, value: Self::Outbound) -> BoxFuture<'static, Result<(), SocketSendError>> {
+impl Sender for NakSocket {
+  type Outbound = NakCommand;
+
+  fn send(&self, value: Self::Outbound) -> BoxFuture<'static, Result<(), SendError>> {
     let commands = self.commands.clone();
     Box::pin(async move {
       commands
         .send(value)
         .await
-        .map_err(|_| SocketSendError::Stopped)
+        .map_err(|_| SendError::Stopped)
     })
   }
 
-  fn try_send(&self, value: Self::Outbound) -> Result<(), SocketSendError> {
+  fn try_send(&self, value: Self::Outbound) -> Result<(), SendError> {
     self.commands.try_send(value).map_err(|error| match error {
       mpsc::error::TrySendError::Full(_) => {
-        SocketSendError::Failed("nak command queue is full".into())
+        SendError::Failed("nak command queue is full".into())
       }
-      mpsc::error::TrySendError::Closed(_) => SocketSendError::Stopped,
+      mpsc::error::TrySendError::Closed(_) => SendError::Stopped,
     })
   }
+}
 
+impl Duplex for NakSocket {
   fn shutdown(&self) {
     self.stopped.store(true, Ordering::Release);
     let _ = self.commands.try_send(NakCommand::Close { id: "*".into() });
@@ -200,7 +204,7 @@ impl Socket for NakSocket {
 impl TypedRelaySocket for NakSocket {
   type ParentEvent = NakProcessEvent;
 
-  fn relay_events(&self) -> BoxEventStream<RelayEvent<Self::ParentEvent>> {
+  fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
     self.events()
   }
 
@@ -209,15 +213,15 @@ impl TypedRelaySocket for NakSocket {
     id: String,
     filters: Vec<Filter>,
     mode: ReqMode,
-  ) -> BoxFuture<'static, Result<(), SocketSendError>> {
+  ) -> BoxFuture<'static, Result<(), SendError>> {
     self.send(NakCommand::Req { id, filters, mode })
   }
 
-  fn close_req(&self, id: String) -> Result<(), SocketSendError> {
+  fn close_req(&self, id: String) -> Result<(), SendError> {
     self.try_send(NakCommand::Close { id })
   }
 
-  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SocketSendError>> {
+  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
     self.send(NakCommand::Event(event))
   }
 
@@ -232,7 +236,7 @@ impl TypedRelaySocket for NakSocket {
   }
 
   fn shutdown(&self) {
-    Socket::shutdown(self);
+    Duplex::shutdown(self);
   }
 }
 
@@ -240,7 +244,7 @@ struct NakRunner {
   relay: Arc<str>,
   program: PathBuf,
   commands: mpsc::Receiver<NakCommand>,
-  events: broadcast::Sender<RelayEvent<NakProcessEvent>>,
+  events: Multicast<RelayEvent<NakProcessEvent>>,
   stopped: Arc<AtomicBool>,
 }
 
@@ -312,7 +316,7 @@ impl NakRunner {
 struct ProcessContext {
   relay: Arc<str>,
   program: PathBuf,
-  events: broadcast::Sender<RelayEvent<NakProcessEvent>>,
+  events: Multicast<RelayEvent<NakProcessEvent>>,
 }
 
 async fn run_req_process(
@@ -447,7 +451,7 @@ async fn run_process(
       line = stdout.next(), if stdout_open => match line {
         Some(Ok(line)) if decode_events => match serde_json::from_str::<Event>(&line) {
           Ok(event) => {
-            let _ = context.events.send(RelayEvent::Message(RelayMessage::Event {
+            context.events.send(RelayEvent::Message(RelayMessage::Event {
               id: operation.clone(),
               event,
             }));
@@ -496,6 +500,6 @@ async fn run_process(
   }
 }
 
-fn emit_parent(events: &broadcast::Sender<RelayEvent<NakProcessEvent>>, event: NakProcessEvent) {
-  let _ = events.send(RelayEvent::Parent(event));
+fn emit_parent(events: &Multicast<RelayEvent<NakProcessEvent>>, event: NakProcessEvent) {
+  events.send(RelayEvent::Parent(event));
 }

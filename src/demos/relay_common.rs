@@ -1,8 +1,8 @@
 use futures_util::StreamExt;
-use nostr_streams::{BoxEventStream, Event, PublishEvent, ReqEvent};
+use nostr_streams::{BoxStream, Event, PublishEvent, ReqEvent};
 use std::fmt::Debug;
 
-pub async fn print_request<P: Debug>(mut events: BoxEventStream<ReqEvent<P>>) -> Option<Event> {
+pub async fn print_request<P: Debug>(mut events: BoxStream<ReqEvent<P>>) -> Option<Event> {
   let mut first = None;
   while let Some(item) = events.next().await {
     match item {
@@ -34,7 +34,7 @@ pub async fn print_request<P: Debug>(mut events: BoxEventStream<ReqEvent<P>>) ->
   first
 }
 
-pub async fn print_publish<P: Debug>(mut events: BoxEventStream<PublishEvent<P>>) {
+pub async fn print_publish<P: Debug>(mut events: BoxStream<PublishEvent<P>>) {
   while let Some(item) = events.next().await {
     match item {
       PublishEvent::Parent(parent) => println!("[parent] {parent:?}"),

@@ -2,9 +2,9 @@
 
 use crate::connection::SocketFrame;
 use crate::event::{Event, Filter};
-use crate::layered::{
-  BoxEventStream, MultiplexParent, MultiplexSocket, ParentSignal, RawRelaySocket, Socket,
-  SocketSendError,
+use crate::layered::{ParentSignal, RawRelaySocket};
+use crate::streams::{
+  BoxStream, MultiplexParent, Multiplex, Duplex, SendError,
 };
 use async_stream::stream;
 use futures_util::StreamExt;
@@ -301,18 +301,18 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   type ParentEvent: Clone + Send + ParentSignal + 'static;
 
   /// Opens a new view over typed replies and parent values.
-  fn relay_events(&self) -> BoxEventStream<RelayEvent<Self::ParentEvent>>;
+  fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>>;
   /// Starts a subscription or finite request under an explicit operation ID.
   fn send_req(
     &self,
     id: String,
     filters: Vec<Filter>,
     mode: ReqMode,
-  ) -> BoxFuture<'static, Result<(), SocketSendError>>;
+  ) -> BoxFuture<'static, Result<(), SendError>>;
   /// Cancels the named subscription without waiting.
-  fn close_req(&self, id: String) -> Result<(), SocketSendError>;
+  fn close_req(&self, id: String) -> Result<(), SendError>;
   /// Publishes an event to the backend.
-  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SocketSendError>>;
+  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>>;
   /// Describes which NIP-01 terminal signals this backend can prove.
   fn capabilities(&self) -> RelayCapabilities;
   /// Permanently stops this backend.
@@ -322,7 +322,7 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
 impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   type ParentEvent = S::ParentEvent;
 
-  fn relay_events(&self) -> BoxEventStream<RelayEvent<Self::ParentEvent>> {
+  fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
     Box::pin(
       self
         .inner
@@ -352,18 +352,18 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
     id: String,
     filters: Vec<Filter>,
     _mode: ReqMode,
-  ) -> BoxFuture<'static, Result<(), SocketSendError>> {
+  ) -> BoxFuture<'static, Result<(), SendError>> {
     encode_and_send(&self.inner, ClientMessage::Req { id, filters })
   }
 
-  fn close_req(&self, id: String) -> Result<(), SocketSendError> {
+  fn close_req(&self, id: String) -> Result<(), SendError> {
     let raw = ClientMessage::Close { id }
       .to_json()
-      .map_err(|error| SocketSendError::Failed(error.to_string()))?;
+      .map_err(|error| SendError::Failed(error.to_string()))?;
     self.inner.try_send(SocketFrame::Text(raw))
   }
 
-  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SocketSendError>> {
+  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
     encode_and_send(&self.inner, ClientMessage::Event(event))
   }
 
@@ -376,26 +376,26 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   }
 }
 
-fn encode_and_send<S: Socket<Outbound = SocketFrame>>(
+fn encode_and_send<S: Duplex<Outbound = SocketFrame>>(
   socket: &S,
   message: ClientMessage,
-) -> BoxFuture<'static, Result<(), SocketSendError>> {
+) -> BoxFuture<'static, Result<(), SendError>> {
   let socket = socket.clone();
   Box::pin(async move {
     let raw = message
       .to_json()
-      .map_err(|error| SocketSendError::Failed(error.to_string()))?;
+      .map_err(|error| SendError::Failed(error.to_string()))?;
     socket.send(SocketFrame::Text(raw)).await
   })
 }
 
-impl<S: TypedRelaySocket + Socket> TypedRelaySocket for MultiplexSocket<S> {
+impl<S: TypedRelaySocket + Duplex> TypedRelaySocket for Multiplex<S> {
   type ParentEvent = MultiplexParent<S::ParentEvent>;
 
-  fn relay_events(&self) -> BoxEventStream<RelayEvent<Self::ParentEvent>> {
+  fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
     Box::pin(self.inner().relay_events().map(|event| match event {
       RelayEvent::Message(message) => RelayEvent::Message(message),
-      RelayEvent::Parent(parent) => RelayEvent::Parent(MultiplexParent::Source(parent)),
+      RelayEvent::Parent(parent) => RelayEvent::Parent(MultiplexParent::Inner(parent)),
       RelayEvent::DecodeError(error) => RelayEvent::DecodeError(error),
     }))
   }
@@ -405,15 +405,15 @@ impl<S: TypedRelaySocket + Socket> TypedRelaySocket for MultiplexSocket<S> {
     id: String,
     filters: Vec<Filter>,
     mode: ReqMode,
-  ) -> BoxFuture<'static, Result<(), SocketSendError>> {
+  ) -> BoxFuture<'static, Result<(), SendError>> {
     self.inner().send_req(id, filters, mode)
   }
 
-  fn close_req(&self, id: String) -> Result<(), SocketSendError> {
+  fn close_req(&self, id: String) -> Result<(), SendError> {
     self.inner().close_req(id)
   }
 
-  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SocketSendError>> {
+  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
     self.inner().send_event(event)
   }
 
@@ -479,12 +479,12 @@ impl<S: TypedRelaySocket> Relay<S> {
   }
 
   /// Opens a live subscription stream.
-  pub fn req(&self, filters: Vec<Filter>) -> BoxEventStream<ReqEvent<S::ParentEvent>> {
+  pub fn req(&self, filters: Vec<Filter>) -> BoxStream<ReqEvent<S::ParentEvent>> {
     self.req_with_mode(filters, ReqMode::Subscribe)
   }
 
   /// Opens a finite stream that completes immediately after EOSE.
-  pub fn request(&self, filters: Vec<Filter>) -> BoxEventStream<ReqEvent<S::ParentEvent>> {
+  pub fn request(&self, filters: Vec<Filter>) -> BoxStream<ReqEvent<S::ParentEvent>> {
     self.req_with_mode(filters, ReqMode::Request)
   }
 
@@ -492,7 +492,7 @@ impl<S: TypedRelaySocket> Relay<S> {
     &self,
     filters: Vec<Filter>,
     mode: ReqMode,
-  ) -> BoxEventStream<ReqEvent<S::ParentEvent>> {
+  ) -> BoxStream<ReqEvent<S::ParentEvent>> {
     let socket = self.socket.clone();
     let capabilities = socket.capabilities();
     let id = format!(
@@ -565,7 +565,7 @@ impl<S: TypedRelaySocket> Relay<S> {
   }
 
   /// Opens a publication stream correlated by event ID.
-  pub fn publish(&self, event: Event) -> BoxEventStream<PublishEvent<S::ParentEvent>> {
+  pub fn publish(&self, event: Event) -> BoxStream<PublishEvent<S::ParentEvent>> {
     let socket = self.socket.clone();
     let capabilities = socket.capabilities();
     let event_id = event.id.clone();
@@ -639,9 +639,9 @@ mod tests {
   use super::*;
   use crate::connection::{BackoffConfig, ConnectionConfig, SocketFrame};
   use crate::layered::{
-    MultiplexParent, MultiplexSocket, UnixSocketParentEvent, WebSocketParentEvent, unix_socket,
-    websocket_socket,
+    UnixSocketParentEvent, WebSocketParentEvent, unix_socket, websocket_socket,
   };
+  use crate::streams::{MultiplexParent, Multiplex};
   use crate::nak::{NakConfig, NakProcessEvent, nak_socket};
 
   #[test]
@@ -735,13 +735,13 @@ mod tests {
 
     let (socket, driver) = unix_socket(&path, ConnectionConfig::default());
     let driver = tokio::spawn(driver);
-    let relay = Relay::new(Nip01Codec::new(MultiplexSocket::new(socket)));
+    let relay = Relay::new(Nip01Codec::new(Multiplex::new(socket)));
     let mut request = relay.request(vec![Filter::default()]);
     let mut saw_open = false;
     let mut saw_event = false;
     while let Some(item) = request.next().await {
       match item {
-        ReqEvent::Parent(MultiplexParent::Source(UnixSocketParentEvent::State(state))) => {
+        ReqEvent::Parent(MultiplexParent::Inner(UnixSocketParentEvent::State(state))) => {
           saw_open |= state.is_open();
         }
         ReqEvent::Event(received) => saw_event |= received.id == "event-id",
@@ -776,13 +776,13 @@ mod tests {
 
     let (socket, driver) = websocket_socket(format!("ws://{address}"), ConnectionConfig::default());
     let driver = tokio::spawn(driver);
-    let relay = Relay::new(Nip01Codec::new(MultiplexSocket::new(socket)));
+    let relay = Relay::new(Nip01Codec::new(Multiplex::new(socket)));
     let mut request = relay.request(vec![Filter::default()]);
     let mut saw_open = false;
     let mut saw_event = false;
     while let Some(item) = request.next().await {
       match item {
-        ReqEvent::Parent(MultiplexParent::Source(WebSocketParentEvent::State(state))) => {
+        ReqEvent::Parent(MultiplexParent::Inner(WebSocketParentEvent::State(state))) => {
           saw_open |= state.is_open();
         }
         ReqEvent::Event(received) => saw_event |= received.id == "event-id",
@@ -830,10 +830,10 @@ mod tests {
 
     let (socket, driver) = websocket_socket(format!("ws://{address}"), ConnectionConfig::default());
     let driver = tokio::spawn(driver);
-    let relay = Relay::new(Nip01Codec::new(MultiplexSocket::new(socket)));
+    let relay = Relay::new(Nip01Codec::new(Multiplex::new(socket)));
     let first = relay.req(vec![Filter::default()]);
     let second = relay.req(vec![Filter::default()]);
-    let read_one = |mut stream: BoxEventStream<ReqEvent<_>>| async move {
+    let read_one = |mut stream: BoxStream<ReqEvent<_>>| async move {
       let mut id = None;
       while let Some(value) = stream.next().await {
         match value {
@@ -895,7 +895,7 @@ mod tests {
     };
     let (socket, driver) = websocket_socket(format!("ws://{address}"), config);
     let driver = tokio::spawn(driver);
-    let relay = Relay::new(Nip01Codec::new(MultiplexSocket::new(socket)));
+    let relay = Relay::new(Nip01Codec::new(Multiplex::new(socket)));
     let mut request = relay.request(vec![Filter::default()]);
     let mut opened = Vec::new();
     while let Some(value) = request.next().await {
@@ -928,7 +928,7 @@ mod tests {
     });
     let (socket, driver) = unix_socket(&path, ConnectionConfig::default());
     let driver = tokio::spawn(driver);
-    let relay = Relay::new(Nip01Codec::new(MultiplexSocket::new(socket)));
+    let relay = Relay::new(Nip01Codec::new(Multiplex::new(socket)));
     let mut request = relay.request(vec![Filter::default()]);
     let mut decoded_error = false;
     let mut completed = false;
@@ -960,7 +960,7 @@ mod tests {
       },
     );
     let driver = tokio::spawn(driver);
-    let relay = Relay::new(MultiplexSocket::new(socket));
+    let relay = Relay::new(Multiplex::new(socket));
     let mut request = relay.request(vec![Filter::default()]);
     let mut missing_eose = false;
     let mut saw_event = false;
@@ -969,7 +969,7 @@ mod tests {
       match item {
         ReqEvent::CapabilityMissing(RelayCapability::Eose) => missing_eose = true,
         ReqEvent::Event(event) => saw_event |= event.id == "nak-event",
-        ReqEvent::Parent(MultiplexParent::Source(NakProcessEvent::Exited { .. })) => {
+        ReqEvent::Parent(MultiplexParent::Inner(NakProcessEvent::Exited { .. })) => {
           saw_exit = true;
         }
         ReqEvent::Completed => break,

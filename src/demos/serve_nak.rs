@@ -1,14 +1,14 @@
 use futures_util::StreamExt;
 use nostr_streams::{
-  AllowAll, MultiplexParent, MultiplexSocket, NakConfig, NakProcessEvent, Nip01ServerCodec, Relay,
-  RelayAdapterConfig, RelayHandler, Socket, TerminalOutcome, WebSocketAcceptEvent,
+  AllowAll, MultiplexParent, Multiplex, NakConfig, NakProcessEvent, Nip01ServerCodec, Relay,
+  RelayAdapterConfig, RelayHandler, Duplex, TerminalOutcome, WebSocketAcceptEvent,
   WebSocketServerConfig, nak_socket, serve_relay, websocket_server,
 };
 
 pub async fn run(url: Option<String>, bind: String) {
   let url = url.unwrap_or_else(|| "wss://nos.lol".into());
   let (backend, backend_driver) = nak_socket(url.clone(), NakConfig::default());
-  let relay = Relay::new(MultiplexSocket::new(backend));
+  let relay = Relay::new(Multiplex::new(backend));
   let config = RelayAdapterConfig::default()
     .snapshot_then_follow()
     .split_unsupported_filters(true)
@@ -76,13 +76,13 @@ pub async fn run(url: Option<String>, bind: String) {
 
 fn nak_terminal(parent: &MultiplexParent<NakProcessEvent>) -> Option<TerminalOutcome> {
   match parent {
-    MultiplexParent::Source(NakProcessEvent::Exited { success: true, .. }) => {
+    MultiplexParent::Inner(NakProcessEvent::Exited { success: true, .. }) => {
       Some(TerminalOutcome::Succeeded(String::new()))
     }
-    MultiplexParent::Source(NakProcessEvent::Exited { code, .. }) => Some(TerminalOutcome::Failed(
+    MultiplexParent::Inner(NakProcessEvent::Exited { code, .. }) => Some(TerminalOutcome::Failed(
       format!("error: nak exited with status {code:?}"),
     )),
-    MultiplexParent::Source(NakProcessEvent::SpawnError { error, .. }) => {
+    MultiplexParent::Inner(NakProcessEvent::SpawnError { error, .. }) => {
       Some(TerminalOutcome::Failed(format!("error: {error}")))
     }
     _ => None,

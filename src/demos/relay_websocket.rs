@@ -1,6 +1,6 @@
 use super::relay_common::{print_publish, print_request};
 use nostr_streams::{
-  ConnectionConfig, Filter, MultiplexSocket, Nip01Codec, Relay, websocket_socket,
+  ConnectionConfig, Filter, Multiplex, Nip01Codec, Relay, websocket_socket,
 };
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ pub async fn run(url: Option<String>, publish: bool) {
 
   let (socket, driver) = websocket_socket(url, ConnectionConfig::default());
   let driver = tokio::spawn(driver);
-  let relay = Relay::new(Nip01Codec::new(MultiplexSocket::new(socket)));
+  let relay = Relay::new(Nip01Codec::new(Multiplex::new(socket)));
   let filter = Filter {
     kinds: Some(vec![1]),
     limit: Some(1),

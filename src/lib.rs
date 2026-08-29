@@ -1,7 +1,9 @@
 //! Composable asynchronous streams for reading from and serving Nostr relays.
 //!
-//! [`transport`] provides protocol-neutral full-duplex sockets. [`relay`]
-//! adds NIP-01 messages, operation streams, concrete backends, and serving.
+//! [`streams`] holds the base read-only and duplex stream contracts every
+//! other layer is written against. [`transport`] implements them over real
+//! full-duplex connections. [`relay`] adds NIP-01 messages, operation streams,
+//! concrete backends, and serving.
 
 /// Core Nostr event and filter value types.
 pub mod event;
@@ -13,6 +15,8 @@ pub mod models;
 pub mod relay;
 /// Observable synchronous and asynchronous event-store traits.
 pub mod store;
+/// Base traits and primitives for read-only and duplex streams.
+pub mod streams;
 /// Protocol-neutral connection and socket building blocks.
 pub mod transport;
 
@@ -30,6 +34,7 @@ pub use models::{
   ModelError, ModelResult, TimelineOptions, event, matching_events, replaceable, timeline,
 };
 pub use relay::*;
+pub use streams::*;
 pub use store::{
   AsyncEventStore, AsyncEventStoreWrite, AsyncStore, AsyncStoreError, EventStoreBackend,
   StoreChange, StoreInsertOutcome, SyncEventStore, SyncEventStoreWrite, SyncStore, evictions,

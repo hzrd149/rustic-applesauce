@@ -1,0 +1,318 @@
+//! Hot multicast sources — shared values already in flight.
+//!
+//! A [`BoxStream`] is *inert*: whoever polls it drives it, and it has one
+//! consumer. The three types here are the opposite — each owns a value or a
+//! feed that exists whether or not anyone is watching, and hands out
+//! independent read-only views of it. They are the primitive every driver in
+//! this crate uses to publish what it produced.
+//!
+//! They differ only in what a *late* subscriber sees:
+//!
+//! | Type | A subscriber joining now receives |
+//! |------|-----------------------------------|
+//! | [`Multicast`] | only values sent after it subscribed |
+//! | [`Latest`] | the current value, then every later one |
+//! | [`Replay`] | the last `n` values, then every later one |
+//!
+//! [`Multicast`] and [`Replay`] are bounded and lossy: a subscriber that falls
+//! behind receives [`StreamError::Lagged`] and continues from the newest
+//! retained value, rather than stalling the sender or its sibling subscribers.
+//! [`Latest`] cannot lag — it only ever holds one value, so a slow subscriber
+//! silently skips intermediate ones.
+
+use super::{BoxStream, StreamError};
+use futures_util::{StreamExt, stream};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, watch};
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_stream::wrappers::{BroadcastStream, WatchStream};
+
+fn lag(error: BroadcastStreamRecvError) -> StreamError {
+  match error {
+    BroadcastStreamRecvError::Lagged(missed) => StreamError::Lagged { missed },
+  }
+}
+
+/// A bounded, lossy fan-out source with no memory.
+///
+/// Sending never blocks and never fails; with no subscribers the value is
+/// simply dropped. Cloning a `Multicast` produces another handle to the same
+/// source, so drivers can hand copies to whatever produces values.
+pub struct Multicast<T> {
+  sender: broadcast::Sender<T>,
+}
+
+impl<T> Clone for Multicast<T> {
+  fn clone(&self) -> Self {
+    Self {
+      sender: self.sender.clone(),
+    }
+  }
+}
+
+impl<T: Clone + Send + 'static> Multicast<T> {
+  /// Creates a source retaining `capacity` values for subscribers to catch up on.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `capacity` is zero.
+  pub fn new(capacity: usize) -> Self {
+    assert!(capacity > 0, "multicast capacity must be non-zero");
+    let (sender, _) = broadcast::channel(capacity);
+    Self { sender }
+  }
+
+  /// Publishes a value, returning how many subscribers it reached.
+  pub fn send(&self, value: T) -> usize {
+    self.sender.send(value).unwrap_or(0)
+  }
+
+  /// Opens an independent view of every value sent from now on.
+  pub fn subscribe(&self) -> BoxStream<Result<T, StreamError>> {
+    Box::pin(BroadcastStream::new(self.sender.subscribe()).map(|value| value.map_err(lag)))
+  }
+
+  /// Returns how many views are currently open.
+  pub fn subscriber_count(&self) -> usize {
+    self.sender.receiver_count()
+  }
+}
+
+/// A source that always holds exactly one current value.
+///
+/// This is the shape of a status or state feed: there is no such thing as an
+/// empty `Latest`, [`get`](Self::get) is always answerable, and every
+/// subscriber's first item is the value at the moment it subscribed.
+pub struct Latest<T> {
+  sender: Arc<watch::Sender<T>>,
+}
+
+impl<T> Clone for Latest<T> {
+  fn clone(&self) -> Self {
+    Self {
+      sender: self.sender.clone(),
+    }
+  }
+}
+
+impl<T: Clone + Send + Sync + 'static> Latest<T> {
+  /// Creates a source already holding `initial`.
+  pub fn new(initial: T) -> Self {
+    Self {
+      sender: Arc::new(watch::Sender::new(initial)),
+    }
+  }
+
+  /// Replaces the current value, returning the one it displaced.
+  pub fn set(&self, value: T) -> T {
+    self.sender.send_replace(value)
+  }
+
+  /// Reads the current value without subscribing.
+  pub fn get(&self) -> T {
+    self.sender.borrow().clone()
+  }
+
+  /// Opens an independent view starting from the current value.
+  pub fn subscribe(&self) -> BoxStream<T> {
+    Box::pin(WatchStream::new(self.sender.subscribe()))
+  }
+
+  /// Resolves with the first value satisfying `predicate`, current one included.
+  ///
+  /// This never misses a qualifying value: the predicate is applied to the
+  /// value present when the wait begins, and then to each replacement.
+  pub async fn wait_for(&self, predicate: impl FnMut(&T) -> bool) -> T {
+    self
+      .sender
+      .subscribe()
+      .wait_for(predicate)
+      .await
+      .expect("sender is held by this handle")
+      .clone()
+  }
+
+  /// Returns how many views are currently open.
+  pub fn subscriber_count(&self) -> usize {
+    self.sender.receiver_count()
+  }
+}
+
+struct ReplayInner<T> {
+  retained: Mutex<VecDeque<T>>,
+  depth: usize,
+  live: broadcast::Sender<T>,
+}
+
+/// A bounded fan-out source that replays its most recent values to newcomers.
+///
+/// A subscriber receives up to `depth` retained values and then continues with
+/// the live feed. Replay and live delivery are established atomically, so a
+/// value sent concurrently with a subscription is delivered exactly once.
+pub struct Replay<T> {
+  inner: Arc<ReplayInner<T>>,
+}
+
+impl<T> Clone for Replay<T> {
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<T: Clone + Send + 'static> Replay<T> {
+  /// Creates a source replaying the last `depth` values to each new subscriber.
+  ///
+  /// `live_capacity` bounds how far a subscriber may fall behind the live feed
+  /// before it lags.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `depth` or `live_capacity` is zero.
+  pub fn new(depth: usize, live_capacity: usize) -> Self {
+    assert!(depth > 0, "replay depth must be non-zero");
+    assert!(live_capacity > 0, "replay live capacity must be non-zero");
+    let (live, _) = broadcast::channel(live_capacity);
+    Self {
+      inner: Arc::new(ReplayInner {
+        retained: Mutex::new(VecDeque::with_capacity(depth)),
+        depth,
+        live,
+      }),
+    }
+  }
+
+  /// Publishes a value, retaining it and returning how many subscribers it reached.
+  pub fn send(&self, value: T) -> usize {
+    let mut retained = self.inner.retained.lock().expect("replay buffer poisoned");
+    if retained.len() == self.inner.depth {
+      retained.pop_front();
+    }
+    retained.push_back(value.clone());
+    // Published while holding the lock, so a concurrent `subscribe` either sees
+    // this value in the replay or receives it live — never both, never neither.
+    self.inner.live.send(value).unwrap_or(0)
+  }
+
+  /// Opens an independent view of the retained values followed by the live feed.
+  pub fn subscribe(&self) -> BoxStream<Result<T, StreamError>> {
+    let retained = self.inner.retained.lock().expect("replay buffer poisoned");
+    let live = BroadcastStream::new(self.inner.live.subscribe());
+    let replayed: Vec<T> = retained.iter().cloned().collect();
+    drop(retained);
+    Box::pin(stream::iter(replayed.into_iter().map(Ok)).chain(live.map(|value| value.map_err(lag))))
+  }
+
+  /// Returns how many views are currently open.
+  pub fn subscriber_count(&self) -> usize {
+    self.inner.live.receiver_count()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{Latest, Multicast, Replay};
+  use super::super::StreamError;
+  use futures_util::StreamExt;
+
+  #[tokio::test]
+  async fn multicast_delivers_to_every_view_but_not_retroactively() {
+    let source = Multicast::new(8);
+    assert_eq!(source.send("dropped"), 0);
+
+    let mut first = source.subscribe();
+    let mut second = source.subscribe();
+    assert_eq!(source.subscriber_count(), 2);
+    assert_eq!(source.send("shared"), 2);
+
+    assert_eq!(first.next().await, Some(Ok("shared")));
+    assert_eq!(second.next().await, Some(Ok("shared")));
+  }
+
+  #[tokio::test]
+  async fn multicast_reports_the_values_a_slow_view_missed() {
+    let source = Multicast::new(2);
+    let mut view = source.subscribe();
+    for value in 0..5 {
+      source.send(value);
+    }
+
+    assert_eq!(view.next().await, Some(Err(StreamError::Lagged { missed: 3 })));
+    assert_eq!(view.next().await, Some(Ok(3)));
+    assert_eq!(view.next().await, Some(Ok(4)));
+  }
+
+  #[tokio::test]
+  async fn latest_starts_every_view_at_the_current_value() {
+    let source = Latest::new("dormant");
+    let mut early = source.subscribe();
+    assert_eq!(early.next().await, Some("dormant"));
+
+    assert_eq!(source.set("open"), "dormant");
+    assert_eq!(source.get(), "open");
+
+    let mut late = source.subscribe();
+    assert_eq!(late.next().await, Some("open"));
+    assert_eq!(early.next().await, Some("open"));
+  }
+
+  #[tokio::test]
+  async fn latest_view_skips_intermediate_values_instead_of_lagging() {
+    let source = Latest::new(0);
+    let mut view = source.subscribe();
+    assert_eq!(view.next().await, Some(0));
+
+    for value in 1..=10 {
+      source.set(value);
+    }
+    assert_eq!(view.next().await, Some(10));
+  }
+
+  #[tokio::test]
+  async fn latest_wait_for_sees_the_current_value_and_later_ones() {
+    let source = Latest::new(0);
+    assert_eq!(source.wait_for(|value| *value == 0).await, 0);
+
+    let writer = source.clone();
+    tokio::spawn(async move {
+      for value in 1..=3 {
+        writer.set(value);
+        tokio::task::yield_now().await;
+      }
+    });
+    assert_eq!(source.wait_for(|value| *value >= 3).await, 3);
+  }
+
+  #[tokio::test]
+  async fn replay_hands_a_late_view_the_retained_values_first() {
+    let source = Replay::new(2, 8);
+    source.send("first");
+    source.send("second");
+    source.send("third");
+
+    let mut view = source.subscribe();
+    assert_eq!(view.next().await, Some(Ok("second")));
+    assert_eq!(view.next().await, Some(Ok("third")));
+
+    source.send("fourth");
+    assert_eq!(view.next().await, Some(Ok("fourth")));
+  }
+
+  #[tokio::test]
+  async fn replay_does_not_duplicate_a_value_across_the_seam() {
+    let source = Replay::new(4, 8);
+    source.send(1);
+    let mut view = source.subscribe();
+    source.send(2);
+
+    assert_eq!(view.next().await, Some(Ok(1)));
+    assert_eq!(view.next().await, Some(Ok(2)));
+    assert!(
+      tokio::time::timeout(std::time::Duration::from_millis(10), view.next())
+        .await
+        .is_err()
+    );
+  }
+}

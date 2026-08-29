@@ -20,35 +20,51 @@ cargo doc --open
 
 ## The concept map
 
+Everything in the left column has a named counterpart in `src/streams/`, which
+is generic and knows nothing about Nostr:
+
 | rxjs (applesauce Relay)              | Rust (this crate)                                 |
 |--------------------------------------|---------------------------------------------------|
-| `Observable<T>`                      | `futures_util::Stream<Item = T>`                  |
+| `Observable<T>`                      | `futures_util::Stream<Item = T>`, boxed as `BoxStream<T>` |
+| `Observer<T>`                        | `streams::Sender`                                 |
+| subscribing to an `Observable`       | `streams::Source::events()`                       |
+| `Subject` (`message$`)               | `streams::Multicast<T>`                           |
+| `BehaviorSubject<Status>` (`status$`) | `streams::Latest<T>`                             |
+| `ReplaySubject<T>`                   | `streams::Replay<T>`                              |
+| `WebSocketSubject` (one shared socket) | `streams::Duplex` + an explicit `streams::Driver` |
 | `Promise` / `firstValueFrom(...)`    | `async fn ... -> Result<T>` (a `Future`)          |
-| `BehaviorSubject<Status>` (`status$`) | `tokio::sync::watch` channel                      |
-| multicast `Subject` (`message$`)     | `tokio::sync::broadcast` channel                  |
-| `WebSocketSubject` (one shared socket) | an explicit driver future owning the `tokio-tungstenite` socket |
 | `filter` / `map` / `takeWhile`       | `StreamExt::filter` / `.map` / `.take_while`      |
-| `share()` / `shareReplay`            | clone the channel receiver — channels *are* hot   |
-| `retry({ delay })`                   | a loop + `tokio::time::sleep`                     |
+| `startWith` / `distinctUntilChanged` | `streams::start_with` / `distinct_until_changed`  |
+| `combineLatest` / `withLatestFrom`   | `streams::combine_latest` / `with_latest_from`    |
+| `switchMap`                          | `streams::switch_map`                             |
+| `share()` / `shareReplay(n)`         | `streams::share` / `share_replay` — each returns a driver |
+| `retry({ delay })`                   | `streams::retry(factory, attempts)`               |
 | unsubscribing a `Subscription`       | dropping the stream (runs `Drop`)                 |
 | `timeout(...)`                       | `tokio::time::timeout(...)`                       |
 
-Two semantic differences worth internalizing early:
+Three semantic differences worth internalizing early:
 
 - **Hot vs cold.** An rxjs observable is *cold*: subscribing starts the work.
   A Rust `Stream` is inert — whoever polls it drives it. The shared socket
   can't live in a `Stream`, so it lives in an explicit driver future that the
-  application may spawn, and streams are just *views* over its channels.
-- **Backpressure.** rxjs buffers unboundedly for slow subscribers;
-  `broadcast` drops messages and tells you via `RecvError::Lagged(n)` /
-  `BroadcastStreamRecvError`. The `broadcast` demo shows the trade-off.
+  application may spawn, and streams are just *views* over its channels. This
+  is why `share` and `share_replay` return a `Driver` and rxjs `share()` does
+  not: someone has to poll the cold source, and this crate never picks for you.
+- **Backpressure.** rxjs buffers unboundedly for slow subscribers; `Multicast`
+  and `Replay` are bounded and report loss as `StreamError::Lagged { missed }`.
+  `Latest` cannot lag — it holds one value, so slow subscribers skip. The
+  `broadcast` demo shows the trade-off.
+- **Resubscription.** rxjs `retry` works because an `Observable` is a cold
+  factory. A Rust `Stream` is single-use, so `streams::retry` takes an explicit
+  `FnMut() -> Stream` factory instead.
 
 ## Tour of the crate
 
 | File                | What's in it |
 |---------------------|--------------|
+| `src/streams/`      | Generic, Nostr-free stream layer: `Source`/`Sender`/`Duplex` traits, the `Multicast`/`Latest`/`Replay` hot sources, and the rxjs-style operators |
 | `src/transport/connection.rs` | Demand leases, reconnect/backoff, epoch-checked sends, and loss-detecting multicast events |
-| `src/transport/socket.rs` | Generic socket contract, multiplex wrapper, WebSocket client, and Unix socket layers |
+| `src/transport/socket.rs` | Frame-splitting `RawRelaySocket` contract, WebSocket client, and Unix socket layers |
 | `src/transport/server.rs` | Accepted WebSocket connections and explicit per-connection drivers |
 | `src/relay/protocol.rs` | Typed NIP-01 messages, client codec, and `req`, `request`, and `publish` streams |
 | `src/relay/server.rs` | Server codec, admission hooks, handlers, sessions, and existing-relay adapter |

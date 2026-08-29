@@ -1,6 +1,6 @@
 use futures_util::StreamExt;
 use nostr_streams::{
-  AllowAll, JsonlConfig, MultiplexSocket, Nip01ServerCodec, Relay, RelayHandler, Socket,
+  AllowAll, JsonlConfig, Multiplex, Nip01ServerCodec, Relay, RelayHandler, Duplex,
   WebSocketAcceptEvent, WebSocketServerConfig, jsonl_socket, serve_relay, websocket_server,
 };
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ pub async fn run(path: Option<String>, bind: String) {
   }
 
   let (backend, backend_driver) = jsonl_socket(&path, JsonlConfig::default());
-  let relay = Relay::new(MultiplexSocket::new(backend));
+  let relay = Relay::new(Multiplex::new(backend));
   let handler = RelayHandler::new(relay.clone());
   let backend_driver = tokio::spawn(backend_driver);
   let mut server = match websocket_server(&bind, WebSocketServerConfig::default()).await {

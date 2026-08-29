@@ -1,11 +1,11 @@
 use futures_util::StreamExt;
 use nostr_streams::{
-  AsyncEventStore, AsyncStore, EventMemory, Filter, StoreChange, SyncStore, ingest, nak_req,
+  AsyncEventStore, AsyncStore, BoxStream, EventMemory, Filter, StoreChange, StreamError, SyncStore,
+  ingest, nak_req,
 };
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 
 type MemoryStore = AsyncStore<SyncStore<EventMemory>>;
 
@@ -60,7 +60,7 @@ fn count_subscriber() -> std::sync::Arc<AtomicU64> {
 }
 
 fn spawn_fast(
-  mut stream: BroadcastStream<StoreChange>,
+  mut stream: BoxStream<Result<StoreChange, StreamError>>,
   counter: std::sync::Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
   tokio::spawn(async move {
@@ -80,7 +80,7 @@ fn spawn_fast(
 
 fn spawn_slow(
   store: MemoryStore,
-  mut stream: BroadcastStream<StoreChange>,
+  mut stream: BoxStream<Result<StoreChange, StreamError>>,
   counter: std::sync::Arc<AtomicU64>,
   missed: std::sync::Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
@@ -94,7 +94,7 @@ fn spawn_slow(
           tokio::time::sleep(Duration::from_millis(700)).await;
         }
         Ok(StoreChange::Evicted(_)) => {}
-        Err(BroadcastStreamRecvError::Lagged(lost)) => {
+        Err(StreamError::Lagged { missed: lost }) => {
           let total = missed.fetch_add(lost, Ordering::Relaxed) + lost;
           println!("[slow] LAGGED — just missed {lost} events ({total} total)");
           for event in store

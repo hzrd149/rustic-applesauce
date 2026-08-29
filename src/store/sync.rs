@@ -1,21 +1,20 @@
 use super::{
   EventStoreBackend, StoreChange, StoreInsertOutcome, SyncEventStore, SyncEventStoreWrite,
 };
+use crate::streams::{BoxStream, Multicast, StreamError};
 use crate::{Event, Filter};
 use std::sync::Arc;
-use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
 
 /// Adds ordered insert and eviction streams to a synchronous storage backend.
 pub struct SyncStore<B> {
   backend: B,
-  changes: broadcast::Sender<StoreChange>,
+  changes: Multicast<StoreChange>,
 }
 
 impl<B> SyncStore<B> {
   pub fn new(backend: B, change_capacity: usize) -> Self {
     assert!(change_capacity > 0, "change capacity must be non-zero");
-    let (changes, _) = broadcast::channel(change_capacity);
+    let changes = Multicast::new(change_capacity);
     Self { backend, changes }
   }
 
@@ -33,8 +32,8 @@ where
   B: EventStoreBackend,
 {
   type Error = B::Error;
-  type StreamError = tokio_stream::wrappers::errors::BroadcastStreamRecvError;
-  type Changes = BroadcastStream<StoreChange>;
+  type StreamError = StreamError;
+  type Changes = BoxStream<Result<StoreChange, StreamError>>;
 
   fn get(&mut self, id: &str) -> Result<Option<Arc<Event>>, Self::Error> {
     self.backend.get(id)
@@ -49,7 +48,7 @@ where
   }
 
   fn subscribe(&self) -> Self::Changes {
-    BroadcastStream::new(self.changes.subscribe())
+    self.changes.subscribe()
   }
 }
 
@@ -60,9 +59,9 @@ where
   fn insert(&mut self, event: Arc<Event>) -> Result<StoreInsertOutcome, Self::Error> {
     let outcome = self.backend.insert(event)?;
     if let StoreInsertOutcome::Inserted { event, evicted } = &outcome {
-      let _ = self.changes.send(StoreChange::Inserted(event.clone()));
+      self.changes.send(StoreChange::Inserted(event.clone()));
       for event in evicted {
-        let _ = self.changes.send(StoreChange::Evicted(event.clone()));
+        self.changes.send(StoreChange::Evicted(event.clone()));
       }
     }
     Ok(outcome)
@@ -71,7 +70,7 @@ where
   fn remove(&mut self, id: &str) -> Result<Option<Arc<Event>>, Self::Error> {
     let removed = self.backend.remove(id)?;
     if let Some(event) = &removed {
-      let _ = self.changes.send(StoreChange::Evicted(event.clone()));
+      self.changes.send(StoreChange::Evicted(event.clone()));
     }
     Ok(removed)
   }

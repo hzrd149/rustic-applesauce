@@ -1,5 +1,5 @@
 use super::relay_common::{print_publish, print_request};
-use nostr_streams::{Event, Filter, JsonlConfig, MultiplexSocket, Relay, jsonl_socket};
+use nostr_streams::{Event, Filter, JsonlConfig, Multiplex, Relay, jsonl_socket};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ pub async fn run(path: Option<String>, publish: bool) {
 
   let (socket, driver) = jsonl_socket(&path, JsonlConfig::default());
   let driver = tokio::spawn(driver);
-  let relay = Relay::new(MultiplexSocket::new(socket));
+  let relay = Relay::new(Multiplex::new(socket));
 
   if temporary || publish {
     println!("[demo] appending a synthetic event");

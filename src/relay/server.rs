@@ -1,7 +1,8 @@
 //! Transport-independent NIP-01 relay serving layers.
 
 use crate::event::{Event, Filter};
-use crate::layered::{BoxEventStream, ParentSignal, RawRelaySocket, SocketSendError};
+use crate::layered::{ParentSignal, RawRelaySocket};
+use crate::streams::{BoxStream, SendError};
 use crate::nip01::{
   ClientMessage, Nip01DecodeError, PublishEvent, Relay, RelayCapability, RelayMessage, ReqEvent,
   TypedRelaySocket, decode_client_message,
@@ -29,9 +30,9 @@ pub trait TypedRelayServerSocket: Clone + Send + Sync + 'static {
   type ParentEvent: Clone + Send + ParentSignal + 'static;
 
   /// Opens a new view of incoming client messages and parent values.
-  fn client_events(&self) -> BoxEventStream<ClientRelayEvent<Self::ParentEvent>>;
+  fn client_events(&self) -> BoxStream<ClientRelayEvent<Self::ParentEvent>>;
   /// Sends one typed NIP-01 response to the connected client.
-  fn send_message(&self, message: RelayMessage) -> BoxFuture<'static, Result<(), SocketSendError>>;
+  fn send_message(&self, message: RelayMessage) -> BoxFuture<'static, Result<(), SendError>>;
   /// Stops the underlying connection.
   fn shutdown(&self);
 }
@@ -57,7 +58,7 @@ impl<S> Nip01ServerCodec<S> {
 impl<S: RawRelaySocket> TypedRelayServerSocket for Nip01ServerCodec<S> {
   type ParentEvent = S::ParentEvent;
 
-  fn client_events(&self) -> BoxEventStream<ClientRelayEvent<Self::ParentEvent>> {
+  fn client_events(&self) -> BoxStream<ClientRelayEvent<Self::ParentEvent>> {
     Box::pin(self.inner.events().map(|event| {
       match S::split_event(event) {
         Ok(crate::connection::SocketFrame::Text(raw)) => decode_client_message(&raw)
@@ -77,12 +78,12 @@ impl<S: RawRelaySocket> TypedRelayServerSocket for Nip01ServerCodec<S> {
     }))
   }
 
-  fn send_message(&self, message: RelayMessage) -> BoxFuture<'static, Result<(), SocketSendError>> {
+  fn send_message(&self, message: RelayMessage) -> BoxFuture<'static, Result<(), SendError>> {
     let socket = self.inner.clone();
     Box::pin(async move {
       let raw = message
         .to_json()
-        .map_err(|error| SocketSendError::Failed(error.to_string()))?;
+        .map_err(|error| SendError::Failed(error.to_string()))?;
       socket.send(crate::connection::SocketFrame::Text(raw)).await
     })
   }
@@ -173,9 +174,9 @@ pub trait RelayServerHandler: Clone + Send + Sync + 'static {
   type ParentEvent: Clone + Send + 'static;
 
   /// Opens a live NIP-01 subscription for the supplied OR filters.
-  fn subscribe(&self, filters: Vec<Filter>) -> BoxEventStream<ServeReqEvent<Self::ParentEvent>>;
+  fn subscribe(&self, filters: Vec<Filter>) -> BoxStream<ServeReqEvent<Self::ParentEvent>>;
   /// Attempts to publish one event and eventually reports its acknowledgement.
-  fn publish(&self, event: Event) -> BoxEventStream<ServePublishEvent<Self::ParentEvent>>;
+  fn publish(&self, event: Event) -> BoxStream<ServePublishEvent<Self::ParentEvent>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,7 +305,7 @@ impl<S: TypedRelaySocket> RelayHandler<S> {
 impl<S: TypedRelaySocket> RelayServerHandler for RelayHandler<S> {
   type ParentEvent = RelayAdapterEvent<S::ParentEvent>;
 
-  fn subscribe(&self, filters: Vec<Filter>) -> BoxEventStream<ServeReqEvent<Self::ParentEvent>> {
+  fn subscribe(&self, filters: Vec<Filter>) -> BoxStream<ServeReqEvent<Self::ParentEvent>> {
     let relay = self.relay.clone();
     let config = self.config.clone();
     let capabilities = relay.capabilities();
@@ -321,7 +322,7 @@ impl<S: TypedRelaySocket> RelayServerHandler for RelayHandler<S> {
     }
   }
 
-  fn publish(&self, event: Event) -> BoxEventStream<ServePublishEvent<Self::ParentEvent>> {
+  fn publish(&self, event: Event) -> BoxStream<ServePublishEvent<Self::ParentEvent>> {
     let relay = self.relay.clone();
     let config = self.config.clone();
     if !relay.capabilities().publish_ack && config.terminal_mapper.is_none() {
@@ -385,7 +386,7 @@ impl<S: TypedRelaySocket> RelayServerHandler for RelayHandler<S> {
   }
 }
 
-fn one_closed<P: Send + 'static>(message: &'static str) -> BoxEventStream<ServeReqEvent<P>> {
+fn one_closed<P: Send + 'static>(message: &'static str) -> BoxStream<ServeReqEvent<P>> {
   Box::pin(futures_util::stream::once(async move {
     ServeReqEvent::Closed(message.into())
   }))
@@ -394,7 +395,7 @@ fn one_closed<P: Send + 'static>(message: &'static str) -> BoxEventStream<ServeR
 fn direct_subscription<S: TypedRelaySocket>(
   relay: Relay<S>,
   filters: Vec<Filter>,
-) -> BoxEventStream<ServeReqEvent<RelayAdapterEvent<S::ParentEvent>>> {
+) -> BoxStream<ServeReqEvent<RelayAdapterEvent<S::ParentEvent>>> {
   Box::pin(stream! {
     let mut request = relay.req(filters);
     while let Some(value) = request.next().await {
@@ -433,7 +434,7 @@ fn snapshot_then_follow<S: TypedRelaySocket>(
   filters: Vec<Filter>,
   multiple_filters: bool,
   config: RelayAdapterConfig<S::ParentEvent>,
-) -> BoxEventStream<ServeReqEvent<RelayAdapterEvent<S::ParentEvent>>> {
+) -> BoxStream<ServeReqEvent<RelayAdapterEvent<S::ParentEvent>>> {
   Box::pin(stream! {
     let groups = if multiple_filters {
       vec![filters]
@@ -509,9 +510,9 @@ fn snapshot_then_follow<S: TypedRelaySocket>(
 }
 
 fn tag_req<P: Clone + Send + 'static>(
-  stream: BoxEventStream<ReqEvent<P>>,
+  stream: BoxStream<ReqEvent<P>>,
   side: RequestSide,
-) -> BoxEventStream<(RequestSide, ReqEvent<P>)> {
+) -> BoxStream<(RequestSide, ReqEvent<P>)> {
   Box::pin(stream.map(move |event| (side, event)))
 }
 
@@ -527,13 +528,13 @@ pub enum RelayServerEvent<SP, HP> {
   SubscriptionStarted(String),
   SubscriptionReplaced(String),
   SubscriptionClosed(String),
-  SendError(String),
+  LeaseSendError(String),
   Stopped,
 }
 
 /// Stream that drives one connection's messages and concurrent operations.
 pub struct RelayServerSession<SP, HP> {
-  inner: BoxEventStream<RelayServerEvent<SP, HP>>,
+  inner: BoxStream<RelayServerEvent<SP, HP>>,
 }
 
 impl<SP, HP> Stream for RelayServerSession<SP, HP> {
@@ -560,8 +561,8 @@ where
 {
   let inner = stream! {
     let mut clients = socket.client_events();
-    let mut subscriptions: StreamMap<String, BoxEventStream<ServeReqEvent<H::ParentEvent>>> = StreamMap::new();
-    let mut publications: StreamMap<(u64, String), BoxEventStream<ServePublishEvent<H::ParentEvent>>> = StreamMap::new();
+    let mut subscriptions: StreamMap<String, BoxStream<ServeReqEvent<H::ParentEvent>>> = StreamMap::new();
+    let mut publications: StreamMap<(u64, String), BoxStream<ServePublishEvent<H::ParentEvent>>> = StreamMap::new();
     let mut next_publication = 1u64;
     loop {
       tokio::select! {
@@ -575,7 +576,7 @@ where
             yield RelayServerEvent::DecodeError(error.clone());
             let response = RelayMessage::Notice(format!("error: {}", error.error));
             if let Err(send_error) = socket.send_message(response.clone()).await {
-              yield RelayServerEvent::SendError(send_error.to_string());
+              yield RelayServerEvent::LeaseSendError(send_error.to_string());
               break;
             }
             yield RelayServerEvent::Sent(response);
@@ -596,7 +597,7 @@ where
                   yield RelayServerEvent::AdmissionRejected(rejection.reason.clone());
                   let response = RelayMessage::Closed { id, message: rejection.reason };
                   if let Err(error) = socket.send_message(response.clone()).await {
-                    yield RelayServerEvent::SendError(error.to_string());
+                    yield RelayServerEvent::LeaseSendError(error.to_string());
                     break;
                   }
                   yield RelayServerEvent::Sent(response);
@@ -622,7 +623,7 @@ where
                     message: rejection.reason,
                   };
                   if let Err(error) = socket.send_message(response.clone()).await {
-                    yield RelayServerEvent::SendError(error.to_string());
+                    yield RelayServerEvent::LeaseSendError(error.to_string());
                     break;
                   }
                   yield RelayServerEvent::Sent(response);
@@ -645,7 +646,7 @@ where
             if let Some(response) = response {
               let terminal = matches!(response, RelayMessage::Closed { .. });
               if let Err(error) = socket.send_message(response.clone()).await {
-                yield RelayServerEvent::SendError(error.to_string());
+                yield RelayServerEvent::LeaseSendError(error.to_string());
                 break;
               }
               yield RelayServerEvent::Sent(response);
@@ -664,7 +665,7 @@ where
             };
             if let Some(response) = response {
               if let Err(error) = socket.send_message(response.clone()).await {
-                yield RelayServerEvent::SendError(error.to_string());
+                yield RelayServerEvent::LeaseSendError(error.to_string());
                 break;
               }
               yield RelayServerEvent::Sent(response);
@@ -687,7 +688,7 @@ where
 mod tests {
   use super::*;
   use crate::jsonl::{JsonlConfig, jsonl_socket};
-  use crate::layered::{MultiplexParent, MultiplexSocket, Socket};
+  use crate::streams::{MultiplexParent, Multiplex, Duplex};
   use crate::nak::{NakConfig, NakProcessEvent, nak_socket};
   use crate::nip01::decode_relay_message;
   use crate::server_transport::{WebSocketAcceptEvent, WebSocketServerConfig, websocket_server};
@@ -705,7 +706,7 @@ mod tests {
     ));
     let _ = tokio::fs::remove_file(&path).await;
     let (backend, backend_driver) = jsonl_socket(&path, JsonlConfig::default());
-    let relay = Relay::new(MultiplexSocket::new(backend));
+    let relay = Relay::new(Multiplex::new(backend));
     let backend_driver = tokio::spawn(backend_driver);
     let mut server = websocket_server("127.0.0.1:0", WebSocketServerConfig::default())
       .await
@@ -814,16 +815,16 @@ mod tests {
         ..NakConfig::default()
       },
     );
-    let relay = Relay::new(MultiplexSocket::new(backend));
+    let relay = Relay::new(Multiplex::new(backend));
     let driver = tokio::spawn(driver);
     let config = RelayAdapterConfig::default()
       .snapshot_then_follow()
       .split_unsupported_filters(true)
       .with_terminal_mapper(|parent: &MultiplexParent<NakProcessEvent>| match parent {
-        MultiplexParent::Source(NakProcessEvent::Exited { success: true, .. }) => {
+        MultiplexParent::Inner(NakProcessEvent::Exited { success: true, .. }) => {
           Some(TerminalOutcome::Succeeded(String::new()))
         }
-        MultiplexParent::Source(NakProcessEvent::Exited { .. }) => {
+        MultiplexParent::Inner(NakProcessEvent::Exited { .. }) => {
           Some(TerminalOutcome::Failed("error: nak failed".into()))
         }
         _ => None,

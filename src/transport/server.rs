@@ -1,7 +1,8 @@
 //! Accepted WebSocket transports for relay servers.
 
 use crate::connection::SocketFrame;
-use crate::layered::{BoxEventStream, ParentSignal, RawRelaySocket, Socket, SocketSendError};
+use crate::layered::{ParentSignal, RawRelaySocket};
+use crate::streams::{BoxStream, Duplex, Multicast, SendError, Sender, Source, StreamError};
 use futures_util::future::BoxFuture;
 use futures_util::{Future, SinkExt, Stream, StreamExt};
 use std::fmt;
@@ -11,8 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
-use tokio::sync::{broadcast, mpsc};
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig as TungsteniteConfig};
 
@@ -191,7 +191,7 @@ pub struct ServerWebSocket {
   connection_id: u64,
   peer_addr: SocketAddr,
   commands: mpsc::Sender<ServerCommand>,
-  events: broadcast::Sender<ServerWebSocketEvent>,
+  events: Multicast<ServerWebSocketEvent>,
   stopped: Arc<AtomicBool>,
 }
 
@@ -207,47 +207,52 @@ impl ServerWebSocket {
   }
 }
 
-impl Socket for ServerWebSocket {
-  type Outbound = SocketFrame;
+impl Source for ServerWebSocket {
   type Event = ServerWebSocketEvent;
 
-  fn events(&self) -> BoxEventStream<Self::Event> {
+  fn events(&self) -> BoxStream<Self::Event> {
     let opened = ServerWebSocketEvent::Opened {
       connection_id: self.connection_id,
       peer_addr: self.peer_addr,
     };
     let initial = futures_util::stream::once(async move { opened });
-    let live = BroadcastStream::new(self.events.subscribe()).map(|event| match event {
+    let live = self.events.subscribe().map(|event| match event {
       Ok(event) => event,
-      Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(missed)) => {
+      Err(StreamError::Lagged { missed }) => {
         ServerWebSocketEvent::Lagged { missed }
       }
     });
     Box::pin(initial.chain(live))
   }
+}
 
-  fn send(&self, value: Self::Outbound) -> BoxFuture<'static, Result<(), SocketSendError>> {
+impl Sender for ServerWebSocket {
+  type Outbound = SocketFrame;
+
+  fn send(&self, value: Self::Outbound) -> BoxFuture<'static, Result<(), SendError>> {
     let commands = self.commands.clone();
     Box::pin(async move {
       commands
         .send(ServerCommand::Frame(value))
         .await
-        .map_err(|_| SocketSendError::Stopped)
+        .map_err(|_| SendError::Stopped)
     })
   }
 
-  fn try_send(&self, value: Self::Outbound) -> Result<(), SocketSendError> {
+  fn try_send(&self, value: Self::Outbound) -> Result<(), SendError> {
     self
       .commands
       .try_send(ServerCommand::Frame(value))
       .map_err(|error| match error {
         mpsc::error::TrySendError::Full(_) => {
-          SocketSendError::Failed("server WebSocket command queue is full".into())
+          SendError::Failed("server WebSocket command queue is full".into())
         }
-        mpsc::error::TrySendError::Closed(_) => SocketSendError::Stopped,
+        mpsc::error::TrySendError::Closed(_) => SendError::Stopped,
       })
   }
+}
 
+impl Duplex for ServerWebSocket {
   fn shutdown(&self) {
     self.stopped.store(true, Ordering::Release);
     let _ = self.commands.try_send(ServerCommand::Shutdown);
@@ -307,7 +312,7 @@ fn accepted_socket(
   config: &WebSocketServerConfig,
 ) -> (ServerWebSocket, ServerWebSocketDriver) {
   let (commands_tx, commands_rx) = mpsc::channel(config.command_capacity);
-  let (events_tx, _) = broadcast::channel(config.event_capacity);
+  let events_tx = Multicast::new(config.event_capacity);
   let stopped = Arc::new(AtomicBool::new(false));
   let socket = ServerWebSocket {
     connection_id,
@@ -325,7 +330,7 @@ fn accepted_socket(
 async fn run_connection(
   websocket: WebSocketStream<TcpStream>,
   mut commands: mpsc::Receiver<ServerCommand>,
-  events: broadcast::Sender<ServerWebSocketEvent>,
+  events: Multicast<ServerWebSocketEvent>,
   stopped: Arc<AtomicBool>,
 ) -> Result<(), ServerWebSocketDriverError> {
   let (mut writer, mut reader) = websocket.split();
@@ -336,7 +341,7 @@ async fn run_connection(
         Some(ServerCommand::Frame(frame)) => {
           if let Err(error) = writer.send(frame_to_message(frame)).await {
             let error = error.to_string();
-            let _ = events.send(ServerWebSocketEvent::Error(error.clone()));
+            events.send(ServerWebSocketEvent::Error(error.clone()));
             failure = Some(ServerWebSocketDriverError(error));
             break;
           }
@@ -345,26 +350,26 @@ async fn run_connection(
       },
       incoming = reader.next() => match incoming {
         Some(Ok(Message::Text(text))) => {
-          let _ = events.send(ServerWebSocketEvent::Frame(SocketFrame::Text(text.to_string())));
+          events.send(ServerWebSocketEvent::Frame(SocketFrame::Text(text.to_string())));
         }
         Some(Ok(Message::Binary(bytes))) => {
-          let _ = events.send(ServerWebSocketEvent::Frame(SocketFrame::Binary(bytes.to_vec())));
+          events.send(ServerWebSocketEvent::Frame(SocketFrame::Binary(bytes.to_vec())));
         }
         Some(Ok(Message::Ping(bytes))) => {
           if let Err(error) = writer.send(Message::Pong(bytes)).await {
             let error = error.to_string();
-            let _ = events.send(ServerWebSocketEvent::Error(error.clone()));
+            events.send(ServerWebSocketEvent::Error(error.clone()));
             failure = Some(ServerWebSocketDriverError(error));
             break;
           }
         }
         Some(Ok(Message::Close(_))) | None => {
-          let _ = events.send(ServerWebSocketEvent::Closed);
+          events.send(ServerWebSocketEvent::Closed);
           break;
         }
         Some(Ok(_)) => {}
         Some(Err(error)) => {
-          let _ = events.send(ServerWebSocketEvent::Error(error.to_string()));
+          events.send(ServerWebSocketEvent::Error(error.to_string()));
           break;
         }
       }
@@ -375,7 +380,7 @@ async fn run_connection(
   }
   let _ = writer.close().await;
   stopped.store(true, Ordering::Release);
-  let _ = events.send(ServerWebSocketEvent::Stopped);
+  events.send(ServerWebSocketEvent::Stopped);
   match failure {
     Some(error) => Err(error),
     None => Ok(()),
