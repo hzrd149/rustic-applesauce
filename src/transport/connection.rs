@@ -1,0 +1,1222 @@
+//! Demand-driven, protocol-neutral connection primitives.
+//!
+//! [`managed_socket`] creates a cheap, cloneable [`ManagedSocket`] and an
+//! explicit [`SocketDriver`]. The driver owns the full-duplex transport but
+//! does not run until the caller spawns or awaits it.
+
+use futures_util::future::BoxFuture;
+use futures_util::{Future, Sink, SinkExt, Stream, StreamExt};
+use std::fmt;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
+use tokio::time::{Instant, timeout};
+use tokio_stream::wrappers::{BroadcastStream, WatchStream};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+/// Identifies one successfully opened transport instance.
+pub type ConnectionEpoch = u64;
+
+/// Application data carried by the WebSocket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketFrame {
+  Text(String),
+  Binary(Vec<u8>),
+}
+
+/// A recoverable transport or connection failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionError {
+  Connect(String),
+  ConnectTimeout,
+  Read(String),
+  Write(String),
+  RemoteClosed(Option<String>),
+}
+
+impl fmt::Display for ConnectionError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Connect(error) => write!(f, "connection failed: {error}"),
+      Self::ConnectTimeout => f.write_str("connection attempt timed out"),
+      Self::Read(error) => write!(f, "socket read failed: {error}"),
+      Self::Write(error) => write!(f, "socket write failed: {error}"),
+      Self::RemoteClosed(Some(reason)) => write!(f, "remote closed the socket: {reason}"),
+      Self::RemoteClosed(None) => f.write_str("remote closed the socket"),
+    }
+  }
+}
+
+impl std::error::Error for ConnectionError {}
+
+/// Latest lifecycle state. This is delivered through a `watch` channel.
+#[derive(Clone, Debug)]
+pub enum ConnectionState {
+  Dormant,
+  Connecting {
+    attempt: u32,
+  },
+  Open {
+    epoch: ConnectionEpoch,
+  },
+  KeepingAlive {
+    epoch: ConnectionEpoch,
+    until: Instant,
+  },
+  BackingOff {
+    attempt: u32,
+    retry_at: Instant,
+    error: Arc<ConnectionError>,
+  },
+  ShuttingDown,
+  Stopped,
+}
+
+impl ConnectionState {
+  /// Returns the active transport epoch for open and keep-alive states.
+  pub fn epoch(&self) -> Option<ConnectionEpoch> {
+    match self {
+      Self::Open { epoch } | Self::KeepingAlive { epoch, .. } => Some(*epoch),
+      _ => None,
+    }
+  }
+
+  /// Returns whether application frames may currently be sent.
+  pub fn is_open(&self) -> bool {
+    self.epoch().is_some()
+  }
+}
+
+/// Loss-detecting event stream emitted by the driver.
+#[derive(Clone, Debug)]
+pub enum ConnectionEvent {
+  Opened {
+    epoch: ConnectionEpoch,
+  },
+  Frame {
+    epoch: ConnectionEpoch,
+    frame: Arc<SocketFrame>,
+  },
+  Disconnected {
+    epoch: Option<ConnectionEpoch>,
+    cause: Arc<ConnectionError>,
+    retrying: bool,
+  },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// Reports that a bounded event subscriber missed values.
+pub enum StreamError {
+  Lagged { missed: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// Failure to send through a managed connection lease.
+pub enum SendError {
+  NotOpen,
+  StaleEpoch {
+    expected: ConnectionEpoch,
+    actual: Option<ConnectionEpoch>,
+  },
+  DriverStopped,
+  Write(ConnectionError),
+}
+
+impl fmt::Display for SendError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::NotOpen => f.write_str("socket is not open"),
+      Self::StaleEpoch { expected, actual } => {
+        write!(
+          f,
+          "connection epoch {expected} is stale (current: {actual:?})"
+        )
+      }
+      Self::DriverStopped => f.write_str("connection driver stopped"),
+      Self::Write(error) => error.fmt(f),
+    }
+  }
+}
+
+impl std::error::Error for SendError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// Fatal invariant failure returned by the connection driver.
+pub enum DriverError {
+  Internal(String),
+}
+
+impl fmt::Display for DriverError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Internal(error) => write!(f, "connection driver failed: {error}"),
+    }
+  }
+}
+
+impl std::error::Error for DriverError {}
+
+/// Exponential retry settings. Attempts are unlimited while demand exists.
+#[derive(Clone, Debug)]
+pub struct BackoffConfig {
+  /// Delay before the first retry.
+  pub initial_delay: Duration,
+  /// Multiplier applied after each failed attempt.
+  pub multiplier: f64,
+  /// Upper bound for a retry delay.
+  pub max_delay: Duration,
+}
+
+impl Default for BackoffConfig {
+  fn default() -> Self {
+    Self {
+      initial_delay: Duration::from_secs(1),
+      multiplier: 1.5,
+      max_delay: Duration::from_secs(5 * 60),
+    }
+  }
+}
+
+impl BackoffConfig {
+  fn delay(&self, failed_attempt: u32) -> Duration {
+    let exponent = failed_attempt.saturating_sub(1) as i32;
+    let seconds = self.initial_delay.as_secs_f64() * self.multiplier.powi(exponent);
+    Duration::from_secs_f64(seconds.min(self.max_delay.as_secs_f64()))
+  }
+}
+
+#[derive(Clone, Debug)]
+/// Demand, buffering, timeout, and retry settings for a managed connection.
+pub struct ConnectionConfig {
+  /// Time the last released demand keeps an open connection alive.
+  pub idle_timeout: Duration,
+  /// Maximum duration of one connector attempt.
+  pub connect_timeout: Duration,
+  /// Number of outbound commands buffered by the driver.
+  pub command_capacity: usize,
+  /// Number of multicast events retained for slow subscribers.
+  pub event_capacity: usize,
+  /// Retry schedule applied while connection demand remains.
+  pub backoff: BackoffConfig,
+}
+
+impl Default for ConnectionConfig {
+  fn default() -> Self {
+    Self {
+      idle_timeout: Duration::from_secs(30),
+      connect_timeout: Duration::from_secs(10),
+      command_capacity: 64,
+      event_capacity: 256,
+      backoff: BackoffConfig::default(),
+    }
+  }
+}
+
+/// A boxed full-duplex data transport used by the connection driver.
+pub trait DuplexTransport:
+  Stream<Item = Result<SocketFrame, ConnectionError>>
+  + Sink<SocketFrame, Error = ConnectionError>
+  + Send
+  + Unpin
+{
+}
+
+impl<T> DuplexTransport for T where
+  T: Stream<Item = Result<SocketFrame, ConnectionError>>
+    + Sink<SocketFrame, Error = ConnectionError>
+    + Send
+    + Unpin
+{
+}
+
+/// Type-erased full-duplex transport returned by a connector.
+pub type BoxTransport = Pin<Box<dyn DuplexTransport>>;
+
+/// Creates a fresh transport for every connection attempt.
+pub trait TransportConnector: Send + Sync + 'static {
+  /// Opens one fresh transport for the supplied endpoint.
+  fn connect(&self, url: Arc<str>) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>>;
+}
+
+/// Native Tokio connector backed by `tokio-tungstenite` and rustls.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TokioWebSocketConnector;
+
+impl TransportConnector for TokioWebSocketConnector {
+  fn connect(&self, url: Arc<str>) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
+    Box::pin(async move {
+      let (socket, _) = connect_async(url.as_ref())
+        .await
+        .map_err(|error| ConnectionError::Connect(error.to_string()))?;
+      Ok(Box::pin(TokioTransport { socket }) as BoxTransport)
+    })
+  }
+}
+
+struct TokioTransport {
+  socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+impl Stream for TokioTransport {
+  type Item = Result<SocketFrame, ConnectionError>;
+
+  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    loop {
+      match Pin::new(&mut self.socket).poll_next(cx) {
+        Poll::Ready(Some(Ok(Message::Text(text)))) => {
+          return Poll::Ready(Some(Ok(SocketFrame::Text(text.to_string()))));
+        }
+        Poll::Ready(Some(Ok(Message::Binary(bytes)))) => {
+          return Poll::Ready(Some(Ok(SocketFrame::Binary(bytes.to_vec()))));
+        }
+        Poll::Ready(Some(Ok(Message::Close(frame)))) => {
+          let reason = frame.map(|frame| {
+            if frame.reason.is_empty() {
+              frame.code.to_string()
+            } else {
+              format!("{}: {}", frame.code, frame.reason)
+            }
+          });
+          return Poll::Ready(Some(Err(ConnectionError::RemoteClosed(reason))));
+        }
+        Poll::Ready(Some(Ok(Message::Ping(_)))) | Poll::Ready(Some(Ok(Message::Pong(_)))) => {
+          let _ = Pin::new(&mut self.socket).poll_flush(cx);
+        }
+        Poll::Ready(Some(Ok(Message::Frame(_)))) => {}
+        Poll::Ready(Some(Err(error))) => {
+          return Poll::Ready(Some(Err(ConnectionError::Read(error.to_string()))));
+        }
+        Poll::Ready(None) => return Poll::Ready(None),
+        Poll::Pending => return Poll::Pending,
+      }
+    }
+  }
+}
+
+impl Sink<SocketFrame> for TokioTransport {
+  type Error = ConnectionError;
+
+  fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    Pin::new(&mut self.socket)
+      .poll_ready(cx)
+      .map_err(|error| ConnectionError::Write(error.to_string()))
+  }
+
+  fn start_send(mut self: Pin<&mut Self>, item: SocketFrame) -> Result<(), Self::Error> {
+    let message = match item {
+      SocketFrame::Text(text) => Message::Text(text.into()),
+      SocketFrame::Binary(bytes) => Message::Binary(bytes.into()),
+    };
+    Pin::new(&mut self.socket)
+      .start_send(message)
+      .map_err(|error| ConnectionError::Write(error.to_string()))
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    Pin::new(&mut self.socket)
+      .poll_flush(cx)
+      .map_err(|error| ConnectionError::Write(error.to_string()))
+  }
+
+  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    Pin::new(&mut self.socket)
+      .poll_close(cx)
+      .map_err(|error| ConnectionError::Write(error.to_string()))
+  }
+}
+
+enum Command {
+  Send {
+    epoch: ConnectionEpoch,
+    frame: SocketFrame,
+    result: oneshot::Sender<Result<(), SendError>>,
+  },
+}
+
+struct Shared {
+  commands: mpsc::Sender<Command>,
+  events: broadcast::Sender<ConnectionEvent>,
+  state: watch::Sender<ConnectionState>,
+  demand: AtomicUsize,
+  handles: AtomicUsize,
+  shutdown: AtomicBool,
+  changed: Notify,
+}
+
+impl Shared {
+  fn has_demand(&self) -> bool {
+    self.demand.load(Ordering::Acquire) > 0
+  }
+
+  fn should_stop(&self) -> bool {
+    self.shutdown.load(Ordering::Acquire)
+      || (self.handles.load(Ordering::Acquire) == 0 && !self.has_demand())
+  }
+
+  fn set_state(&self, state: ConnectionState) {
+    self.state.send_replace(state);
+  }
+}
+
+/// Cloneable command and observation handle. Cloning never opens a socket.
+pub struct ManagedSocket {
+  shared: Arc<Shared>,
+}
+
+impl Clone for ManagedSocket {
+  fn clone(&self) -> Self {
+    self.shared.handles.fetch_add(1, Ordering::AcqRel);
+    Self {
+      shared: self.shared.clone(),
+    }
+  }
+}
+
+impl Drop for ManagedSocket {
+  fn drop(&mut self) {
+    self.shared.handles.fetch_sub(1, Ordering::AcqRel);
+    self.shared.changed.notify_one();
+  }
+}
+
+impl ManagedSocket {
+  /// Acquires connection demand without subscribing to incoming events.
+  pub fn lease(&self) -> ConnectionLease {
+    ConnectionLease::new(self.shared.clone())
+  }
+
+  /// Subscribes to connection events and holds demand until the stream drops.
+  pub fn subscribe(&self) -> SocketEvents {
+    SocketEvents {
+      inner: BroadcastStream::new(self.shared.events.subscribe()),
+      lease: self.lease(),
+    }
+  }
+
+  /// Watches only the latest lifecycle state and does not create demand.
+  pub fn state(&self) -> WatchStream<ConnectionState> {
+    WatchStream::new(self.shared.state.subscribe())
+  }
+
+  /// Returns the latest lifecycle state without creating connection demand.
+  pub fn current_state(&self) -> ConnectionState {
+    self.shared.state.borrow().clone()
+  }
+
+  /// Enqueues a frame for the currently open epoch without waiting for its
+  /// write acknowledgement. This is intended for best-effort cleanup from a
+  /// stream's `Drop` implementation.
+  pub fn try_send(&self, frame: SocketFrame) -> Result<(), SendError> {
+    let epoch = self
+      .shared
+      .state
+      .borrow()
+      .epoch()
+      .ok_or(SendError::NotOpen)?;
+    let (result, _response) = oneshot::channel();
+    self
+      .shared
+      .commands
+      .try_send(Command::Send {
+        epoch,
+        frame,
+        result,
+      })
+      .map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => SendError::NotOpen,
+        mpsc::error::TrySendError::Closed(_) => SendError::DriverStopped,
+      })
+  }
+
+  /// Permanently stops this driver. A stopped socket cannot be restarted.
+  pub fn shutdown(&self) {
+    self.shared.shutdown.store(true, Ordering::Release);
+    self.shared.changed.notify_waiters();
+  }
+}
+
+/// RAII demand token used by higher-level operations.
+pub struct ConnectionLease {
+  shared: Arc<Shared>,
+}
+
+impl ConnectionLease {
+  fn new(shared: Arc<Shared>) -> Self {
+    shared.demand.fetch_add(1, Ordering::AcqRel);
+    shared.changed.notify_one();
+    Self { shared }
+  }
+
+  /// Waits until the driver has an open transport and returns its epoch.
+  pub async fn wait_open(&self) -> Result<ConnectionEpoch, SendError> {
+    let mut state = self.shared.state.subscribe();
+    loop {
+      let current = state.borrow_and_update().clone();
+      if let Some(epoch) = current.epoch() {
+        return Ok(epoch);
+      }
+      if matches!(current, ConnectionState::Stopped) {
+        return Err(SendError::DriverStopped);
+      }
+      state
+        .changed()
+        .await
+        .map_err(|_| SendError::DriverStopped)?;
+    }
+  }
+
+  /// Writes only if `epoch` is still the active transport epoch.
+  /// Sends a frame only if the supplied epoch is still current.
+  /// Sends a frame only if the supplied epoch is still current.
+  pub async fn send(&self, epoch: ConnectionEpoch, frame: SocketFrame) -> Result<(), SendError> {
+    let actual = self.shared.state.borrow().epoch();
+    match actual {
+      Some(actual) if actual == epoch => {}
+      Some(actual) => {
+        return Err(SendError::StaleEpoch {
+          expected: epoch,
+          actual: Some(actual),
+        });
+      }
+      None => return Err(SendError::NotOpen),
+    }
+
+    let (result, response) = oneshot::channel();
+    self
+      .shared
+      .commands
+      .send(Command::Send {
+        epoch,
+        frame,
+        result,
+      })
+      .await
+      .map_err(|_| SendError::DriverStopped)?;
+    response.await.map_err(|_| SendError::DriverStopped)?
+  }
+}
+
+impl Drop for ConnectionLease {
+  fn drop(&mut self) {
+    self.shared.demand.fetch_sub(1, Ordering::AcqRel);
+    self.shared.changed.notify_one();
+  }
+}
+
+/// A multicast event receiver which also owns a connection lease.
+pub struct SocketEvents {
+  inner: BroadcastStream<ConnectionEvent>,
+  lease: ConnectionLease,
+}
+
+impl SocketEvents {
+  /// Waits until the shared transport opens and returns its current epoch.
+  pub async fn wait_open(&self) -> Result<ConnectionEpoch, SendError> {
+    self.lease.wait_open().await
+  }
+
+  /// Sends a frame only if the supplied epoch is still current.
+  pub async fn send(&self, epoch: ConnectionEpoch, frame: SocketFrame) -> Result<(), SendError> {
+    self.lease.send(epoch, frame).await
+  }
+}
+
+impl Stream for SocketEvents {
+  type Item = Result<ConnectionEvent, StreamError>;
+
+  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    match Pin::new(&mut self.inner).poll_next(cx) {
+      Poll::Ready(Some(Ok(event))) => Poll::Ready(Some(Ok(event))),
+      Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(StreamError::Lagged {
+        missed: match error {
+          tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(missed) => missed,
+        },
+      }))),
+      Poll::Ready(None) => Poll::Ready(None),
+      Poll::Pending => Poll::Pending,
+    }
+  }
+}
+
+/// Explicit future which owns the socket and all lifecycle transitions.
+#[must_use = "the connection does nothing until SocketDriver is spawned or awaited"]
+pub struct SocketDriver {
+  future: Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send>>,
+}
+
+impl Future for SocketDriver {
+  type Output = Result<(), DriverError>;
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    self.future.as_mut().poll(cx)
+  }
+}
+
+/// Creates a demand-driven WebSocket using the native Tokio connector.
+pub fn managed_socket(
+  url: impl Into<Arc<str>>,
+  config: ConnectionConfig,
+) -> (ManagedSocket, SocketDriver) {
+  managed_socket_with_connector(url, config, Arc::new(TokioWebSocketConnector))
+}
+
+/// Creates a demand-driven socket using a caller-supplied transport connector.
+pub fn managed_socket_with_connector(
+  url: impl Into<Arc<str>>,
+  config: ConnectionConfig,
+  connector: Arc<dyn TransportConnector>,
+) -> (ManagedSocket, SocketDriver) {
+  assert!(
+    config.command_capacity > 0,
+    "command capacity must be non-zero"
+  );
+  assert!(config.event_capacity > 0, "event capacity must be non-zero");
+
+  let (command_tx, command_rx) = mpsc::channel(config.command_capacity);
+  let (event_tx, _) = broadcast::channel(config.event_capacity);
+  let (state_tx, _) = watch::channel(ConnectionState::Dormant);
+  let shared = Arc::new(Shared {
+    commands: command_tx,
+    events: event_tx,
+    state: state_tx,
+    demand: AtomicUsize::new(0),
+    handles: AtomicUsize::new(1),
+    shutdown: AtomicBool::new(false),
+    changed: Notify::new(),
+  });
+  let socket = ManagedSocket {
+    shared: shared.clone(),
+  };
+  let runner = DriverRunner {
+    url: url.into(),
+    config,
+    connector,
+    shared,
+    commands: command_rx,
+    epoch: 0,
+  };
+  let driver = SocketDriver {
+    future: Box::pin(runner.run()),
+  };
+  (socket, driver)
+}
+
+struct DriverRunner {
+  url: Arc<str>,
+  config: ConnectionConfig,
+  connector: Arc<dyn TransportConnector>,
+  shared: Arc<Shared>,
+  commands: mpsc::Receiver<Command>,
+  epoch: ConnectionEpoch,
+}
+
+enum OpenExit {
+  Idle,
+  Disconnected(ConnectionError),
+  Stop,
+}
+
+impl DriverRunner {
+  async fn run(mut self) -> Result<(), DriverError> {
+    let mut attempt = 0u32;
+    loop {
+      if self.shared.should_stop() {
+        break;
+      }
+      if !self.shared.has_demand() {
+        self.shared.set_state(ConnectionState::Dormant);
+        tokio::select! {
+          _ = self.shared.changed.notified() => continue,
+          command = self.commands.recv() => Self::reject_command(command, SendError::NotOpen),
+        }
+        continue;
+      }
+
+      attempt += 1;
+      self
+        .shared
+        .set_state(ConnectionState::Connecting { attempt });
+      let connection = timeout(
+        self.config.connect_timeout,
+        self.connector.connect(self.url.clone()),
+      );
+      tokio::pin!(connection);
+      let connected = loop {
+        tokio::select! {
+          _ = self.shared.changed.notified() => {
+            if self.shared.should_stop() || !self.shared.has_demand() {
+              break None;
+            }
+          }
+          command = self.commands.recv() => {
+            Self::reject_command(command, SendError::NotOpen);
+          }
+          result = &mut connection => {
+            break Some(match result {
+              Ok(result) => result,
+              Err(_) => Err(ConnectionError::ConnectTimeout),
+            });
+          }
+        }
+      };
+      let Some(connected) = connected else {
+        continue;
+      };
+
+      match connected {
+        Ok(transport) => {
+          self.epoch = self.epoch.wrapping_add(1).max(1);
+          attempt = 0;
+          let epoch = self.epoch;
+          self.shared.set_state(ConnectionState::Open { epoch });
+          let _ = self.shared.events.send(ConnectionEvent::Opened { epoch });
+          match self.run_open(transport, epoch).await {
+            OpenExit::Idle => continue,
+            OpenExit::Stop => break,
+            OpenExit::Disconnected(error) => {
+              let retrying = self.shared.has_demand() && !self.shared.should_stop();
+              let error = Arc::new(error);
+              let _ = self.shared.events.send(ConnectionEvent::Disconnected {
+                epoch: Some(epoch),
+                cause: error.clone(),
+                retrying,
+              });
+              if retrying {
+                let _ = self.back_off(1, error).await;
+                attempt = 0;
+                continue;
+              }
+            }
+          }
+        }
+        Err(error) => {
+          let retrying = self.shared.has_demand() && !self.shared.should_stop();
+          let error = Arc::new(error);
+          let _ = self.shared.events.send(ConnectionEvent::Disconnected {
+            epoch: None,
+            cause: error.clone(),
+            retrying,
+          });
+          if retrying && self.back_off(attempt, error).await {
+            continue;
+          }
+        }
+      }
+    }
+
+    self.shared.set_state(ConnectionState::ShuttingDown);
+    while let Ok(command) = self.commands.try_recv() {
+      Self::reject_command(Some(command), SendError::DriverStopped);
+    }
+    self.shared.set_state(ConnectionState::Stopped);
+    Ok(())
+  }
+
+  async fn back_off(&mut self, attempt: u32, error: Arc<ConnectionError>) -> bool {
+    let retry_at = Instant::now() + self.config.backoff.delay(attempt);
+    self.shared.set_state(ConnectionState::BackingOff {
+      attempt,
+      retry_at,
+      error,
+    });
+    loop {
+      tokio::select! {
+        _ = tokio::time::sleep_until(retry_at) => return true,
+        _ = self.shared.changed.notified() => {
+          if self.shared.should_stop() || !self.shared.has_demand() { return false; }
+        }
+        command = self.commands.recv() => Self::reject_command(command, SendError::NotOpen),
+      }
+    }
+  }
+
+  async fn run_open(&mut self, mut transport: BoxTransport, epoch: ConnectionEpoch) -> OpenExit {
+    let mut idle_until = None;
+    loop {
+      if self.shared.should_stop() {
+        let _ = transport.close().await;
+        return OpenExit::Stop;
+      }
+      let has_demand = self.shared.has_demand();
+      match (has_demand, idle_until) {
+        (true, Some(_)) => {
+          idle_until = None;
+          self.shared.set_state(ConnectionState::Open { epoch });
+        }
+        (false, None) => {
+          let until = Instant::now() + self.config.idle_timeout;
+          idle_until = Some(until);
+          self
+            .shared
+            .set_state(ConnectionState::KeepingAlive { epoch, until });
+        }
+        _ => {}
+      }
+
+      tokio::select! {
+        incoming = transport.next() => {
+          match incoming {
+            Some(Ok(frame)) => {
+              let _ = self.shared.events.send(ConnectionEvent::Frame {
+                epoch,
+                frame: Arc::new(frame),
+              });
+            }
+            Some(Err(error)) => return OpenExit::Disconnected(error),
+            None => return OpenExit::Disconnected(ConnectionError::RemoteClosed(None)),
+          }
+        }
+        command = self.commands.recv() => {
+          let Some(command) = command else {
+            let _ = transport.close().await;
+            return OpenExit::Stop;
+          };
+          match command {
+            Command::Send { epoch: requested, frame, result } => {
+              if requested != epoch {
+                let _ = result.send(Err(SendError::StaleEpoch {
+                  expected: requested,
+                  actual: Some(epoch),
+                }));
+                continue;
+              }
+              match transport.send(frame).await {
+                Ok(()) => { let _ = result.send(Ok(())); }
+                Err(error) => {
+                  let _ = result.send(Err(SendError::Write(error.clone())));
+                  return OpenExit::Disconnected(error);
+                }
+              }
+            }
+          }
+        }
+        _ = self.shared.changed.notified() => {}
+        _ = wait_for_idle(idle_until) => {
+          let _ = transport.close().await;
+          return OpenExit::Idle;
+        }
+      }
+    }
+  }
+
+  fn reject_command(command: Option<Command>, error: SendError) {
+    if let Some(Command::Send { result, .. }) = command {
+      let _ = result.send(Err(error));
+    }
+  }
+}
+
+async fn wait_for_idle(deadline: Option<Instant>) {
+  match deadline {
+    Some(deadline) => tokio::time::sleep_until(deadline).await,
+    None => std::future::pending().await,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::collections::VecDeque;
+  use std::sync::Mutex;
+  use std::sync::atomic::AtomicUsize;
+
+  struct FakeTransport {
+    incoming: mpsc::UnboundedReceiver<Result<SocketFrame, ConnectionError>>,
+    outgoing: mpsc::UnboundedSender<SocketFrame>,
+    closed: Arc<AtomicBool>,
+  }
+
+  impl Stream for FakeTransport {
+    type Item = Result<SocketFrame, ConnectionError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+      self.incoming.poll_recv(cx)
+    }
+  }
+
+  impl Sink<SocketFrame> for FakeTransport {
+    type Error = ConnectionError;
+
+    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn start_send(self: Pin<&mut Self>, item: SocketFrame) -> Result<(), Self::Error> {
+      self
+        .outgoing
+        .send(item)
+        .map_err(|_| ConnectionError::Write("fake peer dropped".into()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+      self.closed.store(true, Ordering::Release);
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  struct FakePeer {
+    incoming: mpsc::UnboundedSender<Result<SocketFrame, ConnectionError>>,
+    outgoing: mpsc::UnboundedReceiver<SocketFrame>,
+    closed: Arc<AtomicBool>,
+  }
+
+  fn fake_transport() -> (BoxTransport, FakePeer) {
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
+    let closed = Arc::new(AtomicBool::new(false));
+    (
+      Box::pin(FakeTransport {
+        incoming: incoming_rx,
+        outgoing: outgoing_tx,
+        closed: closed.clone(),
+      }),
+      FakePeer {
+        incoming: incoming_tx,
+        outgoing: outgoing_rx,
+        closed,
+      },
+    )
+  }
+
+  struct FakeConnector {
+    attempts: AtomicUsize,
+    transports: Mutex<VecDeque<Result<BoxTransport, ConnectionError>>>,
+  }
+
+  impl FakeConnector {
+    fn new(transports: Vec<Result<BoxTransport, ConnectionError>>) -> Arc<Self> {
+      Arc::new(Self {
+        attempts: AtomicUsize::new(0),
+        transports: Mutex::new(transports.into()),
+      })
+    }
+  }
+
+  impl TransportConnector for FakeConnector {
+    fn connect(&self, _url: Arc<str>) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
+      self.attempts.fetch_add(1, Ordering::SeqCst);
+      let result = self
+        .transports
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or_else(|| Err(ConnectionError::Connect("no scripted transport".into())));
+      Box::pin(async move { result })
+    }
+  }
+
+  struct PendingConnector {
+    attempts: AtomicUsize,
+  }
+
+  impl TransportConnector for PendingConnector {
+    fn connect(&self, _url: Arc<str>) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
+      self.attempts.fetch_add(1, Ordering::SeqCst);
+      Box::pin(std::future::pending())
+    }
+  }
+
+  fn config() -> ConnectionConfig {
+    ConnectionConfig {
+      idle_timeout: Duration::from_secs(5),
+      connect_timeout: Duration::from_secs(2),
+      command_capacity: 8,
+      event_capacity: 8,
+      backoff: BackoffConfig {
+        initial_delay: Duration::from_secs(1),
+        multiplier: 1.5,
+        max_delay: Duration::from_secs(10),
+      },
+    }
+  }
+
+  async fn yield_driver() {
+    for _ in 0..4 {
+      tokio::task::yield_now().await;
+    }
+  }
+
+  async fn wait_for_state(
+    socket: &ManagedSocket,
+    predicate: impl Fn(&ConnectionState) -> bool,
+  ) -> ConnectionState {
+    let mut states = socket.shared.state.subscribe();
+    loop {
+      let state = states.borrow_and_update().clone();
+      if predicate(&state) {
+        return state;
+      }
+      states.changed().await.unwrap();
+    }
+  }
+
+  #[tokio::test]
+  async fn remains_dormant_until_demand_exists() {
+    let (transport, _peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone());
+    let task = tokio::spawn(driver);
+
+    yield_driver().await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 0);
+    assert!(matches!(socket.current_state(), ConnectionState::Dormant));
+
+    let _lease = socket.lease();
+    wait_for_state(&socket, ConnectionState::is_open).await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn subscribers_share_transport_and_send_receive_in_parallel() {
+    let (transport, mut peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone());
+    let task = tokio::spawn(driver);
+    let mut first = socket.subscribe();
+    let mut second = socket.subscribe();
+    let epoch = first.wait_open().await.unwrap();
+
+    first
+      .send(epoch, SocketFrame::Text("outbound".into()))
+      .await
+      .unwrap();
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("outbound".into()))
+    );
+
+    peer
+      .incoming
+      .send(Ok(SocketFrame::Text("inbound".into())))
+      .unwrap();
+    let matches_frame = |event: &ConnectionEvent| matches!(event, ConnectionEvent::Frame { frame, .. } if **frame == SocketFrame::Text("inbound".into()));
+    while !matches_frame(&first.next().await.unwrap().unwrap()) {}
+    while !matches_frame(&second.next().await.unwrap().unwrap()) {}
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn reports_lag_only_to_the_slow_subscriber() {
+    let (transport, peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let mut cfg = config();
+    cfg.event_capacity = 2;
+    let (socket, driver) = managed_socket_with_connector("wss://example.test", cfg, connector);
+    let task = tokio::spawn(driver);
+    let mut slow = socket.subscribe();
+    slow.wait_open().await.unwrap();
+
+    for number in 0..6 {
+      peer
+        .incoming
+        .send(Ok(SocketFrame::Text(number.to_string())))
+        .unwrap();
+    }
+    yield_driver().await;
+    assert!(matches!(
+      slow.next().await,
+      Some(Err(StreamError::Lagged { missed })) if missed >= 4
+    ));
+
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn last_demand_starts_keepalive_and_new_demand_cancels_it() {
+    let (transport, _peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let (socket, driver) = managed_socket_with_connector("wss://example.test", config(), connector);
+    let task = tokio::spawn(driver);
+    let lease = socket.lease();
+    let epoch = lease.wait_open().await.unwrap();
+    drop(lease);
+    wait_for_state(&socket, |state| {
+      matches!(state, ConnectionState::KeepingAlive { epoch: current, .. } if *current == epoch)
+    })
+    .await;
+
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let replacement = socket.lease();
+    assert_eq!(replacement.wait_open().await.unwrap(), epoch);
+    assert!(matches!(
+      wait_for_state(&socket, |state| matches!(state, ConnectionState::Open { .. })).await,
+      ConnectionState::Open { epoch: current } if current == epoch
+    ));
+
+    drop(replacement);
+    wait_for_state(&socket, |state| {
+      matches!(state, ConnectionState::KeepingAlive { epoch: current, .. } if *current == epoch)
+    })
+    .await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    yield_driver().await;
+    assert!(matches!(socket.current_state(), ConnectionState::Dormant));
+
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn reconnects_with_new_epoch_and_rejects_stale_send() {
+    let (first_transport, first_peer) = fake_transport();
+    let (second_transport, _second_peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(first_transport), Ok(second_transport)]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone());
+    let task = tokio::spawn(driver);
+    let lease = socket.lease();
+    let first_epoch = lease.wait_open().await.unwrap();
+
+    first_peer
+      .incoming
+      .send(Err(ConnectionError::Read("reset".into())))
+      .unwrap();
+    wait_for_state(&socket, |state| {
+      matches!(state, ConnectionState::BackingOff { .. })
+    })
+    .await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let second_epoch = wait_for_state(
+      &socket,
+      |state| matches!(state, ConnectionState::Open { epoch } if *epoch > first_epoch),
+    )
+    .await
+    .epoch()
+    .unwrap();
+
+    assert!(matches!(
+      lease
+        .send(first_epoch, SocketFrame::Text("do not replay".into()))
+        .await,
+      Err(SendError::StaleEpoch { actual: Some(actual), .. }) if actual == second_epoch
+    ));
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 2);
+
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn dropping_demand_cancels_backoff() {
+    let connector = FakeConnector::new(vec![Err(ConnectionError::Connect("offline".into()))]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone());
+    let task = tokio::spawn(driver);
+    let lease = socket.lease();
+    wait_for_state(&socket, |state| {
+      matches!(state, ConnectionState::BackingOff { .. })
+    })
+    .await;
+    drop(lease);
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
+    tokio::time::advance(Duration::from_secs(20)).await;
+    yield_driver().await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn dropping_demand_cancels_an_in_progress_connect() {
+    let connector = Arc::new(PendingConnector {
+      attempts: AtomicUsize::new(0),
+    });
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone());
+    let task = tokio::spawn(driver);
+    let lease = socket.lease();
+    wait_for_state(&socket, |state| {
+      matches!(state, ConnectionState::Connecting { .. })
+    })
+    .await;
+    let attempts_before_drop = connector.attempts.load(Ordering::SeqCst);
+    drop(lease);
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
+    yield_driver().await;
+    assert_eq!(
+      connector.attempts.load(Ordering::SeqCst),
+      attempts_before_drop
+    );
+
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn shutdown_closes_transport_and_stops_driver() {
+    let (transport, peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let (socket, driver) = managed_socket_with_connector("wss://example.test", config(), connector);
+    let task = tokio::spawn(driver);
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+    assert!(peer.closed.load(Ordering::Acquire));
+    assert!(matches!(socket.current_state(), ConnectionState::Stopped));
+    assert!(matches!(
+      lease.wait_open().await,
+      Err(SendError::DriverStopped)
+    ));
+  }
+
+  #[tokio::test]
+  async fn dropping_all_handles_and_demand_stops_driver() {
+    let (transport, peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let (socket, driver) = managed_socket_with_connector("wss://example.test", config(), connector);
+    let task = tokio::spawn(driver);
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+
+    drop(lease);
+    drop(socket);
+    task.await.unwrap().unwrap();
+    assert!(peer.closed.load(Ordering::Acquire));
+  }
+
+  #[tokio::test]
+  async fn clean_remote_close_retries_while_demand_remains() {
+    let (first_transport, first_peer) = fake_transport();
+    let (second_transport, _second_peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(first_transport), Ok(second_transport)]);
+    let mut cfg = config();
+    cfg.backoff.initial_delay = Duration::ZERO;
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", cfg, connector.clone());
+    let task = tokio::spawn(driver);
+    let lease = socket.lease();
+    let first_epoch = lease.wait_open().await.unwrap();
+    drop(first_peer.incoming);
+
+    wait_for_state(
+      &socket,
+      |state| matches!(state, ConnectionState::Open { epoch } if *epoch > first_epoch),
+    )
+    .await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 2);
+
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+  }
+}

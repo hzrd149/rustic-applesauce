@@ -1,0 +1,2 @@
+# rustfmt defaults, except 2-space indentation
+tab_spaces = 2
