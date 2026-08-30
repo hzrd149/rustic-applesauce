@@ -92,16 +92,51 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 
 ## Traceability
 
-Roadmap phase mapping will be populated after roadmap creation.
-
 | Requirement | Phase | Status |
 |-------------|-------|--------|
+| STRM-01 | Phase 1 | Pending |
+| STRM-02 | Phase 1 | Pending |
+| STRM-03 | Phase 1 | Pending |
+| STRM-04 | Phase 1 | Pending |
+| STRM-05 | Phase 1 | Pending |
+| CONN-01 | Phase 2 | Pending |
+| CONN-02 | Phase 2 | Pending |
+| CONN-03 | Phase 2 | Pending |
+| CONN-04 | Phase 2 | Pending |
+| CONN-05 | Phase 2 | Pending |
+| CONN-06 | Phase 2 | Pending |
+| CONN-07 | Phase 2 | Pending |
+| NIP1-01 | Phase 3 | Pending |
+| NIP1-02 | Phase 3 | Pending |
+| NIP1-03 | Phase 3 | Pending |
+| NIP1-04 | Phase 3 | Pending |
+| NIP1-05 | Phase 3 | Pending |
+| NIP1-06 | Phase 3 | Pending |
+| NIP1-07 | Phase 3 | Pending |
+| POOL-01 | Phase 4 | Pending |
+| POOL-02 | Phase 4 | Pending |
+| POOL-03 | Phase 4 | Pending |
+| POOL-04 | Phase 4 | Pending |
+| GRUP-01 | Phase 4 | Pending |
+| GRUP-02 | Phase 4 | Pending |
+| GRUP-03 | Phase 4 | Pending |
+| GRUP-04 | Phase 4 | Pending |
+| GRUP-05 | Phase 4 | Pending |
+| GRUP-06 | Phase 4 | Pending |
+| GRUP-07 | Phase 4 | Pending |
+| REL-01 | Phase 1 | Pending |
+| REL-02 | Phase 1 | Pending |
+| REL-03 | Phase 5 | Pending |
+| REL-04 | Phase 5 | Pending |
+| REL-05 | Phase 5 | Pending |
+| REL-06 | Phase 5 | Pending |
+| REL-07 | Phase 5 | Pending |
 
 **Coverage:**
 - v0.1 requirements: 37 total
-- Mapped to phases: 0
-- Unmapped: 37 ⚠️
+- Mapped to phases: 37
+- Unmapped: 0 ✓
 
 ---
 *Requirements defined: 2026-08-30*
-*Last updated: 2026-08-30 after initial definition*
+*Last updated: 2026-08-31 after roadmap creation*
