@@ -145,11 +145,6 @@ impl<T: Clone + Send + Sync + 'static> Latest<T> {
       .expect("sender is held by this handle")
       .clone()
   }
-
-  /// Returns how many views are currently open.
-  pub fn subscriber_count(&self) -> usize {
-    self.sender.receiver_count()
-  }
 }
 
 struct ReplayInner<T> {
