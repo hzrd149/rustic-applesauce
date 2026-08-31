@@ -14,10 +14,5 @@ pub mod streams;
 /// Protocol-neutral connection and socket building blocks.
 pub mod transport;
 
-pub use relay::protocol as nip01;
-pub use transport::connection;
-
 pub use event::{Event, Filter, ReplaceKey, candidate_wins, compare_events_newest_first};
-pub use relay::*;
-pub use streams::{Driver, DriverError, Operation, OperationSpec, Source, StreamError};
-pub use transport::*;
+pub use streams::{Driver, Source, StreamError};

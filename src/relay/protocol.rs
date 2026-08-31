@@ -1,8 +1,8 @@
 //! Typed NIP-01 messages, client codec, and operation streams.
 
-use crate::connection::SocketFrame;
 use crate::event::{Event, Filter};
 use crate::streams::{BoxStream, Duplex, Multiplex, MultiplexParent, SendError};
+use crate::transport::connection::SocketFrame;
 use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
