@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 01
 current_phase_name: Stream Contracts and Client Surface
 status: executing
-stopped_at: Completed 01-01-PLAN.md
-last_updated: "2026-08-31T16:49:48.614Z"
+stopped_at: Completed 01-02-PLAN.md
+last_updated: "2026-08-31T16:56:31.401Z"
 last_activity: 2026-08-31
 last_activity_desc: Phase 01 execution started
-state_head: 02fa4516bb3a6d8275d0c6e397267e79aa4cf8d1
+state_head: 8e22446610c1b06a21495caa95c5b3f57d46bbab
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 12
-  completed_plans: 1
+  completed_plans: 2
   percent: 0
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 ## Current Position
 
 Phase: 01 (Stream Contracts and Client Surface) — EXECUTING
-Plan: 2 of 12
+Plan: 3 of 12
 Status: Ready to execute
 Last activity: 2026-08-31 — Phase 01 execution started
 
@@ -59,6 +59,7 @@ Progress: [░░░░░░░░░░] 0%
 | Plan | Duration | Tasks | Files |
 |------|----------|-------|-------|
 | Phase 01 P01 | 8min | 2 tasks | 3 files |
+| Phase 01 P02 | 6min | 2 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -69,6 +70,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - v0.1.0 is a client-only stream and relay-pool release; reactive event-store requirements remain deferred to v0.2.
 - Phases follow dependency layers from stream contracts through transport, protocol, composition, and packaged release validation.
 - Connections are demand-driven, queues are bounded, and lifecycle or loss outcomes remain typed and observable.
+- [Phase 01]: Capacity is validated with a NonZeroUsize-backed public value before Tokio channel construction.
+- [Phase 01]: Strict loss semantics are an opt-in adapter, leaving default delivery resumable.
 
 ### Pending Todos
 
@@ -87,6 +90,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-08-31T16:49:48.602Z
-Stopped at: Completed 01-01-PLAN.md
+Last session: 2026-08-31T16:56:31.389Z
+Stopped at: Completed 01-02-PLAN.md
 Resume file: None

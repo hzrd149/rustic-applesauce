@@ -11,8 +11,8 @@ Requirements for the first publishable release. Each requirement maps to exactly
 
 - [ ] **STRM-01**: A consumer can construct and clone relay operation values without opening a connection or starting background I/O
 - [ ] **STRM-02**: A consumer starts relay demand by polling an operation stream and releases that demand by dropping the stream
-- [ ] **STRM-03**: A consumer receives typed lifecycle, protocol, timeout, cancellation, lag, and saturation outcomes instead of ambiguous termination or erased errors
-- [ ] **STRM-04**: A slow stream consumer cannot block the shared connection indefinitely, and bounded fan-out loss is reported explicitly
+- [x] **STRM-03**: A consumer receives typed lifecycle, protocol, timeout, cancellation, lag, and saturation outcomes instead of ambiguous termination or erased errors
+- [x] **STRM-04**: A slow stream consumer cannot block the shared connection indefinitely, and bounded fan-out loss is reported explicitly
 - [ ] **STRM-05**: A consumer can shut down drivers deterministically from connect, backoff, idle, and active-operation states
 
 ### Managed Connection
@@ -55,7 +55,7 @@ Requirements for the first publishable release. Each requirement maps to exactly
 ### Release Quality
 
 - [ ] **REL-01**: The compiled and public v0.1 crate contains only client stream, WebSocket transport, NIP-01 relay, pool, and group functionality
-- [ ] **REL-02**: Ordinary invalid configuration and setup failures return typed errors rather than panicking
+- [x] **REL-02**: Ordinary invalid configuration and setup failures return typed errors rather than panicking
 - [ ] **REL-03**: Deterministic tests with fake connectors and paused time cover demand, keep-alive, reconnect, cancellation, epoch, backpressure, operation routing, deduplication, and group churn
 - [ ] **REL-04**: CI verifies formatting, Clippy with warnings denied, unit and integration tests, doc tests, the declared MSRV, and current stable Rust
 - [ ] **REL-05**: Public rustdoc and compiling examples explain single-relay and multi-relay usage plus demand, EOSE, retry, loss, cancellation, and shutdown semantics
@@ -96,8 +96,8 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 |-------------|-------|--------|
 | STRM-01 | Phase 1 | Pending |
 | STRM-02 | Phase 1 | Pending |
-| STRM-03 | Phase 1 | Pending |
-| STRM-04 | Phase 1 | Pending |
+| STRM-03 | Phase 1 | Complete |
+| STRM-04 | Phase 1 | Complete |
 | STRM-05 | Phase 1 | Pending |
 | CONN-01 | Phase 2 | Pending |
 | CONN-02 | Phase 2 | Pending |
@@ -125,7 +125,7 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 | GRUP-06 | Phase 4 | Pending |
 | GRUP-07 | Phase 4 | Pending |
 | REL-01 | Phase 1 | Pending |
-| REL-02 | Phase 1 | Pending |
+| REL-02 | Phase 1 | Complete |
 | REL-03 | Phase 5 | Pending |
 | REL-04 | Phase 5 | Pending |
 | REL-05 | Phase 5 | Pending |
@@ -133,6 +133,7 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 | REL-07 | Phase 5 | Pending |
 
 **Coverage:**
+
 - v0.1 requirements: 37 total
 - Mapped to phases: 37
 - Unmapped: 0 ✓
