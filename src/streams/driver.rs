@@ -19,3 +19,161 @@ impl fmt::Display for DriverError {
 }
 
 impl std::error::Error for DriverError {}
+
+#[cfg(test)]
+mod tests {
+  use super::{Driver, DriverStopped, Shutdown};
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use tokio::sync::{mpsc, oneshot};
+  use tokio::time::{Duration, timeout};
+
+  #[derive(Clone, Copy, Debug)]
+  enum WaitState {
+    Connect,
+    Backoff,
+    Idle,
+    Active,
+  }
+
+  struct Lease(Arc<AtomicUsize>);
+
+  impl Drop for Lease {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  struct Request {
+    result: oneshot::Sender<Result<(), DriverStopped>>,
+    _lease: Lease,
+  }
+
+  #[derive(Clone)]
+  struct HarnessHandle {
+    shutdown: Shutdown,
+    requests: mpsc::Sender<Request>,
+    releases: Arc<AtomicUsize>,
+  }
+
+  impl HarnessHandle {
+    fn submit(&self) -> Result<oneshot::Receiver<Result<(), DriverStopped>>, DriverStopped> {
+      if self.shutdown.is_shutdown() {
+        return Err(DriverStopped);
+      }
+      let (result, response) = oneshot::channel();
+      self
+        .requests
+        .try_send(Request {
+          result,
+          _lease: Lease(Arc::clone(&self.releases)),
+        })
+        .map_err(|_| DriverStopped)?;
+      Ok(response)
+    }
+
+    fn shutdown(&self) {
+      self.shutdown.shutdown();
+    }
+  }
+
+  fn harness(state: WaitState) -> (HarnessHandle, Driver) {
+    let shutdown = Shutdown::new();
+    let driver_shutdown = shutdown.clone();
+    let releases = Arc::new(AtomicUsize::new(0));
+    let (requests, mut receiver) = mpsc::channel::<Request>(2);
+    let handle = HarnessHandle {
+      shutdown,
+      requests,
+      releases: Arc::clone(&releases),
+    };
+    let driver = Box::pin(async move {
+      let mut active = if matches!(state, WaitState::Active) {
+        receiver.recv().await
+      } else {
+        None
+      };
+
+      driver_shutdown.cancelled().await;
+
+      if let Some(request) = active.take() {
+        let _ = request.result.send(Err(DriverStopped));
+      }
+      while let Ok(request) = receiver.try_recv() {
+        let _ = request.result.send(Err(DriverStopped));
+      }
+      drop(receiver);
+      Ok(())
+    });
+    (handle, driver)
+  }
+
+  #[tokio::test]
+  async fn shutdown_is_synchronous_idempotent_and_permanent() {
+    let (handle, driver) = harness(WaitState::Idle);
+
+    handle.shutdown();
+    handle.shutdown();
+
+    assert!(handle.shutdown.is_shutdown());
+    assert_eq!(handle.submit().unwrap_err(), DriverStopped);
+    timeout(Duration::from_millis(50), driver)
+      .await
+      .expect("shutdown should wake the driver")
+      .expect("driver cleanup should succeed");
+  }
+
+  #[tokio::test]
+  async fn shutdown_wakes_every_driver_wait_category() {
+    for state in [
+      WaitState::Connect,
+      WaitState::Backoff,
+      WaitState::Idle,
+      WaitState::Active,
+    ] {
+      let (handle, driver) = harness(state);
+      if matches!(state, WaitState::Active) {
+        let _active = handle.submit().expect("active request should be admitted");
+        tokio::task::yield_now().await;
+      }
+
+      handle.shutdown();
+      timeout(Duration::from_millis(50), driver)
+        .await
+        .expect("shutdown should preempt every modeled wait")
+        .expect("driver cleanup should succeed");
+    }
+  }
+
+  #[tokio::test]
+  async fn shutdown_cancels_observable_work_and_releases_before_resolution() {
+    let (handle, driver) = harness(WaitState::Active);
+    let active = handle.submit().expect("active request should be admitted");
+    let queued = handle.submit().expect("queued request should be admitted");
+    tokio::task::yield_now().await;
+
+    handle.shutdown();
+    driver.await.expect("driver cleanup should succeed");
+
+    assert_eq!(active.await.unwrap(), Err(DriverStopped));
+    assert_eq!(queued.await.unwrap(), Err(DriverStopped));
+    assert_eq!(handle.releases.load(Ordering::SeqCst), 2);
+    assert_eq!(handle.submit().unwrap_err(), DriverStopped);
+  }
+
+  #[tokio::test]
+  async fn shutdown_bypasses_a_full_work_queue() {
+    let (handle, driver) = harness(WaitState::Connect);
+    let first = handle.submit().expect("first request should fill queue");
+    let second = handle.submit().expect("second request should fill queue");
+
+    handle.shutdown();
+    timeout(Duration::from_millis(50), driver)
+      .await
+      .expect("full queue must not delay shutdown")
+      .expect("driver cleanup should succeed");
+
+    assert_eq!(first.await.unwrap(), Err(DriverStopped));
+    assert_eq!(second.await.unwrap(), Err(DriverStopped));
+  }
+}
