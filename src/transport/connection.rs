@@ -152,12 +152,15 @@ pub enum ConnectionEvent {
     cause: Arc<ConnectionError>,
     retrying: bool,
   },
+  /// Driver shutdown cancelled observation while the receiver was live.
+  Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Failure to send through a managed connection lease.
 pub enum LeaseSendError {
   NotOpen,
+  Saturated,
   StaleEpoch {
     expected: ConnectionEpoch,
     actual: Option<ConnectionEpoch>,
@@ -170,6 +173,7 @@ impl fmt::Display for LeaseSendError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::NotOpen => f.write_str("socket is not open"),
+      Self::Saturated => f.write_str("connection command queue is saturated"),
       Self::StaleEpoch { expected, actual } => {
         write!(
           f,
@@ -188,6 +192,7 @@ impl From<LeaseSendError> for SendError {
   fn from(error: LeaseSendError) -> Self {
     match error {
       LeaseSendError::NotOpen => Self::NotOpen,
+      LeaseSendError::Saturated => Self::Failed("connection command queue is saturated".into()),
       LeaseSendError::StaleEpoch { .. } => Self::Stale,
       LeaseSendError::DriverStopped => Self::Stopped,
       LeaseSendError::Write(error) => Self::Failed(error.to_string()),
@@ -525,7 +530,7 @@ impl ManagedSocket {
         result,
       })
       .map_err(|error| match error {
-        mpsc::error::TrySendError::Full(_) => LeaseSendError::NotOpen,
+        mpsc::error::TrySendError::Full(_) => LeaseSendError::Saturated,
         mpsc::error::TrySendError::Closed(_) => LeaseSendError::DriverStopped,
       })
   }
@@ -806,6 +811,7 @@ impl DriverRunner {
     while let Ok(command) = self.commands.try_recv() {
       Self::reject_command(Some(command), LeaseSendError::DriverStopped);
     }
+    self.shared.events.send(ConnectionEvent::Cancelled);
     self.shared.set_state(ConnectionState::Stopped);
     Ok(())
   }
@@ -1108,6 +1114,81 @@ mod tests {
     predicate: impl Fn(&ConnectionState) -> bool,
   ) -> ConnectionState {
     socket.shared.state.wait_for(predicate).await
+  }
+
+  #[tokio::test]
+  async fn typed_outcome_categories_are_distinct() {
+    #[derive(Debug)]
+    enum ScopedOutcome {
+      Lifecycle(ConnectionState),
+      Protocol(crate::relay::protocol::Nip01DecodeError),
+      Timeout(ConnectionError),
+      Cancellation(ConnectionEvent),
+      Lag(StreamError),
+      Saturation(LeaseSendError),
+    }
+
+    let outcomes = [
+      ScopedOutcome::Lifecycle(ConnectionState::Dormant),
+      ScopedOutcome::Protocol(
+        crate::relay::protocol::decode_relay_message("not-json").unwrap_err(),
+      ),
+      ScopedOutcome::Timeout(ConnectionError::ConnectTimeout),
+      ScopedOutcome::Cancellation(ConnectionEvent::Cancelled),
+      ScopedOutcome::Lag(StreamError::Lagged { missed: 1 }),
+      ScopedOutcome::Saturation(LeaseSendError::Saturated),
+    ];
+    let discriminants: std::collections::HashSet<_> =
+      outcomes.iter().map(std::mem::discriminant).collect();
+    assert_eq!(discriminants.len(), outcomes.len());
+    assert!(matches!(
+      &outcomes[0],
+      ScopedOutcome::Lifecycle(ConnectionState::Dormant)
+    ));
+    assert!(matches!(
+      &outcomes[1],
+      ScopedOutcome::Protocol(error) if error.raw == "not-json"
+    ));
+    assert!(matches!(
+      &outcomes[2],
+      ScopedOutcome::Timeout(ConnectionError::ConnectTimeout)
+    ));
+    assert!(matches!(
+      &outcomes[3],
+      ScopedOutcome::Cancellation(ConnectionEvent::Cancelled)
+    ));
+    assert!(matches!(
+      &outcomes[4],
+      ScopedOutcome::Lag(StreamError::Lagged { missed: 1 })
+    ));
+    assert!(matches!(
+      &outcomes[5],
+      ScopedOutcome::Saturation(LeaseSendError::Saturated)
+    ));
+
+    let connector = Arc::new(PendingConnector {
+      attempts: AtomicUsize::new(0),
+    });
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector).unwrap();
+    let mut events = socket.subscribe();
+    let task = tokio::spawn(driver);
+    wait_for_state(&socket, |state| {
+      matches!(state, ConnectionState::Connecting { .. })
+    })
+    .await;
+    socket.shutdown();
+    assert!(matches!(
+      events.next().await,
+      Some(Ok(ConnectionEvent::Cancelled))
+    ));
+    assert!(
+      tokio::time::timeout(Duration::from_millis(10), events.next())
+        .await
+        .is_err(),
+      "cancellation is emitted exactly once"
+    );
+    task.await.unwrap().unwrap();
   }
 
   #[tokio::test]

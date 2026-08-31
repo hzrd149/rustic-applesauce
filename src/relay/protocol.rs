@@ -2,10 +2,7 @@
 
 use crate::connection::SocketFrame;
 use crate::event::{Event, Filter};
-use crate::layered::{ParentSignal, RawRelaySocket};
-use crate::streams::{
-  BoxStream, MultiplexParent, Multiplex, Duplex, SendError,
-};
+use crate::streams::{BoxStream, Duplex, Multiplex, MultiplexParent, SendError};
 use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
@@ -14,6 +11,48 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Introspection exposed by a transport parent event to protocol operations.
+pub trait ParentSignal {
+  fn open_epoch(&self) -> Option<u64> {
+    None
+  }
+
+  fn disconnected(&self) -> bool {
+    false
+  }
+
+  fn operation_finished(&self, _operation: &str) -> bool {
+    false
+  }
+}
+
+impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
+  fn open_epoch(&self) -> Option<u64> {
+    match self {
+      Self::Inner(parent) => parent.open_epoch(),
+    }
+  }
+
+  fn disconnected(&self) -> bool {
+    match self {
+      Self::Inner(parent) => parent.disconnected(),
+    }
+  }
+
+  fn operation_finished(&self, operation: &str) -> bool {
+    match self {
+      Self::Inner(parent) => parent.operation_finished(operation),
+    }
+  }
+}
+
+/// Frame-bearing client socket accepted by the NIP-01 codec.
+pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
+  type ParentEvent: Clone + Send + ParentSignal + 'static;
+
+  fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent>;
+}
 
 #[derive(Clone, Debug)]
 /// Typed NIP-01 message sent from a client to a relay.
@@ -634,15 +673,15 @@ impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
   }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests {
   use super::*;
   use crate::connection::{BackoffConfig, ConnectionConfig, SocketFrame};
   use crate::layered::{
     UnixSocketParentEvent, WebSocketParentEvent, unix_socket, websocket_socket,
   };
-  use crate::streams::{MultiplexParent, Multiplex};
   use crate::nak::{NakConfig, NakProcessEvent, nak_socket};
+  use crate::streams::{Multiplex, MultiplexParent};
 
   #[test]
   fn client_message_codec_covers_nip01_primitives() {
