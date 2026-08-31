@@ -3,6 +3,9 @@
 use futures_util::Future;
 use std::fmt;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
 
 /// A boxed explicit driver used when differently-shaped layers are composed.
 /// Type-erased future for a composed layer driver.
@@ -19,6 +22,81 @@ impl fmt::Display for DriverError {
 }
 
 impl std::error::Error for DriverError {}
+
+/// Typed outcome returned when work reaches a permanently stopped driver.
+///
+/// Protocol and domain failures belong to their respective layers; this value
+/// only reports that the owning driver no longer admits or retains work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverStopped;
+
+impl fmt::Display for DriverStopped {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("driver stopped")
+  }
+}
+
+impl std::error::Error for DriverStopped {}
+
+/// Cloneable, out-of-band control for permanently stopping a [`Driver`].
+///
+/// [`shutdown`](Self::shutdown) is synchronous and idempotent. Drivers should
+/// include [`cancelled`](Self::cancelled) in every internal wait and finish
+/// releasing owned work before their separately owned [`Driver`] resolves.
+#[derive(Clone, Debug)]
+pub struct Shutdown {
+  shared: Arc<ShutdownState>,
+}
+
+#[derive(Debug)]
+struct ShutdownState {
+  stopped: AtomicBool,
+  changed: Notify,
+}
+
+impl Shutdown {
+  /// Creates an unset shutdown control.
+  pub fn new() -> Self {
+    Self {
+      shared: Arc::new(ShutdownState {
+        stopped: AtomicBool::new(false),
+        changed: Notify::new(),
+      }),
+    }
+  }
+
+  /// Permanently signals shutdown and wakes every waiting driver task.
+  pub fn shutdown(&self) {
+    if !self.shared.stopped.swap(true, Ordering::AcqRel) {
+      self.shared.changed.notify_waiters();
+    }
+  }
+
+  /// Returns whether shutdown has been permanently signalled.
+  pub fn is_shutdown(&self) -> bool {
+    self.shared.stopped.load(Ordering::Acquire)
+  }
+
+  /// Waits until shutdown is signalled without consuming a bounded queue slot.
+  pub async fn cancelled(&self) {
+    loop {
+      if self.is_shutdown() {
+        return;
+      }
+      let changed = self.shared.changed.notified();
+      if self.is_shutdown() {
+        return;
+      }
+      changed.await;
+    }
+  }
+}
+
+impl Default for Shutdown {
+  fn default() -> Self {
+    Self::new()
+  }
+}
 
 #[cfg(test)]
 mod tests {
