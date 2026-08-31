@@ -43,6 +43,23 @@ impl std::error::Error for DriverStopped {}
 /// [`shutdown`](Self::shutdown) is synchronous and idempotent. Drivers should
 /// include [`cancelled`](Self::cancelled) in every internal wait and finish
 /// releasing owned work before their separately owned [`Driver`] resolves.
+///
+/// ```rust,no_run
+/// use nostr_streams::streams::{Driver, Shutdown};
+///
+/// # async fn run() {
+/// let shutdown = Shutdown::new();
+/// let driver_shutdown = shutdown.clone();
+/// let driver: Driver = Box::pin(async move {
+///   driver_shutdown.cancelled().await;
+///   // Release driver-owned resources and reject observable queued work here.
+///   Ok(())
+/// });
+///
+/// shutdown.shutdown(); // synchronous signal
+/// driver.await.unwrap(); // cleanup confirmation
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Shutdown {
   shared: Arc<ShutdownState>,

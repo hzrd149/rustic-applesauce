@@ -30,12 +30,17 @@
 //! | [`Duplex`] | both halves of one feed, plus shutdown |
 //! | [`Multiplex`] | a type-preserving transformer over any [`Duplex`] |
 //! | [`Driver`] | the explicit future that makes an inert handle run |
+//! | [`Shutdown`] | synchronous, cloneable, permanent driver stop control |
 //!
 //! Three conventions run through all of it:
 //!
 //! - **Handles are inert.** Constructing a handle starts nothing. A separate
 //!   [`Driver`] future owns the real work, and the application decides where it
 //!   runs. Views are windows onto what that driver publishes.
+//! - **Shutdown is a signal, cleanup is awaited.** Calling
+//!   [`Shutdown::shutdown`] never waits for or enters a bounded work queue.
+//!   Await the separately owned [`Driver`] to confirm its resources and
+//!   observable queued work have been resolved.
 //! - **Reading and writing are separate.** [`Source`] and [`Sender`] are
 //!   independent traits. A caller that only subscribes never sees the write
 //!   half, and a caller that only sends never opens a view.
@@ -52,7 +57,7 @@ mod read;
 mod transform;
 mod write;
 
-pub use driver::{Driver, DriverError};
+pub use driver::{Driver, DriverError, DriverStopped, Shutdown};
 pub(crate) use multicast::{Latest, Multicast, Replay};
 pub use operation::{Operation, OperationSpec};
 pub use operators::{
