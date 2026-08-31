@@ -1,0 +1,207 @@
+//! Lazy, single-consumer operation streams.
+
+use crate::streams::BoxStream;
+use futures_util::Stream;
+use futures_util::stream::FusedStream;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+type Activator<T, E, L> =
+  dyn Fn() -> Result<(L, BoxStream<Result<T, E>>), E> + Send + Sync + 'static;
+
+/// An inert, cloneable specification for constructing independent operations.
+///
+/// Creating, cloning, or dropping a specification does not activate the
+/// operation. Each call to [`activate`](Self::activate) creates a fresh,
+/// single-consumer [`Operation`], whose resource is acquired on its first poll.
+pub struct OperationSpec<T, E, L> {
+  activator: Arc<Activator<T, E, L>>,
+}
+
+impl<T, E, L> Clone for OperationSpec<T, E, L> {
+  fn clone(&self) -> Self {
+    Self {
+      activator: Arc::clone(&self.activator),
+    }
+  }
+}
+
+impl<T, E, L> OperationSpec<T, E, L> {
+  /// Creates an inert operation specification.
+  ///
+  /// The activator is called once, and only when the returned operation is
+  /// first polled. Its opaque lease is retained until the stream completes or
+  /// the operation is dropped.
+  pub fn new<A>(activator: A) -> Self
+  where
+    A: Fn() -> Result<(L, BoxStream<Result<T, E>>), E> + Send + Sync + 'static,
+  {
+    Self {
+      activator: Arc::new(activator),
+    }
+  }
+
+  /// Constructs a fresh single-consumer operation without acquiring its lease.
+  pub fn activate(&self) -> Operation<T, E, L> {
+    Operation {
+      state: OperationState::Unactivated(Some(Arc::clone(&self.activator))),
+    }
+  }
+}
+
+/// A lazy, single-consumer operation stream.
+///
+/// Operations deliberately do not implement `Clone`. Repeating work requires
+/// activating an [`OperationSpec`] again, which creates independent demand.
+pub struct Operation<T, E, L> {
+  state: OperationState<T, E, L>,
+}
+
+enum OperationState<T, E, L> {
+  Unactivated(Option<Arc<Activator<T, E, L>>>),
+  Active {
+    _lease: L,
+    stream: BoxStream<Result<T, E>>,
+  },
+  Terminal(Option<Result<T, E>>),
+  Terminated,
+}
+
+impl<T, E, L> Stream for Operation<T, E, L> {
+  type Item = Result<T, E>;
+
+  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    // Moving states is safe because none of them relies on a stable address;
+    // the inner stream remains pinned in its own allocation.
+    let this = unsafe { self.as_mut().get_unchecked_mut() };
+
+    loop {
+      match &mut this.state {
+        OperationState::Unactivated(activator) => {
+          let activator = activator
+            .take()
+            .expect("an unactivated operation retains its activator");
+          this.state = match activator() {
+            Ok((lease, stream)) => OperationState::Active {
+              _lease: lease,
+              stream,
+            },
+            Err(error) => OperationState::Terminal(Some(Err(error))),
+          };
+        }
+        OperationState::Active { stream, .. } => match stream.as_mut().poll_next(cx) {
+          Poll::Ready(None) => {
+            this.state = OperationState::Terminated;
+            return Poll::Ready(None);
+          }
+          Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
+          Poll::Pending => return Poll::Pending,
+        },
+        OperationState::Terminal(item) => {
+          let item = item.take();
+          this.state = OperationState::Terminated;
+          return Poll::Ready(item);
+        }
+        OperationState::Terminated => return Poll::Ready(None),
+      }
+    }
+  }
+}
+
+impl<T, E, L> FusedStream for Operation<T, E, L> {
+  fn is_terminated(&self) -> bool {
+    matches!(self.state, OperationState::Terminated)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{OperationSpec, OperationState};
+  use futures_util::stream::FusedStream;
+  use futures_util::{StreamExt, stream};
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct Lease(Arc<AtomicUsize>);
+
+  impl Drop for Lease {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  fn specification(
+    acquisitions: Arc<AtomicUsize>,
+    releases: Arc<AtomicUsize>,
+  ) -> OperationSpec<u8, &'static str, Lease> {
+    OperationSpec::new(move || {
+      acquisitions.fetch_add(1, Ordering::SeqCst);
+      Ok((
+        Lease(Arc::clone(&releases)),
+        Box::pin(stream::iter([Ok(1), Ok(2)])),
+      ))
+    })
+  }
+
+  #[test]
+  fn construction_cloning_and_unpolled_drop_are_inert() {
+    let acquisitions = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let spec = specification(Arc::clone(&acquisitions), Arc::clone(&releases));
+    let clone = spec.clone();
+    drop(spec.activate());
+    drop(spec);
+    drop(clone);
+
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.load(Ordering::SeqCst), 0);
+  }
+
+  #[tokio::test]
+  async fn cloned_specifications_create_independent_operations() {
+    let acquisitions = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let spec = specification(Arc::clone(&acquisitions), Arc::clone(&releases));
+    let mut first = spec.activate();
+    let mut second = spec.clone().activate();
+
+    assert_eq!(first.next().await, Some(Ok(1)));
+    assert_eq!(second.next().await, Some(Ok(1)));
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 2);
+    drop(first);
+    drop(second);
+    assert_eq!(releases.load(Ordering::SeqCst), 2);
+  }
+
+  #[tokio::test]
+  async fn completion_releases_once_and_permanently_fuses() {
+    let acquisitions = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let mut operation = specification(Arc::clone(&acquisitions), Arc::clone(&releases)).activate();
+
+    assert_eq!(operation.next().await, Some(Ok(1)));
+    assert_eq!(operation.next().await, Some(Ok(2)));
+    assert_eq!(operation.next().await, None);
+    assert!(operation.is_terminated());
+    assert_eq!(operation.next().await, None);
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn activation_failure_is_emitted_once_then_fused() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&attempts);
+    let spec: OperationSpec<(), &'static str, ()> = OperationSpec::new(move || {
+      observed.fetch_add(1, Ordering::SeqCst);
+      Err("unavailable")
+    });
+    let mut operation = spec.activate();
+
+    assert_eq!(operation.next().await, Some(Err("unavailable")));
+    assert!(matches!(operation.state, OperationState::Terminated));
+    assert_eq!(operation.next().await, None);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+  }
+}

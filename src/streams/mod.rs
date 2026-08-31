@@ -46,6 +46,7 @@
 
 mod driver;
 mod multicast;
+mod operation;
 mod operators;
 mod read;
 mod transform;
@@ -53,6 +54,7 @@ mod write;
 
 pub use driver::{Driver, DriverError};
 pub use multicast::{Latest, Multicast, Replay};
+pub use operation::{Operation, OperationSpec};
 pub use operators::{
   combine_latest, distinct_until_changed, ignore_lag, retry, share, share_replay, start_with,
   switch_map, with_latest_from,
