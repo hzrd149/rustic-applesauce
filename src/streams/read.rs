@@ -42,3 +42,42 @@ impl fmt::Display for StreamError {
 }
 
 impl std::error::Error for StreamError {}
+
+#[cfg(test)]
+mod tests {
+  use super::{AdmissionError, Capacity, CapacityError, StreamError, strict_on_lag};
+  use futures_util::{StreamExt, stream};
+
+  #[test]
+  fn zero_capacity_is_rejected_without_panicking() {
+    assert_eq!(Capacity::new(0), Err(CapacityError::Zero));
+    assert_eq!(Capacity::new(1).map(Capacity::get), Ok(1));
+  }
+
+  #[test]
+  fn producer_saturation_is_distinct_from_delivery_loss() {
+    assert_eq!(AdmissionError::Saturated, AdmissionError::Saturated);
+    assert_ne!(
+      AdmissionError::Saturated.to_string(),
+      StreamError::Lagged { missed: 1 }.to_string()
+    );
+  }
+
+  #[tokio::test]
+  async fn strict_adapter_yields_first_lag_then_fuses() {
+    let input = stream::iter([
+      Ok(1),
+      Err(StreamError::Lagged { missed: 2 }),
+      Ok(4),
+    ]);
+    let mut strict = strict_on_lag(input);
+
+    assert_eq!(strict.next().await, Some(Ok(1)));
+    assert_eq!(
+      strict.next().await,
+      Some(Err(StreamError::Lagged { missed: 2 }))
+    );
+    assert_eq!(strict.next().await, None);
+    assert_eq!(strict.next().await, None);
+  }
+}
