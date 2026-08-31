@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 1
+open_count: 2
 waived_count: 0
 fixed_count: 0
-total_count: 1
-last_updated: 2026-08-31T17:02:20.395Z
+total_count: 2
+last_updated: 2026-08-31T17:18:25.016Z
 ---
 
 # Broken Windows Ledger
@@ -16,6 +16,7 @@ last_updated: 2026-08-31T17:02:20.395Z
 | id | phase | kind | file | line | description | status | reason | recorded_at | resolved_at |
 |----|-------|------|------|------|-------------|--------|--------|-------------|-------------|
 | 1 | 01 | unrun-verify | src/main.rs |  | Unscoped driver test command is blocked by pre-existing unrelated demo facade migration errors | open |  | 2026-08-31T17:02:20.395Z |  |
+| 2 | 01 | unrun-verify | Cargo.toml |  | cargo check --lib blocked because the removed event_memory benchmark remains registered until its later manifest-cleanup plan | open |  | 2026-08-31T17:18:25.016Z |  |
 
 ````json
 [
@@ -29,6 +30,18 @@ last_updated: 2026-08-31T17:02:20.395Z
     "status": "open",
     "reason": "",
     "recorded_at": "2026-08-31T17:02:20.395Z",
+    "resolved_at": null
+  },
+  {
+    "id": 2,
+    "kind": "unrun-verify",
+    "phase": "01",
+    "file": "Cargo.toml",
+    "line": null,
+    "description": "cargo check --lib blocked because the removed event_memory benchmark remains registered until its later manifest-cleanup plan",
+    "status": "open",
+    "reason": "",
+    "recorded_at": "2026-08-31T17:18:25.016Z",
     "resolved_at": null
   }
 ]
