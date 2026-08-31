@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 01
 current_phase_name: Stream Contracts and Client Surface
 status: executing
-stopped_at: Completed 01-04-PLAN.md
-last_updated: "2026-08-31T17:05:38.609Z"
+stopped_at: Completed 01-05-PLAN.md
+last_updated: "2026-08-31T17:09:28.963Z"
 last_activity: 2026-08-31
 last_activity_desc: Phase 01 execution started
-state_head: 5747d7f100844016bd9877d5b1aab627102b41f5
+state_head: 8383eeb7047e920508c673d64fc0e5dbacbe3651
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 12
-  completed_plans: 4
+  completed_plans: 5
   percent: 0
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 ## Current Position
 
 Phase: 01 (Stream Contracts and Client Surface) — EXECUTING
-Plan: 5 of 12
+Plan: 6 of 12
 Status: Ready to execute
 Last activity: 2026-08-31 — Phase 01 execution started
 
@@ -62,6 +62,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 01 P02 | 6min | 2 tasks | 3 files |
 | Phase 01 P03 | 8min | 2 tasks | 2 files |
 | Phase 01 P04 | 4min | 2 tasks | 5 files |
+| Phase 01 P05 | 4min | 2 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -78,6 +79,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 01]: DriverStopped remains lifecycle-only; awaiting Driver confirms cleanup.
 - [Phase 01]: The observable-store implementation remains deferred wholesale to v0.2 rather than being adapted to Phase 1 stream contracts.
 - [Phase 01]: Facade, memory, model, and demo references remain for dependency-ordered removal in later Phase 1 plans.
+- [Phase 01]: The exploratory relay server and filesystem/process backends remain deferred rather than being repaired for v0.1.
+- [Phase 01]: The relay registry retains only the client NIP-01 protocol boundary for later protocol work.
 
 ### Pending Todos
 
@@ -96,6 +99,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-08-31T17:05:38.596Z
-Stopped at: Completed 01-04-PLAN.md
+Last session: 2026-08-31T17:09:28.950Z
+Stopped at: Completed 01-05-PLAN.md
 Resume file: None
