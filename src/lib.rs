@@ -34,10 +34,10 @@ pub use models::{
   ModelError, ModelResult, TimelineOptions, event, matching_events, replaceable, timeline,
 };
 pub use relay::*;
-pub use streams::*;
 pub use store::{
   AsyncEventStore, AsyncEventStoreWrite, AsyncStore, AsyncStoreError, EventStoreBackend,
   StoreChange, StoreInsertOutcome, SyncEventStore, SyncEventStoreWrite, SyncStore, evictions,
   ingest, inserts,
 };
+pub use streams::{Driver, DriverError, Operation, OperationSpec, Source, StreamError};
 pub use transport::*;

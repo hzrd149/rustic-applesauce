@@ -15,6 +15,18 @@ type Activator<T, E, L> =
 /// Creating, cloning, or dropping a specification does not activate the
 /// operation. Each call to [`activate`](Self::activate) creates a fresh,
 /// single-consumer [`Operation`], whose resource is acquired on its first poll.
+///
+/// ```
+/// use futures_util::stream;
+/// use nostr_streams::streams::{BoxStream, OperationSpec};
+///
+/// let spec: OperationSpec<u8, (), ()> = OperationSpec::new(|| {
+///   let values: BoxStream<Result<u8, ()>> = Box::pin(stream::iter([Ok(1)]));
+///   Ok(((), values))
+/// });
+/// let operation = spec.activate();
+/// drop(operation); // The activator was never called.
+/// ```
 pub struct OperationSpec<T, E, L> {
   activator: Arc<Activator<T, E, L>>,
 }
