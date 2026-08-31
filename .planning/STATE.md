@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 01
 current_phase_name: Stream Contracts and Client Surface
 status: executing
-stopped_at: Completed 01-05-PLAN.md
-last_updated: "2026-08-31T17:09:28.963Z"
+stopped_at: Completed 01-06-PLAN.md
+last_updated: "2026-08-31T17:12:55.610Z"
 last_activity: 2026-08-31
 last_activity_desc: Phase 01 execution started
-state_head: 8383eeb7047e920508c673d64fc0e5dbacbe3651
+state_head: 13701ffd24c49094d4371b7f265a5621f03b7149
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 12
-  completed_plans: 5
+  completed_plans: 6
   percent: 0
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 ## Current Position
 
 Phase: 01 (Stream Contracts and Client Surface) — EXECUTING
-Plan: 6 of 12
+Plan: 7 of 12
 Status: Ready to execute
 Last activity: 2026-08-31 — Phase 01 execution started
 
@@ -63,6 +63,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 01 P03 | 8min | 2 tasks | 2 files |
 | Phase 01 P04 | 4min | 2 tasks | 5 files |
 | Phase 01 P05 | 4min | 2 tasks | 6 files |
+| Phase 01 P06 | 2min | 2 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -81,6 +82,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 01]: Facade, memory, model, and demo references remain for dependency-ordered removal in later Phase 1 plans.
 - [Phase 01]: The exploratory relay server and filesystem/process backends remain deferred rather than being repaired for v0.1.
 - [Phase 01]: The relay registry retains only the client NIP-01 protocol boundary for later protocol work.
+- [Phase 01]: Deferred executable and benchmark sources are removed rather than repaired against the v0.1 client facade.
+- [Phase 01]: The WebSocket client demo remains intact for the registry migration owned by Plan 10.
 
 ### Pending Todos
 
@@ -99,6 +102,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-08-31T17:09:28.950Z
-Stopped at: Completed 01-05-PLAN.md
+Last session: 2026-08-31T17:12:55.597Z
+Stopped at: Completed 01-06-PLAN.md
 Resume file: None
