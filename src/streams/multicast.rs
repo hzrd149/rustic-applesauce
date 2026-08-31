@@ -20,7 +20,7 @@
 //! [`Latest`] cannot lag — it only ever holds one value, so a slow subscriber
 //! silently skips intermediate ones.
 
-use super::{BoxStream, StreamError};
+use super::{BoxStream, Capacity, CapacityError, Source, StreamError};
 use futures_util::{StreamExt, stream};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -52,15 +52,20 @@ impl<T> Clone for Multicast<T> {
 }
 
 impl<T: Clone + Send + 'static> Multicast<T> {
+  /// Tries to create a source retaining `capacity` values per subscriber.
+  pub fn try_new(capacity: usize) -> Result<Self, CapacityError> {
+    let capacity = Capacity::new(capacity)?;
+    let (sender, _) = broadcast::channel(capacity.get());
+    Ok(Self { sender })
+  }
+
   /// Creates a source retaining `capacity` values for subscribers to catch up on.
   ///
   /// # Panics
   ///
   /// Panics if `capacity` is zero.
-  pub fn new(capacity: usize) -> Self {
-    assert!(capacity > 0, "multicast capacity must be non-zero");
-    let (sender, _) = broadcast::channel(capacity);
-    Self { sender }
+  pub(crate) fn new(capacity: usize) -> Self {
+    Self::try_new(capacity).expect("multicast capacity must be non-zero")
   }
 
   /// Publishes a value, returning how many subscribers it reached.
@@ -76,6 +81,14 @@ impl<T: Clone + Send + 'static> Multicast<T> {
   /// Returns how many views are currently open.
   pub fn subscriber_count(&self) -> usize {
     self.sender.receiver_count()
+  }
+}
+
+impl<T: Clone + Send + 'static> Source for Multicast<T> {
+  type Event = Result<T, StreamError>;
+
+  fn events(&self) -> BoxStream<Self::Event> {
+    self.subscribe()
   }
 }
 
