@@ -3,17 +3,17 @@ gsd_state_version: 1.0
 milestone: v0.1.0
 current_phase: 01
 current_phase_name: Stream Contracts and Client Surface
-status: executing
-stopped_at: Completed 01-11-PLAN.md
-last_updated: "2026-08-31T17:39:42.673Z"
+status: verifying
+stopped_at: Completed 01-12-PLAN.md
+last_updated: "2026-08-31T17:46:05.016Z"
 last_activity: 2026-08-31
 last_activity_desc: Phase 01 execution started
-state_head: 02ffa7fdc3d7afb9029aa602f591ab871373c946
+state_head: 3122bc26f2d1afb4313da5bd0685d4a6c6fde134
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 12
-  completed_plans: 11
+  completed_plans: 12
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 
 Phase: 01 (Stream Contracts and Client Surface) — EXECUTING
 Plan: 12 of 12
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-08-31 — Phase 01 execution started
 
 Progress: [░░░░░░░░░░] 0%
@@ -69,6 +69,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 01 P09 | 6min | 3 tasks | 8 files |
 | Phase 01 P10 | 4min | 2 tasks | 4 files |
 | Phase 01 P11 | 3min | 2 tasks | 6 files |
+| Phase 01 P12 | 8min | 2 tasks | 1 files |
 
 ## Accumulated Context
 
@@ -100,6 +101,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 01]: The executable registry retains only the WebSocket client demonstration.
 - [Phase 01]: The published package identity is rustic-applesauce, and all retained compiled imports and doctests use rustic_applesauce.
 - [Phase 01]: Dependencies exclusive to removed benchmark, memory, and model code are absent from the direct and resolved Cargo graph.
+- [Phase 01]: Release documentation describes only the retained client-facing crate and explicitly excludes deferred experimental layers.
+- [Phase 01]: The Phase 1 probe audit is a nine-row ledger paired with one executable full-quality command.
 
 ### Pending Todos
 
@@ -118,6 +121,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-08-31T17:39:42.660Z
-Stopped at: Completed 01-11-PLAN.md
+Last session: 2026-08-31T17:46:05.003Z
+Stopped at: Completed 01-12-PLAN.md
 Resume file: None
