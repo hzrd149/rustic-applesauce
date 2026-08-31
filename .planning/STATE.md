@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 01
 current_phase_name: Stream Contracts and Client Surface
 status: executing
-stopped_at: Completed 01-09-PLAN.md
-last_updated: "2026-08-31T17:29:16.024Z"
+stopped_at: Completed 01-10-PLAN.md
+last_updated: "2026-08-31T17:35:05.855Z"
 last_activity: 2026-08-31
 last_activity_desc: Phase 01 execution started
-state_head: 36060a178f8a27d5a3b0982e2b0f5a1dba11ecfd
+state_head: c1fdcc14d9d88f223e5e57fffb54f4ee7ce23de0
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 12
-  completed_plans: 9
+  completed_plans: 10
   percent: 0
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 ## Current Position
 
 Phase: 01 (Stream Contracts and Client Surface) — EXECUTING
-Plan: 10 of 12
+Plan: 11 of 12
 Status: Ready to execute
 Last activity: 2026-08-31 — Phase 01 execution started
 
@@ -67,6 +67,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 01 P07 | 1min | 2 tasks | 5 files |
 | Phase 01 P08 | 3min | 2 tasks | 5 files |
 | Phase 01 P09 | 6min | 3 tasks | 8 files |
+| Phase 01 P10 | 4min | 2 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -94,6 +95,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 01]: Connection setup validates configuration and WebSocket URLs before allocating driver resources.
 - [Phase 01]: Driver shutdown emits one scoped ConnectionEvent::Cancelled to live receivers; primitive drop remains silent.
 - [Phase 01]: Protocol parent-signal contracts live with the retained client protocol after removal of the generic socket adapter module.
+- [Phase 01]: Common root stream exports are limited to Source, Driver, and StreamError; retained client layers remain available through canonical modules.
+- [Phase 01]: The executable registry retains only the WebSocket client demonstration.
 
 ### Pending Todos
 
@@ -112,6 +115,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-08-31T17:29:16.012Z
-Stopped at: Completed 01-09-PLAN.md
+Last session: 2026-08-31T17:35:05.842Z
+Stopped at: Completed 01-10-PLAN.md
 Resume file: None
