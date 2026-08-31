@@ -425,7 +425,12 @@ impl ManagedSocket {
   /// write acknowledgement. This is intended for best-effort cleanup from a
   /// stream's `Drop` implementation.
   pub fn try_send(&self, frame: SocketFrame) -> Result<(), LeaseSendError> {
-    let epoch = self.shared.state.get().epoch().ok_or(LeaseSendError::NotOpen)?;
+    let epoch = self
+      .shared
+      .state
+      .get()
+      .epoch()
+      .ok_or(LeaseSendError::NotOpen)?;
     let (result, _response) = oneshot::channel();
     self
       .shared
@@ -473,7 +478,11 @@ impl ConnectionLease {
   /// Writes only if `epoch` is still the active transport epoch.
   /// Sends a frame only if the supplied epoch is still current.
   /// Sends a frame only if the supplied epoch is still current.
-  pub async fn send(&self, epoch: ConnectionEpoch, frame: SocketFrame) -> Result<(), LeaseSendError> {
+  pub async fn send(
+    &self,
+    epoch: ConnectionEpoch,
+    frame: SocketFrame,
+  ) -> Result<(), LeaseSendError> {
     let actual = self.shared.state.get().epoch();
     match actual {
       Some(actual) if actual == epoch => {}
@@ -521,7 +530,11 @@ impl SocketEvents {
   }
 
   /// Sends a frame only if the supplied epoch is still current.
-  pub async fn send(&self, epoch: ConnectionEpoch, frame: SocketFrame) -> Result<(), LeaseSendError> {
+  pub async fn send(
+    &self,
+    epoch: ConnectionEpoch,
+    frame: SocketFrame,
+  ) -> Result<(), LeaseSendError> {
     self.lease.send(epoch, frame).await
   }
 }
@@ -928,6 +941,67 @@ mod tests {
         max_delay: Duration::from_secs(10),
       },
     }
+  }
+
+  #[test]
+  fn connection_config_rejects_each_invalid_field() {
+    let mut invalid = config();
+    invalid.command_capacity = 0;
+    assert_eq!(
+      invalid.validate(),
+      Err(ConnectionConfigError::ZeroCommandCapacity)
+    );
+
+    let mut invalid = config();
+    invalid.event_capacity = 0;
+    assert_eq!(
+      invalid.validate(),
+      Err(ConnectionConfigError::ZeroEventCapacity)
+    );
+
+    let mut invalid = config();
+    invalid.connect_timeout = Duration::ZERO;
+    assert_eq!(
+      invalid.validate(),
+      Err(ConnectionConfigError::ZeroConnectTimeout)
+    );
+
+    for multiplier in [0.0, 0.5, f64::NAN, f64::INFINITY] {
+      let mut invalid = config();
+      invalid.backoff.multiplier = multiplier;
+      assert_eq!(
+        invalid.validate(),
+        Err(ConnectionConfigError::InvalidBackoffMultiplier)
+      );
+    }
+
+    let mut invalid = config();
+    invalid.backoff.max_delay = invalid.backoff.initial_delay - Duration::from_millis(1);
+    assert_eq!(
+      invalid.validate(),
+      Err(ConnectionConfigError::MaxBackoffBelowInitial)
+    );
+  }
+
+  #[test]
+  fn public_constructor_inventory_is_fallible() {
+    assert!(crate::streams::Multicast::<u8>::try_new(0).is_err());
+    assert!(crate::streams::Replay::<u8>::try_new(0, 1).is_err());
+    assert!(ConnectionConfig::try_new(
+      Duration::ZERO,
+      Duration::from_secs(1),
+      1,
+      1,
+      BackoffConfig::default(),
+    )
+    .is_ok());
+    assert!(managed_socket("not a websocket url", config()).is_err());
+    assert!(managed_socket_with_connector(
+      "not a websocket url",
+      config(),
+      FakeConnector::new(Vec::new()),
+    )
+    .is_err());
   }
 
   async fn yield_driver() {
