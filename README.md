@@ -101,6 +101,15 @@ driver.await??; // confirms that driver-owned cleanup completed
 
 The following ledger records each required probe as a separate disposition. The named tests live beside their implementations, use typed boundary errors, and run as part of the full quality suite.
 
+The audit gate is executable as one command:
+
+```sh
+cargo fmt --all -- --check && \
+  cargo test --all-targets && \
+  cargo test --doc && \
+  cargo clippy --all-targets -- -D warnings
+```
+
 | # | Probe | Explicit disposition |
 |---:|---|---|
 | 1 | STRM-01 concurrency | Plan 01 flagged the assumption and added an independent cloned-spec activation test. |
