@@ -13,7 +13,7 @@ Requirements for the first publishable release. Each requirement maps to exactly
 - [ ] **STRM-02**: A consumer starts relay demand by polling an operation stream and releases that demand by dropping the stream
 - [x] **STRM-03**: A consumer receives typed lifecycle, protocol, timeout, cancellation, lag, and saturation outcomes instead of ambiguous termination or erased errors
 - [x] **STRM-04**: A slow stream consumer cannot block the shared connection indefinitely, and bounded fan-out loss is reported explicitly
-- [ ] **STRM-05**: A consumer can shut down drivers deterministically from connect, backoff, idle, and active-operation states
+- [x] **STRM-05**: A consumer can shut down drivers deterministically from connect, backoff, idle, and active-operation states
 
 ### Managed Connection
 
@@ -98,7 +98,7 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 | STRM-02 | Phase 1 | Pending |
 | STRM-03 | Phase 1 | Complete |
 | STRM-04 | Phase 1 | Complete |
-| STRM-05 | Phase 1 | Pending |
+| STRM-05 | Phase 1 | Complete |
 | CONN-01 | Phase 2 | Pending |
 | CONN-02 | Phase 2 | Pending |
 | CONN-03 | Phase 2 | Pending |
