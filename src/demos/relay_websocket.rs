@@ -1,5 +1,5 @@
 use super::relay_common::{print_publish, print_request};
-use nostr_streams::{
+use rustic_applesauce::{
   ConnectionConfig, Filter, Multiplex, Nip01Codec, Relay, websocket_socket,
 };
 use std::time::Duration;

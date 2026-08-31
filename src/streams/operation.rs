@@ -18,7 +18,7 @@ type Activator<T, E, L> =
 ///
 /// ```
 /// use futures_util::stream;
-/// use nostr_streams::streams::{BoxStream, OperationSpec};
+/// use rustic_applesauce::streams::{BoxStream, OperationSpec};
 ///
 /// let spec: OperationSpec<u8, (), ()> = OperationSpec::new(|| {
 ///   let values: BoxStream<Result<u8, ()>> = Box::pin(stream::iter([Ok(1)]));
