@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 2
+open_count: 4
 waived_count: 0
 fixed_count: 0
-total_count: 2
-last_updated: 2026-08-31T17:18:25.016Z
+total_count: 4
+last_updated: 2026-08-31T17:29:15.162Z
 ---
 
 # Broken Windows Ledger
@@ -17,6 +17,8 @@ last_updated: 2026-08-31T17:18:25.016Z
 |----|-------|------|------|------|-------------|--------|--------|-------------|-------------|
 | 1 | 01 | unrun-verify | src/main.rs |  | Unscoped driver test command is blocked by pre-existing unrelated demo facade migration errors | open |  | 2026-08-31T17:02:20.395Z |  |
 | 2 | 01 | unrun-verify | Cargo.toml |  | cargo check --lib blocked because the removed event_memory benchmark remains registered until its later manifest-cleanup plan | open |  | 2026-08-31T17:18:25.016Z |  |
+| 3 | 01 | deviation | src/streams/multicast.rs |  | Completed fallible Replay construction promised by Plan 02 | open |  | 2026-08-31T17:29:15.066Z |  |
+| 4 | 01 | deviation | Cargo.toml |  | Removed stale build registrations left by deferred source removal | open |  | 2026-08-31T17:29:15.162Z |  |
 
 ````json
 [
@@ -42,6 +44,30 @@ last_updated: 2026-08-31T17:18:25.016Z
     "status": "open",
     "reason": "",
     "recorded_at": "2026-08-31T17:18:25.016Z",
+    "resolved_at": null
+  },
+  {
+    "id": 3,
+    "kind": "deviation",
+    "phase": "01",
+    "file": "src/streams/multicast.rs",
+    "line": null,
+    "description": "Completed fallible Replay construction promised by Plan 02",
+    "status": "open",
+    "reason": "",
+    "recorded_at": "2026-08-31T17:29:15.066Z",
+    "resolved_at": null
+  },
+  {
+    "id": 4,
+    "kind": "deviation",
+    "phase": "01",
+    "file": "Cargo.toml",
+    "line": null,
+    "description": "Removed stale build registrations left by deferred source removal",
+    "status": "open",
+    "reason": "",
+    "recorded_at": "2026-08-31T17:29:15.162Z",
     "resolved_at": null
   }
 ]
