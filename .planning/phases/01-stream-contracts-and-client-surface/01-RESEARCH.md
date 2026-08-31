@@ -342,22 +342,19 @@ The function/type names other than locked `Driver`/`shutdown()` vocabulary are i
 | A2 | Phase 1 should add no dependency and prune dependencies exclusive to deferred code. | Standard Stack | A retained client module might still require a dependency thought exclusive to removed code. |
 | A3 | Proposed concrete state/config error names in examples. | Architecture / Code Examples | Public naming is within Codex's discretion and must be finalized before publishing. |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-1. **How much future client code remains compiled during Phase 1?**
+1. **RESOLVED — How much future client code remains compiled during Phase 1?**
    - What we know: REL-01 removes server/store/model/Unix/JSONL/`nak` functionality, while WebSocket client, NIP-01 client, pool, and group are within the eventual v0.1 crate; WebSocket lifecycle and NIP-01 behavior belong to later phases.
-   - What's unclear: Whether existing transport/protocol prototypes should remain temporarily compiled but non-public, or be reduced to only code that compiles against the new contracts.
-   - Recommendation: Keep only client-side modules that are on the v0.1 path, make unfinished later-phase modules private where possible, and require `cargo check --all-targets`; do not repair deferred code merely to preserve experiments. [ASSUMED]
+   - Selected answer: Keep the WebSocket client connection and NIP-01 client protocol modules compiled because REL-01 names them as v0.1 surface, but expose only Phase 1-proven contracts. Remove server/store/model/Unix/JSONL/`nak` code, and require every retained module to compile against the new contracts without implementing later lifecycle/protocol features. This follows D-02 and the Phase Boundary. [VERIFIED]
 
-2. **Should public capacity fields use `NonZeroUsize` or fallible constructors?**
+2. **RESOLVED — Should public capacity fields use `NonZeroUsize` or fallible constructors?**
    - What we know: Both satisfy typed validation; `NonZeroUsize` makes zero unrepresentable, while parsing/application boundaries naturally start from `usize`.
-   - What's unclear: The preferred ergonomics for all future pool/group config structs.
-   - Recommendation: Use a fallible validated config constructor/builder at the public boundary and store `NonZeroUsize` internally. [ASSUMED]
+   - Selected answer: Preserve ergonomic `usize` inputs at public setup boundaries and validate them with typed fallible constructors; store validated non-zero capacities internally where useful. Existing public `Multicast::new`, `Replay::new`, `managed_socket`, and `managed_socket_with_connector` are migrated to `Result` rather than allowed to assert. This implements D-15 and REL-02 without dictating future pool/group field shapes. [VERIFIED]
 
-3. **Which exact types are re-exported at crate root?**
+3. **RESOLVED — Which exact types are re-exported at crate root?**
    - What we know: D-02 permits selective common re-exports but requires `rustic_applesauce::streams` as the stable home.
-   - What's unclear: Whether `Source`, `Driver`, `BoxStream`, and `StreamError` all qualify.
-   - Recommendation: Re-export only `Source`, `Driver`, and `StreamError`; leave helpers namespaced until downstream usage proves otherwise. [ASSUMED]
+   - Selected answer: Re-export only `Source`, `Driver`, and `StreamError` at crate root. Keep `Operation`, its cloneable specification, activation/configuration helpers, `BoxStream`, strict adapters, and scoped outcome enums under `rustic_applesauce::streams`. This is the smallest concrete facade consistent with D-02 and D-04. [VERIFIED]
 
 ## Environment Availability
 

@@ -24,15 +24,21 @@ Rustic Applesauce v0.1.0 progresses through five coarse dependency layers: first
   3. Slow consumers cannot indefinitely block shared work; bounded fan-out loss is surfaced explicitly.
   4. A consumer can stop a driver deterministically from any lifecycle state.
   5. The compiled public crate exposes only the v0.1 client stream, WebSocket, NIP-01 relay, pool, and group surface; deferred store, model, server, Unix, JSONL, and `nak` experiments are absent.
-**Plans**: 6 plans
+**Plans**: 12 plans
 
 Plans:
 - [ ] 01-01-PLAN.md — Trace a lazy single-use operation through demand activation and exact release.
 - [ ] 01-02-PLAN.md — Define bounded source delivery, explicit lag, strict termination, and typed capacity validation.
 - [ ] 01-03-PLAN.md — Define synchronous permanent shutdown with awaited driver cleanup.
-- [ ] 01-04-PLAN.md — Remove deferred store, memory, and reactive-model layers.
-- [ ] 01-05-PLAN.md — Narrow relay and transport modules to client WebSocket/NIP-01 paths.
-- [ ] 01-06-PLAN.md — Rename the package and prune demos, targets, dependencies, and documentation.
+- [ ] 01-04-PLAN.md — Remove the deferred observable-store layer.
+- [ ] 01-05-PLAN.md — Remove deferred relay server and filesystem/process backends.
+- [ ] 01-06-PLAN.md — Remove deferred executable and benchmark sources.
+- [ ] 01-07-PLAN.md — Remove memory indexes and the model registry/test harness.
+- [ ] 01-08-PLAN.md — Remove remaining model projections and narrow their facade.
+- [ ] 01-09-PLAN.md — Remove non-client transports and exhaustively type outcomes and setup failures.
+- [ ] 01-10-PLAN.md — Seal client-only crate and executable registries.
+- [ ] 01-11-PLAN.md — Rename the package and prune the Cargo build graph.
+- [ ] 01-12-PLAN.md — Align documentation and execute the exact source/probe audit.
 
 ### Phase 2: Demand-Driven WebSocket Lifecycle
 **Goal**: Consumers can use a managed Nostr WebSocket whose physical connection lifetime follows operation demand predictably across idle, failure, reconnect, and shutdown states.
