@@ -21,7 +21,3 @@ smallvec = "1"
 [dev-dependencies]
 criterion = "0.7"
 tokio = { version = "1", features = ["test-util"] }
-
-[[bench]]
-name = "event_memory"
-harness = false

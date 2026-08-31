@@ -171,6 +171,20 @@ impl<T> Clone for Replay<T> {
 }
 
 impl<T: Clone + Send + 'static> Replay<T> {
+  /// Tries to create a replay source with bounded retained and live buffers.
+  pub fn try_new(depth: usize, live_capacity: usize) -> Result<Self, CapacityError> {
+    let depth = Capacity::new(depth)?;
+    let live_capacity = Capacity::new(live_capacity)?;
+    let (live, _) = broadcast::channel(live_capacity.get());
+    Ok(Self {
+      inner: Arc::new(ReplayInner {
+        retained: Mutex::new(VecDeque::with_capacity(depth.get())),
+        depth: depth.get(),
+        live,
+      }),
+    })
+  }
+
   /// Creates a source replaying the last `depth` values to each new subscriber.
   ///
   /// `live_capacity` bounds how far a subscriber may fall behind the live feed
@@ -179,17 +193,8 @@ impl<T: Clone + Send + 'static> Replay<T> {
   /// # Panics
   ///
   /// Panics if `depth` or `live_capacity` is zero.
-  pub fn new(depth: usize, live_capacity: usize) -> Self {
-    assert!(depth > 0, "replay depth must be non-zero");
-    assert!(live_capacity > 0, "replay live capacity must be non-zero");
-    let (live, _) = broadcast::channel(live_capacity);
-    Self {
-      inner: Arc::new(ReplayInner {
-        retained: Mutex::new(VecDeque::with_capacity(depth)),
-        depth,
-        live,
-      }),
-    }
+  pub(crate) fn new(depth: usize, live_capacity: usize) -> Self {
+    Self::try_new(depth, live_capacity).expect("replay capacities must be non-zero")
   }
 
   /// Publishes a value, retaining it and returning how many subscribers it reached.

@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 pub use crate::streams::StreamError;
@@ -55,6 +56,48 @@ impl fmt::Display for ConnectionError {
 }
 
 impl std::error::Error for ConnectionError {}
+
+/// Invalid user-supplied connection configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionConfigError {
+  ZeroCommandCapacity,
+  ZeroEventCapacity,
+  ZeroConnectTimeout,
+  InvalidBackoffMultiplier,
+  MaxBackoffBelowInitial,
+}
+
+impl fmt::Display for ConnectionConfigError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match self {
+      Self::ZeroCommandCapacity => "command capacity must be non-zero",
+      Self::ZeroEventCapacity => "event capacity must be non-zero",
+      Self::ZeroConnectTimeout => "connect timeout must be non-zero",
+      Self::InvalidBackoffMultiplier => "backoff multiplier must be finite and at least 1.0",
+      Self::MaxBackoffBelowInitial => "maximum backoff must not be below initial backoff",
+    })
+  }
+}
+
+impl std::error::Error for ConnectionConfigError {}
+
+/// Failure to construct a managed socket from public setup input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManagedSocketSetupError {
+  InvalidUrl(String),
+  InvalidConfig(ConnectionConfigError),
+}
+
+impl fmt::Display for ManagedSocketSetupError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::InvalidUrl(error) => write!(f, "invalid WebSocket URL: {error}"),
+      Self::InvalidConfig(error) => error.fmt(f),
+    }
+  }
+}
+
+impl std::error::Error for ManagedSocketSetupError {}
 
 /// Latest lifecycle state. This is delivered through a `watch` channel.
 #[derive(Clone, Debug)]
@@ -227,6 +270,47 @@ impl Default for ConnectionConfig {
       event_capacity: 256,
       backoff: BackoffConfig::default(),
     }
+  }
+}
+
+impl ConnectionConfig {
+  /// Constructs and validates all public connection settings.
+  pub fn try_new(
+    idle_timeout: Duration,
+    connect_timeout: Duration,
+    command_capacity: usize,
+    event_capacity: usize,
+    backoff: BackoffConfig,
+  ) -> Result<Self, ConnectionConfigError> {
+    let config = Self {
+      idle_timeout,
+      connect_timeout,
+      command_capacity,
+      event_capacity,
+      backoff,
+    };
+    config.validate()?;
+    Ok(config)
+  }
+
+  /// Validates configuration before allocating channels or starting I/O.
+  pub fn validate(&self) -> Result<(), ConnectionConfigError> {
+    if self.command_capacity == 0 {
+      return Err(ConnectionConfigError::ZeroCommandCapacity);
+    }
+    if self.event_capacity == 0 {
+      return Err(ConnectionConfigError::ZeroEventCapacity);
+    }
+    if self.connect_timeout.is_zero() {
+      return Err(ConnectionConfigError::ZeroConnectTimeout);
+    }
+    if !self.backoff.multiplier.is_finite() || self.backoff.multiplier < 1.0 {
+      return Err(ConnectionConfigError::InvalidBackoffMultiplier);
+    }
+    if self.backoff.max_delay < self.backoff.initial_delay {
+      return Err(ConnectionConfigError::MaxBackoffBelowInitial);
+    }
+    Ok(())
   }
 }
 
@@ -565,7 +649,7 @@ impl Future for SocketDriver {
 pub fn managed_socket(
   url: impl Into<Arc<str>>,
   config: ConnectionConfig,
-) -> (ManagedSocket, SocketDriver) {
+) -> Result<(ManagedSocket, SocketDriver), ManagedSocketSetupError> {
   managed_socket_with_connector(url, config, Arc::new(TokioWebSocketConnector))
 }
 
@@ -574,15 +658,20 @@ pub fn managed_socket_with_connector(
   url: impl Into<Arc<str>>,
   config: ConnectionConfig,
   connector: Arc<dyn TransportConnector>,
-) -> (ManagedSocket, SocketDriver) {
-  assert!(
-    config.command_capacity > 0,
-    "command capacity must be non-zero"
-  );
-  assert!(config.event_capacity > 0, "event capacity must be non-zero");
+) -> Result<(ManagedSocket, SocketDriver), ManagedSocketSetupError> {
+  config
+    .validate()
+    .map_err(ManagedSocketSetupError::InvalidConfig)?;
+  let url = url.into();
+  url
+    .as_ref()
+    .into_client_request()
+    .map_err(|error| ManagedSocketSetupError::InvalidUrl(error.to_string()))?;
 
   let (command_tx, command_rx) = mpsc::channel(config.command_capacity);
-  let event_tx = Multicast::new(config.event_capacity);
+  let event_tx = Multicast::try_new(config.event_capacity).map_err(|_| {
+    ManagedSocketSetupError::InvalidConfig(ConnectionConfigError::ZeroEventCapacity)
+  })?;
   let state_tx = Latest::new(ConnectionState::Dormant);
   let shared = Arc::new(Shared {
     commands: command_tx,
@@ -597,7 +686,7 @@ pub fn managed_socket_with_connector(
     shared: shared.clone(),
   };
   let runner = DriverRunner {
-    url: url.into(),
+    url,
     config,
     connector,
     shared,
@@ -607,7 +696,7 @@ pub fn managed_socket_with_connector(
   let driver = SocketDriver {
     future: Box::pin(runner.run()),
   };
-  (socket, driver)
+  Ok((socket, driver))
 }
 
 struct DriverRunner {
@@ -987,21 +1076,25 @@ mod tests {
   fn public_constructor_inventory_is_fallible() {
     assert!(crate::streams::Multicast::<u8>::try_new(0).is_err());
     assert!(crate::streams::Replay::<u8>::try_new(0, 1).is_err());
-    assert!(ConnectionConfig::try_new(
-      Duration::ZERO,
-      Duration::from_secs(1),
-      1,
-      1,
-      BackoffConfig::default(),
-    )
-    .is_ok());
+    assert!(
+      ConnectionConfig::try_new(
+        Duration::ZERO,
+        Duration::from_secs(1),
+        1,
+        1,
+        BackoffConfig::default(),
+      )
+      .is_ok()
+    );
     assert!(managed_socket("not a websocket url", config()).is_err());
-    assert!(managed_socket_with_connector(
-      "not a websocket url",
-      config(),
-      FakeConnector::new(Vec::new()),
-    )
-    .is_err());
+    assert!(
+      managed_socket_with_connector(
+        "not a websocket url",
+        config(),
+        FakeConnector::new(Vec::new()),
+      )
+      .is_err()
+    );
   }
 
   async fn yield_driver() {
@@ -1022,7 +1115,7 @@ mod tests {
     let (transport, _peer) = fake_transport();
     let connector = FakeConnector::new(vec![Ok(transport)]);
     let (socket, driver) =
-      managed_socket_with_connector("wss://example.test", config(), connector.clone());
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
     let task = tokio::spawn(driver);
 
     yield_driver().await;
@@ -1042,7 +1135,7 @@ mod tests {
     let (transport, mut peer) = fake_transport();
     let connector = FakeConnector::new(vec![Ok(transport)]);
     let (socket, driver) =
-      managed_socket_with_connector("wss://example.test", config(), connector.clone());
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
     let task = tokio::spawn(driver);
     let mut first = socket.subscribe();
     let mut second = socket.subscribe();
@@ -1076,7 +1169,8 @@ mod tests {
     let connector = FakeConnector::new(vec![Ok(transport)]);
     let mut cfg = config();
     cfg.event_capacity = 2;
-    let (socket, driver) = managed_socket_with_connector("wss://example.test", cfg, connector);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", cfg, connector).unwrap();
     let task = tokio::spawn(driver);
     let mut slow = socket.subscribe();
     slow.wait_open().await.unwrap();
@@ -1101,7 +1195,8 @@ mod tests {
   async fn last_demand_starts_keepalive_and_new_demand_cancels_it() {
     let (transport, _peer) = fake_transport();
     let connector = FakeConnector::new(vec![Ok(transport)]);
-    let (socket, driver) = managed_socket_with_connector("wss://example.test", config(), connector);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
     let epoch = lease.wait_open().await.unwrap();
@@ -1138,7 +1233,7 @@ mod tests {
     let (second_transport, _second_peer) = fake_transport();
     let connector = FakeConnector::new(vec![Ok(first_transport), Ok(second_transport)]);
     let (socket, driver) =
-      managed_socket_with_connector("wss://example.test", config(), connector.clone());
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
     let first_epoch = lease.wait_open().await.unwrap();
@@ -1176,7 +1271,7 @@ mod tests {
   async fn dropping_demand_cancels_backoff() {
     let connector = FakeConnector::new(vec![Err(ConnectionError::Connect("offline".into()))]);
     let (socket, driver) =
-      managed_socket_with_connector("wss://example.test", config(), connector.clone());
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
     wait_for_state(&socket, |state| {
@@ -1199,7 +1294,7 @@ mod tests {
       attempts: AtomicUsize::new(0),
     });
     let (socket, driver) =
-      managed_socket_with_connector("wss://example.test", config(), connector.clone());
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
     wait_for_state(&socket, |state| {
@@ -1223,7 +1318,8 @@ mod tests {
   async fn shutdown_closes_transport_and_stops_driver() {
     let (transport, peer) = fake_transport();
     let connector = FakeConnector::new(vec![Ok(transport)]);
-    let (socket, driver) = managed_socket_with_connector("wss://example.test", config(), connector);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
     lease.wait_open().await.unwrap();
@@ -1242,7 +1338,8 @@ mod tests {
   async fn dropping_all_handles_and_demand_stops_driver() {
     let (transport, peer) = fake_transport();
     let connector = FakeConnector::new(vec![Ok(transport)]);
-    let (socket, driver) = managed_socket_with_connector("wss://example.test", config(), connector);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
     lease.wait_open().await.unwrap();
@@ -1261,7 +1358,7 @@ mod tests {
     let mut cfg = config();
     cfg.backoff.initial_delay = Duration::ZERO;
     let (socket, driver) =
-      managed_socket_with_connector("wss://example.test", cfg, connector.clone());
+      managed_socket_with_connector("wss://example.test", cfg, connector.clone()).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
     let first_epoch = lease.wait_open().await.unwrap();
