@@ -213,9 +213,66 @@ impl<T: Clone + Send + 'static> Replay<T> {
 
 #[cfg(test)]
 mod tests {
+  use super::super::{CapacityError, Source, StreamError, strict_on_lag};
   use super::{Latest, Multicast, Replay};
-  use super::super::StreamError;
   use futures_util::StreamExt;
+
+  #[test]
+  fn multicast_rejects_zero_capacity_without_unwinding() {
+    assert!(matches!(
+      Multicast::<u8>::try_new(0),
+      Err(CapacityError::Zero)
+    ));
+    assert!(Multicast::<u8>::try_new(1).is_ok());
+  }
+
+  #[tokio::test]
+  async fn slow_view_lags_without_stalling_fast_view() {
+    let source = Multicast::try_new(2).unwrap();
+    let mut fast = source.events();
+    let mut slow = source.events();
+
+    for value in 0..5 {
+      source.send(value);
+      assert_eq!(fast.next().await, Some(Ok(value)));
+    }
+
+    assert_eq!(
+      slow.next().await,
+      Some(Err(StreamError::Lagged { missed: 3 }))
+    );
+    assert_eq!(slow.next().await, Some(Ok(3)));
+    assert_eq!(slow.next().await, Some(Ok(4)));
+  }
+
+  #[tokio::test]
+  async fn strict_view_fuses_while_default_view_recovers() {
+    let source = Multicast::try_new(2).unwrap();
+    let mut default = source.events();
+    let mut strict = strict_on_lag(source.events());
+
+    for value in 0..5 {
+      source.send(value);
+    }
+
+    let lag = Some(Err(StreamError::Lagged { missed: 3 }));
+    assert_eq!(default.next().await, lag);
+    assert_eq!(strict.next().await, lag);
+    assert_eq!(default.next().await, Some(Ok(3)));
+    assert_eq!(strict.next().await, None);
+    assert_eq!(strict.next().await, None);
+  }
+
+  #[tokio::test]
+  async fn equal_values_are_delivered_in_send_order_without_deduplication() {
+    let source = Multicast::try_new(2).unwrap();
+    let mut view = source.events();
+    source.send(7);
+    source.send(7);
+
+    assert_eq!(view.next().await, Some(Ok(7)));
+    assert_eq!(view.next().await, Some(Ok(7)));
+  }
 
   #[tokio::test]
   async fn multicast_delivers_to_every_view_but_not_retroactively() {
@@ -239,7 +296,10 @@ mod tests {
       source.send(value);
     }
 
-    assert_eq!(view.next().await, Some(Err(StreamError::Lagged { missed: 3 })));
+    assert_eq!(
+      view.next().await,
+      Some(Err(StreamError::Lagged { missed: 3 }))
+    );
     assert_eq!(view.next().await, Some(Ok(3)));
     assert_eq!(view.next().await, Some(Ok(4)));
   }
