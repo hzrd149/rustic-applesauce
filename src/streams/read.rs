@@ -1,7 +1,9 @@
 //! Read-only stream primitives.
 
 use futures_util::Stream;
+use futures_util::StreamExt;
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 
 /// Heap-allocated, sendable stream used to erase a source's concrete type.
@@ -17,7 +19,43 @@ pub type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send + 'static>>;
 /// rather than stalling the producer or its other consumers. The loss is
 /// reported in-band so a consumer can recover instead of silently diverging.
 pub enum StreamError {
+  /// The consumer fell behind and the bounded source overwrote `missed` values.
   Lagged { missed: u64 },
+}
+
+/// Error returned when constructing a bounded stream primitive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapacityError {
+  /// Bounded primitives require room for at least one value.
+  Zero,
+}
+
+/// Validated non-zero capacity for bounded queues and fan-out sources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capacity(NonZeroUsize);
+
+impl Capacity {
+  /// Validates a public capacity before it reaches a channel constructor.
+  pub fn new(value: usize) -> Result<Self, CapacityError> {
+    NonZeroUsize::new(value)
+      .map(Self)
+      .ok_or(CapacityError::Zero)
+  }
+
+  /// Returns the validated capacity.
+  pub fn get(self) -> usize {
+    self.0.get()
+  }
+}
+
+/// Non-blocking admission failure for a bounded producer command path.
+///
+/// This is deliberately separate from [`StreamError`]: saturation occurs while
+/// admitting producer work, whereas lag is observed later by a consumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionError {
+  /// The bounded producer queue has no remaining capacity.
+  Saturated,
 }
 
 /// The read half of a shared source: hands out independent views of one feed.
@@ -43,6 +81,44 @@ impl fmt::Display for StreamError {
 
 impl std::error::Error for StreamError {}
 
+impl fmt::Display for CapacityError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("capacity must be non-zero")
+  }
+}
+
+impl std::error::Error for CapacityError {}
+
+impl fmt::Display for AdmissionError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("bounded producer path is saturated")
+  }
+}
+
+impl std::error::Error for AdmissionError {}
+
+/// Converts a loss-reporting stream into a strict stream.
+///
+/// The returned view forwards ordinary items, yields the first lag error, and
+/// then remains permanently terminated. The input stream itself and other
+/// views are unaffected.
+pub fn strict_on_lag<T, S>(stream: S) -> BoxStream<Result<T, StreamError>>
+where
+  T: Send + 'static,
+  S: Stream<Item = Result<T, StreamError>> + Send + 'static,
+{
+  Box::pin(async_stream::stream! {
+    let mut stream = Box::pin(stream);
+    while let Some(item) = stream.next().await {
+      let lagged = matches!(item, Err(StreamError::Lagged { .. }));
+      yield item;
+      if lagged {
+        break;
+      }
+    }
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use super::{AdmissionError, Capacity, CapacityError, StreamError, strict_on_lag};
@@ -65,11 +141,7 @@ mod tests {
 
   #[tokio::test]
   async fn strict_adapter_yields_first_lag_then_fuses() {
-    let input = stream::iter([
-      Ok(1),
-      Err(StreamError::Lagged { missed: 2 }),
-      Ok(4),
-    ]);
+    let input = stream::iter([Ok(1), Err(StreamError::Lagged { missed: 2 }), Ok(4)]);
     let mut strict = strict_on_lag(input);
 
     assert_eq!(strict.next().await, Some(Ok(1)));
