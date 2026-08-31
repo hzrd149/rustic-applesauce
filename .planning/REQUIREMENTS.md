@@ -54,7 +54,7 @@ Requirements for the first publishable release. Each requirement maps to exactly
 
 ### Release Quality
 
-- [ ] **REL-01**: The compiled and public v0.1 crate contains only client stream, WebSocket transport, NIP-01 relay, pool, and group functionality
+- [x] **REL-01**: The compiled and public v0.1 crate contains only client stream, WebSocket transport, NIP-01 relay, pool, and group functionality
 - [x] **REL-02**: Ordinary invalid configuration and setup failures return typed errors rather than panicking
 - [ ] **REL-03**: Deterministic tests with fake connectors and paused time cover demand, keep-alive, reconnect, cancellation, epoch, backpressure, operation routing, deduplication, and group churn
 - [ ] **REL-04**: CI verifies formatting, Clippy with warnings denied, unit and integration tests, doc tests, the declared MSRV, and current stable Rust
@@ -124,7 +124,7 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 | GRUP-05 | Phase 4 | Pending |
 | GRUP-06 | Phase 4 | Pending |
 | GRUP-07 | Phase 4 | Pending |
-| REL-01 | Phase 1 | Pending |
+| REL-01 | Phase 1 | Complete |
 | REL-02 | Phase 1 | Complete |
 | REL-03 | Phase 5 | Pending |
 | REL-04 | Phase 5 | Pending |

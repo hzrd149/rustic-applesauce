@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 01
 current_phase_name: Stream Contracts and Client Surface
 status: executing
-stopped_at: Completed 01-03-PLAN.md
-last_updated: "2026-08-31T17:02:21.131Z"
+stopped_at: Completed 01-04-PLAN.md
+last_updated: "2026-08-31T17:05:38.609Z"
 last_activity: 2026-08-31
 last_activity_desc: Phase 01 execution started
-state_head: d40375a0c745c243961402a856758cebc822ca1a
+state_head: 5747d7f100844016bd9877d5b1aab627102b41f5
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 12
-  completed_plans: 3
+  completed_plans: 4
   percent: 0
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 ## Current Position
 
 Phase: 01 (Stream Contracts and Client Surface) — EXECUTING
-Plan: 4 of 12
+Plan: 5 of 12
 Status: Ready to execute
 Last activity: 2026-08-31 — Phase 01 execution started
 
@@ -61,6 +61,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 01 P01 | 8min | 2 tasks | 3 files |
 | Phase 01 P02 | 6min | 2 tasks | 3 files |
 | Phase 01 P03 | 8min | 2 tasks | 2 files |
+| Phase 01 P04 | 4min | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -75,6 +76,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 01]: Strict loss semantics are an opt-in adapter, leaving default delivery resumable.
 - [Phase 01]: Shutdown is a cloneable AtomicBool-plus-Notify control outside bounded work queues.
 - [Phase 01]: DriverStopped remains lifecycle-only; awaiting Driver confirms cleanup.
+- [Phase 01]: The observable-store implementation remains deferred wholesale to v0.2 rather than being adapted to Phase 1 stream contracts.
+- [Phase 01]: Facade, memory, model, and demo references remain for dependency-ordered removal in later Phase 1 plans.
 
 ### Pending Todos
 
@@ -93,6 +96,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-08-31T17:02:21.119Z
-Stopped at: Completed 01-03-PLAN.md
+Last session: 2026-08-31T17:05:38.596Z
+Stopped at: Completed 01-04-PLAN.md
 Resume file: None
