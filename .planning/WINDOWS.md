@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 4
+open_count: 5
 waived_count: 0
 fixed_count: 0
-total_count: 4
-last_updated: 2026-08-31T17:29:15.162Z
+total_count: 5
+last_updated: 2026-08-31T17:39:41.946Z
 ---
 
 # Broken Windows Ledger
@@ -19,6 +19,7 @@ last_updated: 2026-08-31T17:29:15.162Z
 | 2 | 01 | unrun-verify | Cargo.toml |  | cargo check --lib blocked because the removed event_memory benchmark remains registered until its later manifest-cleanup plan | open |  | 2026-08-31T17:18:25.016Z |  |
 | 3 | 01 | deviation | src/streams/multicast.rs |  | Completed fallible Replay construction promised by Plan 02 | open |  | 2026-08-31T17:29:15.066Z |  |
 | 4 | 01 | deviation | Cargo.toml |  | Removed stale build registrations left by deferred source removal | open |  | 2026-08-31T17:29:15.162Z |  |
+| 5 | 01 | deviation | src/demos/relay_common.rs |  | Migrated retained imports outside the plan incomplete declared file list | open |  | 2026-08-31T17:39:41.946Z |  |
 
 ````json
 [
@@ -68,6 +69,18 @@ last_updated: 2026-08-31T17:29:15.162Z
     "status": "open",
     "reason": "",
     "recorded_at": "2026-08-31T17:29:15.162Z",
+    "resolved_at": null
+  },
+  {
+    "id": 5,
+    "kind": "deviation",
+    "phase": "01",
+    "file": "src/demos/relay_common.rs",
+    "line": null,
+    "description": "Migrated retained imports outside the plan incomplete declared file list",
+    "status": "open",
+    "reason": "",
+    "recorded_at": "2026-08-31T17:39:41.946Z",
     "resolved_at": null
   }
 ]
