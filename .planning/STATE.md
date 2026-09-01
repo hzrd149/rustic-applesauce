@@ -1,20 +1,20 @@
 ---
 gsd_state_version: 1.0
 milestone: v0.1.0
-current_phase: 01
-current_phase_name: stream-contracts-and-client-surface
-status: executing
-stopped_at: Completed 01-17-PLAN.md
-last_updated: "2026-09-01T21:27:20.377Z"
+current_phase: 2
+current_phase_name: Demand-Driven WebSocket Lifecycle
+status: planning
+stopped_at: Phase 01 complete, ready to plan Phase 2
+last_updated: "2026-09-01T21:33:13.348Z"
 last_activity: 2026-09-01
-last_activity_desc: Phase 01 execution started
-state_head: 37de99f60c392b4c1062d505477f6f265489e782
+last_activity_desc: Phase 01 complete, transitioned to Phase 2
+state_head: bfda3722c5bee4e77fc0c93fc04960ff9d9b458c
 progress:
   total_phases: 5
-  completed_phases: 0
+  completed_phases: 1
   total_plans: 17
   completed_plans: 17
-  percent: 0
+  percent: 20
 ---
 
 # Project State
@@ -28,10 +28,10 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 
 ## Current Position
 
-Phase: 01 (stream-contracts-and-client-surface) — READY TO VERIFY
-Plan: 17 of 17
-Status: Ready to verify
-Last activity: 2026-09-01 — Phase 01 execution started
+Phase: 2 — Demand-Driven WebSocket Lifecycle
+Plan: Not started
+Status: Ready to plan
+Last activity: 2026-09-01 — Phase 01 complete, transitioned to Phase 2
 
 Progress: [░░░░░░░░░░] 0%
 
@@ -39,7 +39,7 @@ Progress: [░░░░░░░░░░] 0%
 
 **Velocity:**
 
-- Total plans completed: 0
+- Total plans completed: 17
 - Average duration: -
 - Total execution time: 0.0 hours
 
@@ -47,7 +47,7 @@ Progress: [░░░░░░░░░░] 0%
 
 | Phase | Plans | Total | Avg/Plan |
 |-------|-------|-------|----------|
-| - | - | - | - |
+| 01 | 17 | - | - |
 
 **Recent Trend:**
 
@@ -131,5 +131,5 @@ None yet.
 ## Session Continuity
 
 Last session: 2026-09-01T21:27:20.361Z
-Stopped at: Completed 01-17-PLAN.md
+Stopped at: Phase 01 complete, ready to plan Phase 2
 Resume file: None

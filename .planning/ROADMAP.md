@@ -6,7 +6,7 @@ Rustic Applesauce v0.1.0 progresses through five coarse dependency layers: first
 
 ## Phases
 
-- [ ] **Phase 1: Stream Contracts and Client Surface** - Establish an inert, bounded, typed stream foundation and remove deferred experimental surfaces.
+- [x] **Phase 1: Stream Contracts and Client Surface** - Establish an inert, bounded, typed stream foundation and remove deferred experimental surfaces. (completed 2026-09-01)
 - [ ] **Phase 2: Demand-Driven WebSocket Lifecycle** - Deliver predictable connection demand, reuse, reconnection, epochs, status, control frames, and shutdown.
 - [ ] **Phase 3: Typed Single-Relay Operations** - Deliver subscription, finite request, and publish streams with explicit NIP-01 outcomes.
 - [ ] **Phase 4: Pool and Multi-Relay Composition** - Share normalized relay connections and compose fixed and dynamic groups without hiding partial outcomes.
@@ -154,7 +154,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Stream Contracts and Client Surface | 17/17 | In Progress|  |
+| 1. Stream Contracts and Client Surface | 17/17 | Complete    | 2026-09-01 |
 | 2. Demand-Driven WebSocket Lifecycle | 0/TBD | Not started | - |
 | 3. Typed Single-Relay Operations | 0/TBD | Not started | - |
 | 4. Pool and Multi-Relay Composition | 0/TBD | Not started | - |
