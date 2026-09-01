@@ -908,7 +908,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn request_started_on_open_epoch_sends_without_reconnect() {
+  async fn multiplex_request_started_on_open_epoch_sends_without_reconnect() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -948,7 +948,7 @@ mod tests {
 
     let (socket, driver) =
       managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
-    let relay = Relay::new(Nip01Codec::new(socket));
+    let relay = Relay::new(Multiplex::new(Nip01Codec::new(socket)));
     let driver = tokio::spawn(driver);
     let mut holder = relay.req(vec![Filter::default()]);
     while !matches!(holder.next().await, Some(ReqEvent::Opened { .. })) {}
@@ -970,7 +970,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn publish_started_on_open_epoch_sends_without_reconnect() {
+  async fn multiplex_publish_started_on_open_epoch_sends_without_reconnect() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1009,7 +1009,7 @@ mod tests {
 
     let (socket, driver) =
       managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
-    let relay = Relay::new(Nip01Codec::new(socket));
+    let relay = Relay::new(Multiplex::new(Nip01Codec::new(socket)));
     let driver = tokio::spawn(driver);
     let mut holder = relay.req(vec![Filter::default()]);
     while !matches!(holder.next().await, Some(ReqEvent::Opened { .. })) {}
