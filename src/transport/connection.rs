@@ -511,6 +511,14 @@ impl ManagedSocket {
     }
   }
 
+  /// Subscribes before sampling the latest lifecycle state, closing the gap
+  /// between observing an open epoch and registering for later transitions.
+  pub(crate) fn subscribe_with_state(&self) -> (SocketEvents, ConnectionState) {
+    let events = self.subscribe();
+    let state = self.current_state();
+    (events, state)
+  }
+
   /// Watches only the latest lifecycle state and does not create demand.
   pub fn state(&self) -> BoxStream<ConnectionState> {
     self.shared.state.subscribe()

@@ -54,6 +54,11 @@ pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
   type ParentEvent: Clone + Send + ParentSignal + 'static;
 
   fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent>;
+
+  /// Atomically subscribes to parent events before sampling an open epoch.
+  fn events_with_open_epoch(&self) -> (BoxStream<Self::Event>, Option<u64>) {
+    (self.events(), None)
+  }
 }
 
 impl ParentSignal for ManagedSocketEvent {
@@ -79,6 +84,16 @@ impl RawRelaySocket for ManagedSocket {
       }
       parent => Err(parent),
     }
+  }
+
+  fn events_with_open_epoch(&self) -> (BoxStream<Self::Event>, Option<u64>) {
+    let (events, state) = self.subscribe_with_state();
+    let events = Box::pin(events.map(|event| {
+      event.map_or_else(ManagedSocketEvent::Delivery, |event| {
+        ManagedSocketEvent::Connection(event)
+      })
+    }));
+    (events, state.epoch())
   }
 }
 
@@ -379,6 +394,12 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
 
   /// Opens a new view over typed replies and parent values.
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>>;
+  /// Subscribes before sampling the currently open connection epoch.
+  fn relay_events_with_open_epoch(
+    &self,
+  ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
+    (self.relay_events(), None)
+  }
   /// Starts a subscription or finite request under an explicit operation ID.
   fn send_req(
     &self,
@@ -400,28 +421,31 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   type ParentEvent = S::ParentEvent;
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-    Box::pin(
-      self
-        .inner
-        .events()
-        .map(|event| match S::split_event(event) {
-          Ok(SocketFrame::Text(raw)) => match decode_relay_message(&raw) {
-            Ok(message) => RelayEvent::Message(message),
-            Err(error) => RelayEvent::DecodeError(error),
-          },
-          Ok(SocketFrame::Binary(bytes)) => match String::from_utf8(bytes) {
-            Ok(raw) => match decode_relay_message(&raw) {
-              Ok(message) => RelayEvent::Message(message),
-              Err(error) => RelayEvent::DecodeError(error),
-            },
-            Err(error) => RelayEvent::DecodeError(Nip01DecodeError {
-              raw: String::from_utf8_lossy(error.as_bytes()).into_owned(),
-              error: "binary relay frame is not UTF-8".into(),
-            }),
-          },
-          Err(parent) => RelayEvent::Parent(parent),
+    self.relay_events_with_open_epoch().0
+  }
+
+  fn relay_events_with_open_epoch(
+    &self,
+  ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
+    let (events, epoch) = self.inner.events_with_open_epoch();
+    let events = Box::pin(events.map(|event| match S::split_event(event) {
+      Ok(SocketFrame::Text(raw)) => match decode_relay_message(&raw) {
+        Ok(message) => RelayEvent::Message(message),
+        Err(error) => RelayEvent::DecodeError(error),
+      },
+      Ok(SocketFrame::Binary(bytes)) => match String::from_utf8(bytes) {
+        Ok(raw) => match decode_relay_message(&raw) {
+          Ok(message) => RelayEvent::Message(message),
+          Err(error) => RelayEvent::DecodeError(error),
+        },
+        Err(error) => RelayEvent::DecodeError(Nip01DecodeError {
+          raw: String::from_utf8_lossy(error.as_bytes()).into_owned(),
+          error: "binary relay frame is not UTF-8".into(),
         }),
-    )
+      },
+      Err(parent) => RelayEvent::Parent(parent),
+    }));
+    (events, epoch)
   }
 
   fn send_req(
@@ -589,12 +613,23 @@ impl<S: TypedRelaySocket> Relay<S> {
         yield ReqEvent::CapabilityMissing(RelayCapability::ClosedReason);
       }
 
-      let mut events = socket.relay_events();
+      let (mut events, current_epoch) = socket.relay_events_with_open_epoch();
       let mut opened_epoch = None;
       if !capabilities.connection_epochs {
         match socket.send_req(id.clone(), filters.clone(), mode).await {
           Ok(()) => yield ReqEvent::Opened { id: id.clone(), epoch: None },
           Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
+        }
+      }
+      if capabilities.connection_epochs {
+        if let Some(epoch) = current_epoch {
+          match socket.send_req(id.clone(), filters.clone(), mode).await {
+            Ok(()) => {
+              opened_epoch = Some(epoch);
+              yield ReqEvent::Opened { id: id.clone(), epoch: Some(epoch) };
+            }
+            Err(error) => yield ReqEvent::Error(error.to_string()),
+          }
         }
       }
 
@@ -650,12 +685,18 @@ impl<S: TypedRelaySocket> Relay<S> {
       if !capabilities.publish_ack {
         yield PublishEvent::CapabilityMissing(RelayCapability::PublishAck);
       }
-      let mut events = socket.relay_events();
+      let (mut events, current_epoch) = socket.relay_events_with_open_epoch();
       let mut sent = false;
       if !capabilities.connection_epochs {
         match socket.send_event(event.clone()).await {
           Ok(()) => { sent = true; yield PublishEvent::Sent { event_id: event_id.clone() }; }
           Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
+        }
+      }
+      if capabilities.connection_epochs && current_epoch.is_some() {
+        match socket.send_event(event.clone()).await {
+          Ok(()) => { sent = true; yield PublishEvent::Sent { event_id: event_id.clone() }; }
+          Err(error) => { yield PublishEvent::Error(error.to_string()); }
         }
       }
 
@@ -800,6 +841,129 @@ mod tests {
     relay.shutdown();
     driver.await.unwrap().unwrap();
     server.await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn request_started_on_open_epoch_sends_without_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut websocket = accept_async(stream).await.unwrap();
+      let first = websocket
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+      assert_eq!(serde_json::from_str::<Value>(&first).unwrap()[0], "REQ");
+      let second = websocket
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+      let second: Value = serde_json::from_str(&second).unwrap();
+      assert_eq!(second[0], "REQ");
+      websocket
+        .send(Message::Text(
+          json!(["EOSE", second[1].as_str().unwrap()])
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+      assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+          .await
+          .is_err()
+      );
+    });
+
+    let (socket, driver) =
+      managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
+    let relay = Relay::new(Nip01Codec::new(socket));
+    let driver = tokio::spawn(driver);
+    let mut holder = relay.req(vec![Filter::default()]);
+    while !matches!(holder.next().await, Some(ReqEvent::Opened { .. })) {}
+    let mut request = relay.request(vec![Filter::default()]);
+    let mut opened = false;
+    let mut eose = false;
+    while let Some(item) = request.next().await {
+      opened |= matches!(item, ReqEvent::Opened { .. });
+      eose |= matches!(item, ReqEvent::Eose);
+      if matches!(item, ReqEvent::Completed) {
+        break;
+      }
+    }
+    assert!(opened && eose);
+    drop(holder);
+    server.await.unwrap();
+    relay.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn publish_started_on_open_epoch_sends_without_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut websocket = accept_async(stream).await.unwrap();
+      let first = websocket
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+      assert_eq!(serde_json::from_str::<Value>(&first).unwrap()[0], "REQ");
+      let publication = websocket
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+      let publication: Value = serde_json::from_str(&publication).unwrap();
+      assert_eq!(publication[0], "EVENT");
+      let event_id = publication[1]["id"].as_str().unwrap();
+      websocket
+        .send(Message::Text(
+          json!(["OK", event_id, true, "saved"]).to_string().into(),
+        ))
+        .await
+        .unwrap();
+      assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+          .await
+          .is_err()
+      );
+    });
+
+    let (socket, driver) =
+      managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
+    let relay = Relay::new(Nip01Codec::new(socket));
+    let driver = tokio::spawn(driver);
+    let mut holder = relay.req(vec![Filter::default()]);
+    while !matches!(holder.next().await, Some(ReqEvent::Opened { .. })) {}
+    let mut publication = relay.publish(event("published"));
+    let mut sent = false;
+    let mut accepted = false;
+    while let Some(item) = publication.next().await {
+      sent |= matches!(item, PublishEvent::Sent { .. });
+      accepted |= matches!(item, PublishEvent::Ok { accepted: true, .. });
+      if matches!(item, PublishEvent::Completed) {
+        break;
+      }
+    }
+    assert!(sent && accepted);
+    drop(holder);
+    server.await.unwrap();
+    relay.shutdown();
+    driver.await.unwrap().unwrap();
   }
 
   #[tokio::test]
