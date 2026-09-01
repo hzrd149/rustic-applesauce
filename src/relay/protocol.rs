@@ -893,6 +893,7 @@ mod tests {
   use crate::streams::StreamError;
   use crate::transport::connection::{ConnectionConfig, managed_socket};
   use futures_util::{SinkExt, StreamExt};
+  use std::sync::atomic::AtomicUsize;
   use std::sync::{Arc, Mutex};
   use tokio::net::TcpListener;
   use tokio::sync::{Notify, mpsc};
@@ -1028,6 +1029,96 @@ mod tests {
   #[derive(Clone)]
   struct SaturatedCleanupSocket {
     cancelled: tokio::sync::watch::Sender<bool>,
+  }
+
+  #[derive(Clone, Debug)]
+  struct AdmissionParent;
+
+  impl ParentSignal for AdmissionParent {}
+
+  #[derive(Clone)]
+  struct AdmissionCleanupSocket {
+    capabilities: RelayCapabilities,
+    current_epoch: Option<u64>,
+    send_result: Result<(), SendError>,
+    epoch_send_result: Result<u64, SendError>,
+    close_result: Result<(), SendError>,
+    req_attempts: Arc<AtomicUsize>,
+    close_calls: Arc<AtomicUsize>,
+    shutdown_calls: Arc<AtomicUsize>,
+  }
+
+  impl TypedRelaySocket for AdmissionCleanupSocket {
+    type ParentEvent = AdmissionParent;
+
+    fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
+      self.relay_events_with_open_epoch().0
+    }
+
+    fn relay_events_with_open_epoch(
+      &self,
+    ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
+      (
+        Box::pin(futures_util::stream::pending()),
+        self.current_epoch,
+      )
+    }
+
+    fn send_req(
+      &self,
+      _id: String,
+      _filters: Vec<Filter>,
+      _mode: ReqMode,
+    ) -> BoxFuture<'static, Result<(), SendError>> {
+      self.req_attempts.fetch_add(1, Ordering::Relaxed);
+      let result = self.send_result.clone();
+      Box::pin(async move { result })
+    }
+
+    fn send_req_at_epoch(
+      &self,
+      _expected_epoch: u64,
+      _id: String,
+      _filters: Vec<Filter>,
+      _mode: ReqMode,
+    ) -> BoxFuture<'static, Result<u64, SendError>> {
+      self.req_attempts.fetch_add(1, Ordering::Relaxed);
+      let result = self.epoch_send_result.clone();
+      Box::pin(async move { result })
+    }
+
+    fn close_req(&self, _id: String) -> Result<(), SendError> {
+      self.close_calls.fetch_add(1, Ordering::Relaxed);
+      self.close_result.clone()
+    }
+
+    fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
+      Box::pin(async { Ok(()) })
+    }
+
+    fn capabilities(&self) -> RelayCapabilities {
+      self.capabilities
+    }
+
+    fn shutdown(&self) {
+      self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
+    }
+  }
+
+  fn admission_cleanup_socket(
+    capabilities: RelayCapabilities,
+    current_epoch: Option<u64>,
+  ) -> AdmissionCleanupSocket {
+    AdmissionCleanupSocket {
+      capabilities,
+      current_epoch,
+      send_result: Ok(()),
+      epoch_send_result: Ok(current_epoch.unwrap_or_default()),
+      close_result: Ok(()),
+      req_attempts: Arc::new(AtomicUsize::new(0)),
+      close_calls: Arc::new(AtomicUsize::new(0)),
+      shutdown_calls: Arc::new(AtomicUsize::new(0)),
+    }
   }
 
   impl TypedRelaySocket for SaturatedCleanupSocket {
@@ -1505,6 +1596,78 @@ mod tests {
     server.await.unwrap();
     relay.shutdown();
     driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn unsupported_request_does_not_close_or_shutdown_before_admission() {
+    let socket = admission_cleanup_socket(
+      RelayCapabilities {
+        multiple_filters: false,
+        ..RelayCapabilities::WIRE
+      },
+      Some(1),
+    );
+    let mut request = Relay::new(socket.clone()).request(vec![Filter::default(); 2]);
+
+    assert!(matches!(
+      request.next().await,
+      Some(ReqEvent::CapabilityMissing(
+        RelayCapability::MultipleFilters
+      ))
+    ));
+    assert!(request.next().await.is_none());
+    drop(request);
+
+    assert_eq!(socket.req_attempts.load(Ordering::Relaxed), 0);
+    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+  }
+
+  #[tokio::test]
+  async fn failed_request_admission_does_not_close_or_shutdown() {
+    let mut socket = admission_cleanup_socket(
+      RelayCapabilities {
+        connection_epochs: false,
+        ..RelayCapabilities::WIRE
+      },
+      None,
+    );
+    socket.send_result = Err(SendError::Failed("rejected".into()));
+    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    assert!(matches!(request.next().await, Some(ReqEvent::Error(_))));
+    assert!(request.next().await.is_none());
+    drop(request);
+    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+
+    let mut socket = admission_cleanup_socket(RelayCapabilities::WIRE, Some(7));
+    socket.epoch_send_result = Err(SendError::Failed("rejected".into()));
+    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    assert!(matches!(request.next().await, Some(ReqEvent::Error(_))));
+    assert!(request.next().await.is_none());
+    drop(request);
+    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+  }
+
+  #[tokio::test]
+  async fn admitted_request_drop_closes_exactly_once() {
+    let socket = admission_cleanup_socket(
+      RelayCapabilities {
+        connection_epochs: false,
+        ..RelayCapabilities::WIRE
+      },
+      None,
+    );
+    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    assert!(matches!(
+      request.next().await,
+      Some(ReqEvent::Opened { .. })
+    ));
+    drop(request);
+
+    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
   }
 
   #[tokio::test]
