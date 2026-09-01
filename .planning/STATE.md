@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 01
 current_phase_name: Stream Contracts and Client Surface
 status: executing
-stopped_at: Completed 01-15-PLAN.md
-last_updated: "2026-09-01T15:12:50.409Z"
+stopped_at: Completed 01-16-PLAN.md
+last_updated: "2026-09-01T15:20:45.753Z"
 last_activity: 2026-09-01
 last_activity_desc: Phase 01 execution started
-state_head: 022cd34376cc11fdc8cda89cd421d5aad16699a7
+state_head: 94ee67dff6050eaa95f5785d6b7d995ada2dd486
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 16
-  completed_plans: 15
+  completed_plans: 16
   percent: 0
 ---
 
@@ -28,8 +28,8 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 
 ## Current Position
 
-Phase: 01 (Stream Contracts and Client Surface) — READY TO EXECUTE
-Plan: 2 of 15
+Phase: 01 (Stream Contracts and Client Surface) — EXECUTING
+Plan: 2 of 16
 Status: Ready to execute
 Last activity: 2026-09-01 — Phase 01 execution started
 
@@ -71,6 +71,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 01 P11 | 3min | 2 tasks | 6 files |
 | Phase 01 P12 | 8min | 2 tasks | 1 files |
 | Phase 01 P15 | 10min | 3 tasks | 3 files |
+| Phase 01 P16 | 3min | 2 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -106,6 +107,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 01]: The Phase 1 probe audit is a nine-row ledger paired with one executable full-quality command.
 - [Phase 01]: Operation streams subscribe before sampling the current epoch and retain epoch-checked sends.
 - [Phase 01]: Failed nonblocking REQ CLOSE cleanup escalates through driver shutdown for typed cancellation visibility.
+- [Phase 01]: Epoch-aware request success is acknowledged only by the transport epoch that admitted the frame.
+- [Phase 01]: Multiplex delegates its atomic subscription and snapshot operation to the inner typed socket unchanged.
 
 ### Pending Todos
 
@@ -124,6 +127,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-01T14:58:41.022Z
-Stopped at: Completed 01-15-PLAN.md
+Last session: 2026-09-01T15:20:45.738Z
+Stopped at: Completed 01-16-PLAN.md
 Resume file: None
