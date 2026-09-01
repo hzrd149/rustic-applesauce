@@ -797,8 +797,13 @@ impl DriverRunner {
       }
       if !self.shared.has_demand() {
         self.shared.set_state(ConnectionState::Dormant);
+        let changed = self.shared.changed.notified();
+        tokio::pin!(changed);
+        if self.shared.should_stop() || self.shared.has_demand() {
+          continue;
+        }
         tokio::select! {
-          _ = self.shared.changed.notified() => continue,
+          _ = &mut changed => continue,
           command = self.commands.recv() => Self::reject_command(command, LeaseSendError::NotOpen),
         }
         continue;
@@ -814,8 +819,13 @@ impl DriverRunner {
       );
       tokio::pin!(connection);
       let connected = loop {
+        let changed = self.shared.changed.notified();
+        tokio::pin!(changed);
+        if self.shared.should_stop() || !self.shared.has_demand() {
+          break None;
+        }
         tokio::select! {
-          _ = self.shared.changed.notified() => {
+          _ = &mut changed => {
             if self.shared.should_stop() || !self.shared.has_demand() {
               break None;
             }
@@ -893,9 +903,14 @@ impl DriverRunner {
       error,
     });
     loop {
+      let changed = self.shared.changed.notified();
+      tokio::pin!(changed);
+      if self.shared.should_stop() || !self.shared.has_demand() {
+        return false;
+      }
       tokio::select! {
         _ = tokio::time::sleep_until(retry_at) => return true,
-        _ = self.shared.changed.notified() => {
+        _ = &mut changed => {
           if self.shared.should_stop() || !self.shared.has_demand() { return false; }
         }
         command = self.commands.recv() => Self::reject_command(command, LeaseSendError::NotOpen),
@@ -906,6 +921,8 @@ impl DriverRunner {
   async fn run_open(&mut self, mut transport: BoxTransport, epoch: ConnectionEpoch) -> OpenExit {
     let mut idle_until = None;
     loop {
+      let changed = self.shared.changed.notified();
+      tokio::pin!(changed);
       if self.shared.should_stop() {
         let _ = transport.close().await;
         return OpenExit::Stop;
@@ -963,7 +980,7 @@ impl DriverRunner {
             }
           }
         }
-        _ = self.shared.changed.notified() => {}
+        _ = &mut changed => {}
         _ = wait_for_idle(idle_until) => {
           let _ = transport.close().await;
           return OpenExit::Idle;
