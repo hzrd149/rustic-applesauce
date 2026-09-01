@@ -1,6 +1,6 @@
 ---
 phase: 01-stream-contracts-and-client-surface
-reviewed: 2026-09-01T00:00:00Z
+reviewed: 2026-09-01T15:22:51Z
 depth: standard
 files_reviewed: 16
 files_reviewed_list:
@@ -30,57 +30,41 @@ status: issues_found
 
 # Phase 01: Code Review Report
 
-**Reviewed:** 2026-09-01T00:00:00Z
+**Reviewed:** 2026-09-01T15:22:51Z
 **Depth:** standard
 **Files Reviewed:** 16
 **Status:** issues_found
 
 ## Summary
 
-The stream primitives, WebSocket lifecycle, and typed NIP-01 client surface were reviewed at standard depth. The full formatting, test, doctest, and Clippy gates pass, but two epoch-boundary correctness defects remain: the public multiplex adapter drops the atomic open-state snapshot, and operation startup can label a send with an epoch different from the transport that actually carried it. Both can hang or duplicate live protocol operations despite the passing happy-path tests.
+The Phase 01 client surface was re-reviewed after the epoch-bound request gap closure, with focused tracing through `src/relay/protocol.rs` and `src/transport/connection.rs`. The Multiplex snapshot forwarding and REQ admission fixes address the two prior findings, and the formatting, all-target test, doctest, and warnings-denied Clippy gates pass. Two remaining lifecycle correctness defects can still terminate valid operations or permanently stop a shared backend.
 
 ## Narrative Findings (AI reviewer)
 
 ## Critical Issues
 
-### CR-01: Multiplex discards the already-open epoch snapshot
+### CR-01: Publish startup remains unbound to the sampled connection epoch
 
 **Classification:** BLOCKER
 
-**File:** `src/relay/protocol.rs:453`
+**File:** `src/relay/protocol.rs:765-787`
 
-**Issue:** `TypedRelaySocket for Multiplex<S>` overrides `relay_events()` but does not override `relay_events_with_open_epoch()`. It therefore inherits the trait default at lines 338-342, which returns `(self.relay_events(), None)` even when the wrapped `ManagedSocket` is already open. A request or publish created through the documented composition after another operation has opened the connection will subscribe successfully but will not send anything until a future `Opened` parent event. If the shared transport stays open, the operation waits forever. This breaks the same already-open behavior that the direct `Nip01Codec<ManagedSocket>` tests cover, but those tests never exercise `Multiplex`.
+**Issue:** The gap fix added epoch-bound admission only for REQ. `publish` still samples `current_epoch`, discards its value, and calls the epoch-agnostic `send_event`. For `ManagedSocket`, that send independently waits for whichever epoch is open and can therefore succeed on a replacement transport after the sampled epoch disconnects. The already-subscribed event stream still contains the old epoch's `Disconnected` event; because `sent` is now true, lines 785-787 report `connection lost before publish acknowledgement` and terminate before the replacement transport's valid `OK` can arrive. The operation can thus claim failure after the event was actually published, encouraging caller retries and duplicate publication.
 
-**Fix:** Forward the atomic method through the wrapper and map only its stream component, preserving the returned epoch:
+**Fix:** Add an epoch-bound publish method parallel to `send_req_at_epoch` (or a generic epoch-bound typed send) that returns the carrying epoch. Track `sent_epoch`, and only treat a disconnection as terminal when its epoch matches `sent_epoch`. Treat `Stale`/`NotOpen` as transition outcomes and retry on the next distinct `Opened` epoch. Add a deterministic sample-to-admission reconnect test that asserts one EVENT, one `Sent`, and acceptance of the matching replacement-epoch acknowledgement.
 
-```rust
-fn relay_events_with_open_epoch(
-  &self,
-) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
-  let (events, epoch) = self.inner().relay_events_with_open_epoch();
-  let events = Box::pin(events.map(|event| match event {
-    RelayEvent::Message(message) => RelayEvent::Message(message),
-    RelayEvent::Parent(parent) => RelayEvent::Parent(MultiplexParent::Inner(parent)),
-    RelayEvent::DecodeError(error) => RelayEvent::DecodeError(error),
-  }));
-  (events, epoch)
-}
-```
-
-Add request and publish tests that first keep the underlying managed socket open, then start the second operation through `Multiplex` and assert that it sends without reconnecting.
-
-### CR-02: Startup records the sampled epoch rather than the epoch that carried the send
+### CR-02: The cleanup guard can shut down the backend when no REQ was admitted
 
 **Classification:** BLOCKER
 
-**File:** `src/relay/protocol.rs:544`
+**File:** `src/relay/protocol.rs:669-674, 818-825`
 
-**Issue:** For an already-open connection, request startup samples `current_epoch`, calls the epoch-agnostic `send_req`, and on success assigns the old sampled value to `opened_epoch`. `Nip01Codec::send_req` ultimately calls `ManagedSocket::send`, whose implementation at `src/transport/connection.rs:584-590` acquires a fresh lease and waits for whichever epoch is open when it runs. If the sampled epoch disconnects before this async send completes, the frame can be sent successfully on the replacement epoch while the operation records the old epoch. When the queued `Opened` event for the replacement epoch is consumed, the `epoch != opened_epoch` branch sends the same REQ a second time. The emitted first `ReqEvent::Opened` is also factually wrong about which connection carried the request. The same race exists when reacting to an `Opened` parent event because `send_req` does not bind the write to that event's epoch.
+**Issue:** `CloseReqOnDrop` is installed before capability validation or any successful REQ admission. Every early return therefore attempts `close_req`, including an unsupported multiple-filter request and a terminal initial send error. If that best-effort CLOSE returns `NotOpen`, `Saturated`, or another error, the guard permanently invokes `shutdown` on the shared socket even though no subscription was ever opened and there is nothing to clean up. A single invalid or failed operation can consequently cancel unrelated live users of the same backend. The shutdown escalation is valid only after a REQ may have reached a relay.
 
-**Fix:** Make epoch-aware transports expose an epoch-bound request send (or return the actual epoch used by a successful send), and only set/yield `opened_epoch` from that acknowledged value. For the managed WebSocket path, route the encoded frame through `ConnectionLease::send(expected_epoch, frame)` so a transition returns `StaleEpoch`; then wait for/process the next `Opened` event and send exactly once there. Add a deterministic connector test that pauses between state sampling and command admission, reconnects, and asserts exactly one REQ on the new transport with the matching emitted epoch.
+**Fix:** Arm the cleanup guard only after a successful `send_req`/`send_req_at_epoch` acknowledgement, or store an `armed` flag that becomes true on first successful admission and make `Drop` a no-op while unarmed. Perform capability checks before constructing the guard. Add tests proving unsupported filters and pre-admission send failures neither emit CLOSE nor call backend shutdown, while a successfully admitted request still preserves the existing saturated-cleanup escalation.
 
 ---
 
-_Reviewed: 2026-09-01T00:00:00Z_
+_Reviewed: 2026-09-01T15:22:51Z_
 _Reviewer: the agent (gsd-code-reviewer)_
 _Depth: standard_
