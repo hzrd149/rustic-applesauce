@@ -1,51 +1,40 @@
 ---
 phase: 01-stream-contracts-and-client-surface
-verified: 2026-09-01T15:02:40Z
+verified: 2026-09-01T15:25:19Z
 status: gaps_found
-score: 3/5 must-haves verified
+score: 4/5 must-haves verified
 behavior_unverified: 0
 overrides_applied: 0
 re_verification:
   previous_status: gaps_found
-  previous_score: 2/5
+  previous_score: 3/5
   gaps_closed:
-    - "Direct Nip01Codec operations now subscribe before sampling the current open epoch."
-    - "Managed lifecycle waits now register Notify futures before rechecking shutdown and demand predicates."
-    - "A saturated best-effort REQ CLOSE now escalates to driver shutdown and typed cancellation."
-    - "Formatting, all-target, doctest, and warnings-denied Clippy gates pass."
+    - "Multiplex now forwards relay_events_with_open_epoch and preserves the already-open epoch snapshot."
+    - "REQ startup now admits sends against an expected epoch and reports only the acknowledged carrying epoch."
   gaps_remaining: []
   regressions:
-    - "Multiplex does not forward relay_events_with_open_epoch, discarding the already-open epoch snapshot."
-    - "REQ startup records a sampled epoch although the epoch-agnostic send may run on a replacement epoch."
+    - "Publish startup remains epoch-agnostic and can report failure after sending on a replacement transport."
+    - "REQ cleanup is armed before admission and can permanently stop the shared backend for an unsupported or failed request."
 gaps:
   - truth: "A consumer receives distinct lifecycle, protocol, timeout, cancellation, lag, saturation, and invalid-configuration outcomes rather than panics or ambiguous stream termination."
     status: failed
-    reason: "REQ startup can report an Opened epoch that did not carry the send and can resend the same REQ after a reconnect race."
+    reason: "Publish admission is not bound to its sampled epoch, and pre-admission REQ cleanup can shut down the shared backend even though no REQ reached the relay."
     artifacts:
       - path: "src/relay/protocol.rs"
-        issue: "Lines 624-628 sample current_epoch, call epoch-agnostic send_req, then label success with the sampled epoch; lines 640-644 can resend."
-      - path: "src/transport/connection.rs"
-        issue: "ManagedSocket::send at lines 584-590 waits for whichever epoch is open instead of binding the write to the sampled epoch."
-    missing:
-      - "An epoch-bound request send or a send result returning the actual carrying epoch."
-      - "A deterministic reconnect-race test proving exactly one REQ and a matching emitted epoch."
-  - truth: "The compiled public crate exposes only the v0.1 client stream, WebSocket, NIP-01 relay, pool, and group surface; deferred experiments are absent."
-    status: failed
-    reason: "The retained public Multiplex composition loses the already-open epoch snapshot, so a later request or publish can wait forever."
-    artifacts:
+        issue: "publish samples current_epoch but calls epoch-agnostic send_event; an old Disconnected event can terminate after the EVENT was sent on a replacement epoch."
       - path: "src/relay/protocol.rs"
-        issue: "TypedRelaySocket for Multiplex implements relay_events only (lines 493-502) and inherits the None snapshot default (lines 398-402)."
+        issue: "CloseReqOnDrop is installed before capability checks or successful admission and escalates any failed CLOSE into permanent socket shutdown."
     missing:
-      - "Forward relay_events_with_open_epoch through Multiplex while mapping its stream."
-      - "Already-open request and publish tests using Relay<Multiplex<Nip01Codec<ManagedSocket>>>."
+      - "Epoch-bound publish admission with sent-epoch tracking and a deterministic reconnect regression."
+      - "An unarmed cleanup guard until successful REQ admission, plus tests that pre-admission exits neither CLOSE nor shut down the backend."
 ---
 
 # Phase 1: Stream Contracts and Client Surface Verification Report
 
 **Phase Goal:** Consumers have a small client-only crate surface whose inert operation values, typed outcomes, bounded delivery, and deterministic driver control make resource behavior explicit.
-**Verified:** 2026-09-01T15:02:40Z
+**Verified:** 2026-09-01T15:25:19Z
 **Status:** gaps_found
-**Re-verification:** Yes — after gap-closure plan 01-15 and code review
+**Re-verification:** Yes — after gap-closure plan 01-16
 
 ## Goal Achievement
 
@@ -53,56 +42,57 @@ gaps:
 
 | # | Truth | Status | Evidence |
 |---|---|---|---|
-| 1 | Construct/clone is inert; poll/drop visibly acquires/releases demand. | ✓ VERIFIED | Primitive and concrete tests cover inert construction, first-poll activation, independent leases, exact release, and fusion. |
-| 2 | Lifecycle, protocol, timeout, cancellation, lag, saturation, and invalid-configuration outcomes remain typed and unambiguous. | ✗ FAILED | REQ startup can emit an old sampled epoch after the send crossed a reconnect, then resend on the replacement `Opened`. |
-| 3 | Slow consumers cannot indefinitely block shared work and bounded loss is explicit. | ✓ VERIFIED | Independent bounded receivers, missed counts, recovery, strict fusion, and managed lag tests pass. |
-| 4 | A consumer can stop a driver deterministically from every lifecycle state. | ✓ VERIFIED | Register-then-recheck waits exist in dormant, connecting, backoff, open, and keep-alive paths; lifecycle tests pass. |
-| 5 | The compiled public crate is a usable client-only surface and excludes deferred experiments. | ✗ FAILED | Pruning/build gates pass, but `Multiplex` drops the current-epoch snapshot and can strand an operation on an open connection. |
+| 1 | Constructing and cloning operation values is inert; polling/dropping visibly acquires/releases demand. | ✓ VERIFIED | Active operation and managed-composition tests cover inert construction, first-poll activation, independent leases, exact release, and fusion. |
+| 2 | Lifecycle, protocol, timeout, cancellation, lag, saturation, and invalid-configuration outcomes are typed and unambiguous. | ✗ FAILED | Publish can emit connection loss after its EVENT crossed to a replacement epoch; an unadmitted invalid/failed REQ can shut down unrelated users. |
+| 3 | Slow consumers cannot indefinitely block shared work and bounded loss is explicit. | ✓ VERIFIED | Independent bounded receiver, missed-count, recovery, strict-fusion, saturation, and managed-lag tests pass. |
+| 4 | A consumer can stop a driver deterministically from every lifecycle state. | ✓ VERIFIED | Out-of-band shutdown and register-before-recheck waits are exercised across lifecycle waits. |
+| 5 | The compiled public crate is client-only and excludes deferred experiments. | ✓ VERIFIED | Facade and Cargo inspection show retained client stream/event/WebSocket/NIP-01 modules only; deferred store/model/server/Unix/JSONL/NAK registries are absent. Plan 16's Multiplex tests pass. |
 
-**Score:** 3/5 truths verified (0 behavior-unverified)
+**Score:** 4/5 truths verified (0 behavior-unverified)
 
 ### Required Artifacts
 
 | Artifact | Expected | Status | Details |
 |---|---|---|---|
-| `src/streams/operation.rs` | Lazy operation contract | ✓ VERIFIED | Substantive, exported, tested. |
-| `src/streams/read.rs`, `src/streams/multicast.rs` | Bounded typed delivery | ✓ VERIFIED | Substantive, wired, tested. |
-| `src/streams/driver.rs` | Permanent shutdown contract | ✓ VERIFIED | Substantive and tested. |
-| `src/transport/connection.rs` | Managed lifecycle and epochs | ⚠ PARTIAL | Wait races are fixed; high-level send is still epoch-agnostic. |
-| `src/relay/protocol.rs` | Typed NIP-01 operations and wrappers | ✗ FAILED | Multiplex snapshot forwarding and reconnect-race epoch binding are absent. |
-| Cargo registries and facade | Client-only compiled surface | ✓ VERIFIED | One binary; deferred store/model/server/Unix/JSONL/NAK implementations remain absent. |
-| `README.md` | Accurate contracts | ⚠ PARTIAL | Compiles, but wrapper/reconnect correctness is overstated. |
+| `src/streams/operation.rs` | Lazy operation contract | ✓ VERIFIED | Substantive, exported, behaviorally tested. |
+| `src/streams/read.rs`, `src/streams/multicast.rs` | Bounded typed delivery | ✓ VERIFIED | Substantive, wired, behaviorally tested. |
+| `src/streams/driver.rs` | Permanent deterministic shutdown | ✓ VERIFIED | Substantive and tested across wait categories. |
+| `src/transport/connection.rs` | Managed lifecycle and epoch-checked admission | ✓ VERIFIED | `send_at_epoch` reaches `ConnectionLease::send`, preserving typed stale rejection. |
+| `src/relay/protocol.rs` | Typed operations and retained wrappers | ✗ PARTIAL | Plan 16's REQ/Multiplex fixes are substantive; publish remains epoch-agnostic and REQ cleanup is armed too early. |
+| Cargo registries and facade | Client-only compiled surface | ✓ VERIFIED | One library and one retained WebSocket client binary; deferred registries are absent. |
+| `README.md` | Public lifecycle contracts | ⚠ PARTIAL | Compiles, but cannot establish correctness of the uncovered lifecycle paths. |
 
 ### Key Link Verification
 
 | From | To | Via | Status | Details |
 |---|---|---|---|---|
-| operation poll/drop | demand lease | activation/RAII | ✓ WIRED | Exact release and fusion tested. |
-| bounded broadcast | consumers | `StreamError::Lagged` | ✓ WIRED | Loss/recovery tested. |
-| `ManagedSocket` | `Nip01Codec` | atomic subscription handshake | ✓ WIRED | Direct stable-epoch path works. |
-| `Nip01Codec` | `Multiplex` | typed event wrapper | ✗ NOT WIRED | Wrapper omits `relay_events_with_open_epoch`; default returns `None`. |
-| sampled epoch | REQ write | `send_req` | ✗ NOT WIRED | Success does not prove which epoch carried the frame. |
-| REQ drop | driver teardown | saturated `try_send` then shutdown | ✓ WIRED | Surviving observers receive cancellation. |
-| shutdown/demand | lifecycle waits | register then recheck | ✓ WIRED | Prior lost-wakeup windows are closed. |
+| operation poll/drop | demand lease | activation and RAII | ✓ WIRED | Exact release and fusion tested. |
+| bounded source | independent consumers | `StreamError::Lagged` | ✓ WIRED | Loss and recovery tested. |
+| `Multiplex::relay_events_with_open_epoch` | inner typed socket | atomic forwarding | ✓ WIRED | Inner epoch is returned unchanged; only parent events are wrapped. |
+| REQ sampled epoch | managed send | `send_req_at_epoch` → `send_at_epoch` | ✓ WIRED | Stale admission is typed and replacement epoch deduplicated. |
+| publish sampled epoch | managed send | `send_event` | ✗ NOT WIRED | The sample is discarded and send waits for whichever epoch opens. |
+| REQ admission | cleanup guard | `CloseReqOnDrop` | ✗ NOT WIRED | Guard is active before capability validation or successful admission. |
 
 ### Data-Flow Trace (Level 4)
 
 | Artifact | Data | Source | Produces Real Data | Status |
 |---|---|---|---|---|
-| `Nip01Codec<ManagedSocket>` | events/current epoch | WebSocket driver/latest state | Yes in stable paths | ✓ FLOWING |
-| `Multiplex<Nip01Codec<ManagedSocket>>` | current epoch | wrapped socket | Snapshot discarded | ✗ DISCONNECTED |
-| REQ startup during reconnect | emitted `Opened.epoch` | pre-send snapshot | May differ from carrying transport | ✗ DISCONNECTED |
+| `Multiplex<Nip01Codec<ManagedSocket>>` | current epoch | managed state snapshot | Yes | ✓ FLOWING |
+| REQ startup | `ReqEvent::Opened.epoch` | acknowledged epoch-bound send | Yes | ✓ FLOWING |
+| publish startup | send/disconnect correlation | pre-send sample plus epoch-agnostic send | No reliable correlation | ✗ DISCONNECTED |
+| REQ cleanup | whether REQ was admitted | no armed state | No | ✗ DISCONNECTED |
 
 ### Behavioral Spot-Checks
 
 | Behavior | Command | Result | Status |
 |---|---|---|---|
-| Full targets | `cargo test --all-targets` | 58 library tests pass; 0 ignored; binary target passes | ✓ PASS |
-| Rustdoc | `cargo test --doc` | 2 pass | ✓ PASS |
-| Format/lints | `cargo fmt --all -- --check`; `cargo clippy --all-targets -- -D warnings` | Pass | ✓ PASS |
-| Direct already-open operations | full-suite named tests | Stable direct request/publish pass | ✓ PASS |
-| Multiplex already-open operations | test enumeration/code trace | No tests; snapshot defaults to `None` | ✗ FAIL |
-| REQ reconnect race | test enumeration/code trace | No test; sampled epoch is not bound to send | ✗ FAIL |
+| Complete targets | `cargo test --all-targets` | 59 passed, 0 failed, 0 ignored | ✓ PASS |
+| Rustdoc | `cargo test --doc` | 2 passed | ✓ PASS |
+| Format/lint | `cargo fmt --all -- --check`; `cargo clippy --all-targets -- -D warnings` | Pass | ✓ PASS |
+| Multiplex already-open request/publish | Plan 16 named tests | Both pass | ✓ PASS |
+| REQ reconnect admission | named Plan 16 reconnect test | Pass | ✓ PASS |
+| Publish reconnect admission | test inventory/code trace | No regression; epoch-agnostic path remains | ✗ FAIL |
+| Unadmitted REQ cleanup | test inventory/code trace | No regression; unconditional guard remains | ✗ FAIL |
 
 ### Probe Execution
 
@@ -112,55 +102,55 @@ No standalone probe scripts are declared or present.
 
 | Requirement | Source Plans | Status | Evidence |
 |---|---|---|---|
-| STRM-01 | 01-01, 12-14 | ✓ SATISFIED | Inert primitive/concrete behavior tested. |
-| STRM-02 | 01-01, 12-14 | ✓ SATISFIED | Poll/drop demand RAII tested. |
-| STRM-03 | 01-01/02/03/09, 12-15 | ✗ BLOCKED | `Opened` can name the wrong epoch and REQ can duplicate across reconnect. |
-| STRM-04 | 01-02, 12-14 | ✓ SATISFIED | Bounded loss behavior tested. |
-| STRM-05 | 01-03, 12-15 | ✓ SATISFIED | Race-safe waits and shutdown/cancellation tests pass. |
-| REL-01 | 01-04 through 15 | ✗ BLOCKED | Pruning passes, but retained Multiplex composition can hang. |
-| REL-02 | 01-02/09, 12-14 | ✓ SATISFIED | Invalid configuration/setup is typed and tested. |
+| STRM-01 | 01-01, 12-15 | ✓ SATISFIED | Inert specifications and concrete first-poll behavior tested. |
+| STRM-02 | 01-01, 12-15 | ✓ SATISFIED | Poll/drop demand acquisition and exact release tested. |
+| STRM-03 | 01-01/02/03/09, 12-16 | ✗ BLOCKED | Publish epoch attribution is ambiguous and an unadmitted REQ can cancel the shared backend. |
+| STRM-04 | 01-02, 12-14 | ✓ SATISFIED | Bounded fan-out, explicit missed counts, recovery tested. |
+| STRM-05 | 01-03, 12-15 | ✓ SATISFIED | Synchronous shutdown and lifecycle wakeups tested. |
+| REL-01 | 01-04 through 16 | ✓ SATISFIED | Compiled registry is client-only and Plan 16 repairs retained Multiplex composition. |
+| REL-02 | 01-02/09, 12-14 | ✓ SATISFIED | Public invalid configuration/setup returns typed errors and is tested. |
 
-All seven Phase 1 requirement IDs are claimed by PLAN frontmatter and mapped to Phase 1 in `.planning/REQUIREMENTS.md`; none is orphaned.
+All seven Phase 1 IDs are claimed by PLAN frontmatter and mapped to Phase 1 in `.planning/REQUIREMENTS.md`; none is orphaned.
 
 ### Test Quality Audit
 
-| Area | Linked Req | Active | Skipped | Assertion | Verdict |
+| Test Area | Linked Req | Active | Skipped | Assertion | Verdict |
 |---|---|---:|---:|---|---|
-| operation | STRM-01/02 | 4 | 0 | Behavioral | PASS |
+| operation contracts | STRM-01/02 | 4 | 0 | Behavioral | PASS |
 | bounded delivery | STRM-03/04, REL-02 | 10+ | 0 | Behavioral/value | PASS |
-| managed lifecycle | STRM-03/05 | 14+ | 0 | Behavioral | PASS for repaired paths |
-| direct protocol | STRM-03, REL-01 | 9 | 0 | Behavioral/value | INSUFFICIENT: stable direct codec only |
-| Multiplex/reconnect boundary | STRM-03, REL-01 | 0 | 0 | None | BLOCKER |
+| managed lifecycle | STRM-03/05 | 14+ | 0 | Behavioral | PASS for covered paths |
+| Multiplex and epoch-bound REQ | STRM-03, REL-01 | 3 | 0 | Behavioral/value | PASS |
+| publish reconnect boundary | STRM-03 | 0 | 0 | None | BLOCKER |
+| pre-admission cleanup | STRM-03 | 0 | 0 | None | BLOCKER |
 
-Disabled requirement tests: 0. Circular patterns: 0. Passing direct-codec tests do not exercise the public Multiplex wrapper or reconnect between snapshot and send admission.
+Disabled requirement tests: 0. Circular patterns: 0. The suite does not exercise the two current review findings.
 
 ### Anti-Patterns Found
 
 | File | Line | Pattern | Severity | Impact |
 |---|---:|---|---|---|
-| `src/relay/protocol.rs` | 493 | wrapper omits atomic override | 🛑 Blocker | Already-open snapshot erased. |
-| `src/relay/protocol.rs` | 624 | sampled epoch labeled as send epoch | 🛑 Blocker | False lifecycle data and duplicate REQ. |
-| `src/transport/connection.rs` | 584 | epoch-agnostic send | 🛑 Blocker | Protocol cannot bind write to reported epoch. |
+| `src/relay/protocol.rs` | 765-787 | sampled epoch discarded before epoch-agnostic publish send | 🛑 Blocker | False failure after possible successful publication; retry can duplicate. |
+| `src/relay/protocol.rs` | 669-674, 818-825 | cleanup guard armed before admission | 🛑 Blocker | Invalid/failed operation can permanently stop unrelated shared users. |
 
-No disabled tests or unreferenced `TBD`, `FIXME`, or `XXX` markers were found in modified production files.
+No disabled tests or unreferenced `TBD`, `FIXME`, or `XXX` markers were found in phase production files.
 
 ### Decision Coverage
 
-All 18 trackable context decisions are honored by shipped artifacts. This warning-only heuristic does not supersede runtime defects.
+All 18 trackable CONTEXT.md decisions are honored by shipped artifacts. This warning-only heuristic does not supersede runtime defects.
 
 ### Human Verification Required
 
-N/A — infrastructure/foundation phase. Failures are programmatically determinable and require regressions, not subjective UAT.
+N/A — foundation phase. Both failures are programmatically traceable and need deterministic regressions, not subjective UAT.
 
 ### Deferred Items
 
-None. Phase 2 depends on epoch-correct lifecycle behavior and Phase 3 builds operations on this surface; neither explicitly defers these Phase 1 contract defects.
+None. Later phases build on truthful epoch/lifecycle outcomes; the roadmap does not explicitly defer either defect.
 
 ### Gaps Summary
 
-Plan 15 closed all previously reported gaps and restored the complete quality suite. Phase 1 still fails because `Multiplex` discards the atomic current-epoch snapshot and REQ startup does not bind a write to the epoch it reports. Both gaps are structured above for `$gsd-plan-phase 01 --gaps`.
+Plan 16 closes both previously structured gaps: Multiplex preserves the current epoch, and REQ admission/reporting is epoch-bound. The current review identifies two newly confirmed blockers in adjacent operation paths. Publish still crosses observation-to-admission without epoch binding, and the REQ cleanup guard can shut down the shared backend before any REQ was admitted. Phase 1 remains `gaps_found` with one failed roadmap truth and STRM-03 blocked.
 
 ---
 
-_Verified: 2026-09-01T15:02:40Z_
+_Verified: 2026-09-01T15:25:19Z_
 _Verifier: the agent (gsd-verifier)_
