@@ -1235,6 +1235,49 @@ mod tests {
     server.await.unwrap();
   }
 
+  #[tokio::test]
+  async fn dropping_request_sends_one_best_effort_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut websocket = accept_async(stream).await.unwrap();
+      let request = websocket
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+      let request: Value = serde_json::from_str(request.as_ref()).unwrap();
+      let id = request[1].as_str().unwrap().to_owned();
+      let close = websocket
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+      let close: Value = serde_json::from_str(close.as_ref()).unwrap();
+      assert_eq!(close, json!(["CLOSE", id]));
+    });
+
+    let (socket, driver) =
+      managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
+    let relay = Relay::new(Nip01Codec::new(socket));
+    let driver = tokio::spawn(driver);
+    let mut request = relay.req(vec![Filter::default()]);
+    while let Some(item) = request.next().await {
+      if matches!(item, ReqEvent::Opened { .. }) {
+        break;
+      }
+    }
+    drop(request);
+    server.await.unwrap();
+    relay.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+
   #[test]
   fn event_id_routing_shape_is_distinct() {
     let message =
