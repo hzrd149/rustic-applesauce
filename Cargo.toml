@@ -18,3 +18,7 @@ serde_json = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+
+[[bin]]
+name = "rustic-applesauce"
+path = "src/main.rs"

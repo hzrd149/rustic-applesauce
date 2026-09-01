@@ -1,5 +1,7 @@
 use futures_util::StreamExt;
-use rustic_applesauce::{BoxStream, Event, PublishEvent, ReqEvent};
+use rustic_applesauce::Event;
+use rustic_applesauce::relay::{PublishEvent, ReqEvent};
+use rustic_applesauce::streams::BoxStream;
 use std::fmt::Debug;
 
 pub async fn print_request<P: Debug>(mut events: BoxStream<ReqEvent<P>>) -> Option<Event> {

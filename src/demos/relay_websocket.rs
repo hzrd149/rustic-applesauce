@@ -1,7 +1,7 @@
 use super::relay_common::{print_publish, print_request};
-use rustic_applesauce::{
-  ConnectionConfig, Filter, Multiplex, Nip01Codec, Relay, websocket_socket,
-};
+use rustic_applesauce::Filter;
+use rustic_applesauce::relay::{Nip01Codec, Relay};
+use rustic_applesauce::transport::{ConnectionConfig, managed_socket};
 use std::time::Duration;
 
 pub async fn run(url: Option<String>, publish: bool) {
@@ -9,9 +9,15 @@ pub async fn run(url: Option<String>, publish: bool) {
   println!("=== layered WebSocket relay: {url} ===");
   println!("[demo] parent connection states and decoded NIP-01 values share one operation stream");
 
-  let (socket, driver) = websocket_socket(url, ConnectionConfig::default());
+  let (socket, driver) = match managed_socket(url, ConnectionConfig::default()) {
+    Ok(stack) => stack,
+    Err(error) => {
+      eprintln!("[demo] WebSocket setup failed: {error}");
+      return;
+    }
+  };
   let driver = tokio::spawn(driver);
-  let relay = Relay::new(Nip01Codec::new(Multiplex::new(socket)));
+  let relay = Relay::new(Nip01Codec::new(socket));
   let filter = Filter {
     kinds: Some(vec![1]),
     limit: Some(1),
