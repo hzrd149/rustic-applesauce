@@ -27,9 +27,14 @@ Rustic Applesauce v0.1.0 progresses through five coarse dependency layers: first
   4. A consumer can stop a driver deterministically from any lifecycle state.
   5. The compiled public crate exposes only the v0.1 client stream, WebSocket, NIP-01 relay, pool, and group surface; deferred store, model, server, Unix, JSONL, and `nak` experiments are absent.
 
-**Plans**: 12/12 plans executed
+**Plans**: 15/15 plans executed
 
 Plans:
+
+- [x] 01-13-PLAN.md
+- [x] 01-14-PLAN.md
+- [x] 01-15-PLAN.md
+
 **Wave 1**
 
 - [x] 01-01-PLAN.md — Trace a lazy single-use operation through demand activation and exact release.
@@ -142,7 +147,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Stream Contracts and Client Surface | 12/12 | In Progress|  |
+| 1. Stream Contracts and Client Surface | 15/15 | In Progress|  |
 | 2. Demand-Driven WebSocket Lifecycle | 0/TBD | Not started | - |
 | 3. Typed Single-Relay Operations | 0/TBD | Not started | - |
 | 4. Pool and Multi-Relay Composition | 0/TBD | Not started | - |
