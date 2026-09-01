@@ -24,6 +24,10 @@ pub trait ParentSignal {
     false
   }
 
+  fn disconnected_epoch(&self) -> Option<u64> {
+    None
+  }
+
   fn operation_finished(&self, _operation: &str) -> bool {
     false
   }
@@ -39,6 +43,12 @@ impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
   fn disconnected(&self) -> bool {
     match self {
       Self::Inner(parent) => parent.disconnected(),
+    }
+  }
+
+  fn disconnected_epoch(&self) -> Option<u64> {
+    match self {
+      Self::Inner(parent) => parent.disconnected_epoch(),
     }
   }
 
@@ -80,6 +90,13 @@ impl ParentSignal for ManagedSocketEvent {
 
   fn disconnected(&self) -> bool {
     matches!(self, Self::Connection(ConnectionEvent::Disconnected { .. }))
+  }
+
+  fn disconnected_epoch(&self) -> Option<u64> {
+    match self {
+      Self::Connection(ConnectionEvent::Disconnected { epoch, .. }) => *epoch,
+      _ => None,
+    }
   }
 }
 
@@ -438,6 +455,14 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   fn close_req(&self, id: String) -> Result<(), SendError>;
   /// Publishes an event to the backend.
   fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>>;
+  /// Publishes only on `expected_epoch`, returning the carrying epoch.
+  fn send_event_at_epoch(
+    &self,
+    _expected_epoch: u64,
+    _event: Event,
+  ) -> BoxFuture<'static, Result<u64, SendError>> {
+    Box::pin(async { Err(SendError::Stale) })
+  }
   /// Describes which NIP-01 terminal signals this backend can prove.
   fn capabilities(&self) -> RelayCapabilities;
   /// Permanently stops this backend.
@@ -514,6 +539,23 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
     encode_and_send(&self.inner, ClientMessage::Event(event))
   }
 
+  fn send_event_at_epoch(
+    &self,
+    expected_epoch: u64,
+    event: Event,
+  ) -> BoxFuture<'static, Result<u64, SendError>> {
+    let socket = self.inner.clone();
+    Box::pin(async move {
+      let raw = ClientMessage::Event(event)
+        .to_json()
+        .map_err(|error| SendError::Failed(error.to_string()))?;
+      socket
+        .send_at_epoch(expected_epoch, SocketFrame::Text(raw))
+        .await?;
+      Ok(expected_epoch)
+    })
+  }
+
   fn capabilities(&self) -> RelayCapabilities {
     RelayCapabilities::WIRE
   }
@@ -582,6 +624,14 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
 
   fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
     self.inner().send_event(event)
+  }
+
+  fn send_event_at_epoch(
+    &self,
+    expected_epoch: u64,
+    event: Event,
+  ) -> BoxFuture<'static, Result<u64, SendError>> {
+    self.inner().send_event_at_epoch(expected_epoch, event)
   }
 
   fn capabilities(&self) -> RelayCapabilities {
@@ -755,17 +805,21 @@ impl<S: TypedRelaySocket> Relay<S> {
         yield PublishEvent::CapabilityMissing(RelayCapability::PublishAck);
       }
       let (mut events, current_epoch) = socket.relay_events_with_open_epoch();
-      let mut sent = false;
+      let mut sent_epoch = None;
       if !capabilities.connection_epochs {
         match socket.send_event(event.clone()).await {
-          Ok(()) => { sent = true; yield PublishEvent::Sent { event_id: event_id.clone() }; }
+          Ok(()) => yield PublishEvent::Sent { event_id: event_id.clone() },
           Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
         }
       }
-      if capabilities.connection_epochs && current_epoch.is_some() {
-        match socket.send_event(event.clone()).await {
-          Ok(()) => { sent = true; yield PublishEvent::Sent { event_id: event_id.clone() }; }
-          Err(error) => { yield PublishEvent::Error(error.to_string()); }
+      if capabilities.connection_epochs && let Some(epoch) = current_epoch {
+        match socket.send_event_at_epoch(epoch, event.clone()).await {
+          Ok(carrying_epoch) => {
+            sent_epoch = Some(carrying_epoch);
+            yield PublishEvent::Sent { event_id: event_id.clone() };
+          }
+          Err(SendError::Stale | SendError::NotOpen) => {}
+          Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
         }
       }
 
@@ -773,16 +827,23 @@ impl<S: TypedRelaySocket> Relay<S> {
         match incoming {
           RelayEvent::Parent(parent) => {
             let epoch = parent.open_epoch();
-            let disconnected = parent.disconnected();
+            let disconnected_epoch = parent.disconnected_epoch();
             let finished = parent.operation_finished(&event_id);
             yield PublishEvent::Parent(parent);
-            if capabilities.connection_epochs && !sent && epoch.is_some() {
-              match socket.send_event(event.clone()).await {
-                Ok(()) => { sent = true; yield PublishEvent::Sent { event_id: event_id.clone() }; }
+            if capabilities.connection_epochs
+              && sent_epoch.is_none()
+              && let Some(expected_epoch) = epoch
+            {
+              match socket.send_event_at_epoch(expected_epoch, event.clone()).await {
+                Ok(carrying_epoch) => {
+                  sent_epoch = Some(carrying_epoch);
+                  yield PublishEvent::Sent { event_id: event_id.clone() };
+                }
+                Err(SendError::Stale | SendError::NotOpen) => {}
                 Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
               }
             }
-            if sent && disconnected {
+            if sent_epoch.is_some() && disconnected_epoch == sent_epoch {
               yield PublishEvent::Error("connection lost before publish acknowledgement".into());
               return;
             }
@@ -862,6 +923,13 @@ mod tests {
     fn disconnected(&self) -> bool {
       matches!(self, Self::Disconnected(_))
     }
+
+    fn disconnected_epoch(&self) -> Option<u64> {
+      match self {
+        Self::Disconnected(epoch) => Some(*epoch),
+        Self::Opened(_) => None,
+      }
+    }
   }
 
   #[derive(Clone)]
@@ -871,6 +939,7 @@ mod tests {
     admit: Arc<Notify>,
     sends: Arc<Mutex<Vec<u64>>>,
     event_sends: Arc<Mutex<Vec<u64>>>,
+    stale_first_event: bool,
   }
 
   impl TypedRelaySocket for EpochRaceSocket {
@@ -927,12 +996,25 @@ mod tests {
     }
 
     fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
+      Box::pin(async { panic!("epoch-aware backend used epoch-agnostic send") })
+    }
+
+    fn send_event_at_epoch(
+      &self,
+      expected_epoch: u64,
+      _event: Event,
+    ) -> BoxFuture<'static, Result<u64, SendError>> {
       let socket = self.clone();
       Box::pin(async move {
-        socket.sampled.notify_one();
-        socket.admit.notified().await;
-        socket.event_sends.lock().unwrap().push(2);
-        Ok(())
+        if expected_epoch == 1 {
+          socket.sampled.notify_one();
+          socket.admit.notified().await;
+          if socket.stale_first_event {
+            return Err(SendError::Stale);
+          }
+        }
+        socket.event_sends.lock().unwrap().push(expected_epoch);
+        Ok(expected_epoch)
       })
     }
 
@@ -1214,6 +1296,7 @@ mod tests {
       admit: admit.clone(),
       sends: sends.clone(),
       event_sends: Arc::new(Mutex::new(Vec::new())),
+      stale_first_event: false,
     };
     let relay = Relay::new(socket);
     let request = relay.request(vec![Filter::default()]);
@@ -1253,6 +1336,7 @@ mod tests {
       admit: admit.clone(),
       sends: Arc::new(Mutex::new(Vec::new())),
       event_sends: event_sends.clone(),
+      stale_first_event: true,
     };
     let publication = Relay::new(socket).publish(event("replacement"));
     let consumer = tokio::spawn(async move {
@@ -1311,6 +1395,7 @@ mod tests {
       admit: admit.clone(),
       sends: Arc::new(Mutex::new(Vec::new())),
       event_sends: event_sends.clone(),
+      stale_first_event: false,
     };
     let mut publication = Relay::new(socket).publish(event("disconnect"));
     let next = tokio::spawn(async move {
@@ -1326,13 +1411,13 @@ mod tests {
     sampled.notified().await;
     admit.notify_one();
     events_tx
-      .send(RelayEvent::Parent(EpochParent::Disconnected(2)))
+      .send(RelayEvent::Parent(EpochParent::Disconnected(1)))
       .await
       .unwrap();
     drop(events_tx);
 
     assert_eq!(next.await.unwrap(), 1);
-    assert_eq!(*event_sends.lock().unwrap(), vec![2]);
+    assert_eq!(*event_sends.lock().unwrap(), vec![1]);
   }
 
   #[tokio::test]
