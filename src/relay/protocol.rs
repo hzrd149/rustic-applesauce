@@ -59,6 +59,15 @@ pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
   fn events_with_open_epoch(&self) -> (BoxStream<Self::Event>, Option<u64>) {
     (self.events(), None)
   }
+
+  /// Sends only on the named connection epoch when the transport supports it.
+  fn send_at_epoch(
+    &self,
+    _expected_epoch: u64,
+    _frame: SocketFrame,
+  ) -> BoxFuture<'static, Result<(), SendError>> {
+    Box::pin(async { Err(SendError::Stale) })
+  }
 }
 
 impl ParentSignal for ManagedSocketEvent {
@@ -94,6 +103,14 @@ impl RawRelaySocket for ManagedSocket {
       })
     }));
     (events, state.epoch())
+  }
+
+  fn send_at_epoch(
+    &self,
+    expected_epoch: u64,
+    frame: SocketFrame,
+  ) -> BoxFuture<'static, Result<(), SendError>> {
+    ManagedSocket::send_at_epoch(self, expected_epoch, frame)
   }
 }
 
@@ -407,6 +424,16 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
     filters: Vec<Filter>,
     mode: ReqMode,
   ) -> BoxFuture<'static, Result<(), SendError>>;
+  /// Starts a request only on `expected_epoch`, returning the carrying epoch.
+  fn send_req_at_epoch(
+    &self,
+    _expected_epoch: u64,
+    _id: String,
+    _filters: Vec<Filter>,
+    _mode: ReqMode,
+  ) -> BoxFuture<'static, Result<u64, SendError>> {
+    Box::pin(async { Err(SendError::Stale) })
+  }
   /// Cancels the named subscription without waiting.
   fn close_req(&self, id: String) -> Result<(), SendError>;
   /// Publishes an event to the backend.
@@ -455,6 +482,25 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
     _mode: ReqMode,
   ) -> BoxFuture<'static, Result<(), SendError>> {
     encode_and_send(&self.inner, ClientMessage::Req { id, filters })
+  }
+
+  fn send_req_at_epoch(
+    &self,
+    expected_epoch: u64,
+    id: String,
+    filters: Vec<Filter>,
+    _mode: ReqMode,
+  ) -> BoxFuture<'static, Result<u64, SendError>> {
+    let socket = self.inner.clone();
+    Box::pin(async move {
+      let raw = ClientMessage::Req { id, filters }
+        .to_json()
+        .map_err(|error| SendError::Failed(error.to_string()))?;
+      socket
+        .send_at_epoch(expected_epoch, SocketFrame::Text(raw))
+        .await?;
+      Ok(expected_epoch)
+    })
   }
 
   fn close_req(&self, id: String) -> Result<(), SendError> {
@@ -516,6 +562,18 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
     mode: ReqMode,
   ) -> BoxFuture<'static, Result<(), SendError>> {
     self.inner().send_req(id, filters, mode)
+  }
+
+  fn send_req_at_epoch(
+    &self,
+    expected_epoch: u64,
+    id: String,
+    filters: Vec<Filter>,
+    mode: ReqMode,
+  ) -> BoxFuture<'static, Result<u64, SendError>> {
+    self
+      .inner()
+      .send_req_at_epoch(expected_epoch, id, filters, mode)
   }
 
   fn close_req(&self, id: String) -> Result<(), SendError> {
@@ -630,12 +688,13 @@ impl<S: TypedRelaySocket> Relay<S> {
         }
       }
       if capabilities.connection_epochs && let Some(epoch) = current_epoch {
-        match socket.send_req(id.clone(), filters.clone(), mode).await {
-          Ok(()) => {
-            opened_epoch = Some(epoch);
-            yield ReqEvent::Opened { id: id.clone(), epoch: Some(epoch) };
+        match socket.send_req_at_epoch(epoch, id.clone(), filters.clone(), mode).await {
+          Ok(carrying_epoch) => {
+            opened_epoch = Some(carrying_epoch);
+            yield ReqEvent::Opened { id: id.clone(), epoch: Some(carrying_epoch) };
           }
-          Err(error) => yield ReqEvent::Error(error.to_string()),
+          Err(SendError::Stale | SendError::NotOpen) => {}
+          Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
         }
       }
 
@@ -645,13 +704,17 @@ impl<S: TypedRelaySocket> Relay<S> {
             let epoch = parent.open_epoch();
             let finished = parent.operation_finished(&id);
             yield ReqEvent::Parent(parent);
-            if capabilities.connection_epochs && epoch.is_some() && epoch != opened_epoch {
-              match socket.send_req(id.clone(), filters.clone(), mode).await {
-                Ok(()) => {
-                  opened_epoch = epoch;
-                  yield ReqEvent::Opened { id: id.clone(), epoch };
+            if capabilities.connection_epochs
+              && let Some(expected_epoch) = epoch
+              && Some(expected_epoch) != opened_epoch
+            {
+              match socket.send_req_at_epoch(expected_epoch, id.clone(), filters.clone(), mode).await {
+                Ok(carrying_epoch) => {
+                  opened_epoch = Some(carrying_epoch);
+                  yield ReqEvent::Opened { id: id.clone(), epoch: Some(carrying_epoch) };
                 }
-                Err(error) => yield ReqEvent::Error(error.to_string()),
+                Err(SendError::Stale | SendError::NotOpen) => {}
+                Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
               }
             }
             if finished {
@@ -769,7 +832,9 @@ mod tests {
   use crate::streams::StreamError;
   use crate::transport::connection::{ConnectionConfig, managed_socket};
   use futures_util::{SinkExt, StreamExt};
+  use std::sync::{Arc, Mutex};
   use tokio::net::TcpListener;
+  use tokio::sync::{Notify, mpsc};
   use tokio_tungstenite::accept_async;
   use tokio_tungstenite::tungstenite::Message;
 
@@ -779,6 +844,87 @@ mod tests {
   }
 
   impl ParentSignal for CleanupParent {}
+
+  #[derive(Clone, Debug)]
+  struct EpochParent(u64);
+
+  impl ParentSignal for EpochParent {
+    fn open_epoch(&self) -> Option<u64> {
+      Some(self.0)
+    }
+  }
+
+  #[derive(Clone)]
+  struct EpochRaceSocket {
+    events: Arc<Mutex<Option<mpsc::Receiver<RelayEvent<EpochParent>>>>>,
+    sampled: Arc<Notify>,
+    admit: Arc<Notify>,
+    sends: Arc<Mutex<Vec<u64>>>,
+  }
+
+  impl TypedRelaySocket for EpochRaceSocket {
+    type ParentEvent = EpochParent;
+
+    fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
+      self.relay_events_with_open_epoch().0
+    }
+
+    fn relay_events_with_open_epoch(
+      &self,
+    ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
+      let mut receiver = self.events.lock().unwrap().take().unwrap();
+      (
+        Box::pin(stream! {
+          while let Some(event) = receiver.recv().await {
+            yield event;
+          }
+        }),
+        Some(1),
+      )
+    }
+
+    fn send_req(
+      &self,
+      _id: String,
+      _filters: Vec<Filter>,
+      _mode: ReqMode,
+    ) -> BoxFuture<'static, Result<(), SendError>> {
+      Box::pin(async { panic!("epoch-aware backend used epoch-agnostic send") })
+    }
+
+    fn send_req_at_epoch(
+      &self,
+      expected_epoch: u64,
+      _id: String,
+      _filters: Vec<Filter>,
+      _mode: ReqMode,
+    ) -> BoxFuture<'static, Result<u64, SendError>> {
+      let socket = self.clone();
+      Box::pin(async move {
+        if expected_epoch == 1 {
+          socket.sampled.notify_one();
+          socket.admit.notified().await;
+          return Err(SendError::Stale);
+        }
+        socket.sends.lock().unwrap().push(expected_epoch);
+        Ok(expected_epoch)
+      })
+    }
+
+    fn close_req(&self, _id: String) -> Result<(), SendError> {
+      Ok(())
+    }
+
+    fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
+      Box::pin(async { Ok(()) })
+    }
+
+    fn capabilities(&self) -> RelayCapabilities {
+      RelayCapabilities::WIRE
+    }
+
+    fn shutdown(&self) {}
+  }
 
   #[derive(Clone)]
   struct SaturatedCleanupSocket {
@@ -1036,6 +1182,44 @@ mod tests {
     server.await.unwrap();
     relay.shutdown();
     driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn request_reconnect_between_epoch_sample_and_send_admission_sends_once_on_matching_epoch()
+  {
+    let (events_tx, events_rx) = mpsc::channel(2);
+    let sampled = Arc::new(Notify::new());
+    let admit = Arc::new(Notify::new());
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let socket = EpochRaceSocket {
+      events: Arc::new(Mutex::new(Some(events_rx))),
+      sampled: sampled.clone(),
+      admit: admit.clone(),
+      sends: sends.clone(),
+    };
+    let relay = Relay::new(socket);
+    let request = relay.request(vec![Filter::default()]);
+    let consumer = tokio::spawn(async move {
+      let mut request = request;
+      let mut opened = Vec::new();
+      while let Some(item) = request.next().await {
+        if let ReqEvent::Opened { epoch, .. } = item {
+          opened.push(epoch);
+          break;
+        }
+      }
+      opened
+    });
+
+    sampled.notified().await;
+    events_tx
+      .send(RelayEvent::Parent(EpochParent(2)))
+      .await
+      .unwrap();
+    admit.notify_one();
+
+    assert_eq!(consumer.await.unwrap(), vec![Some(2)]);
+    assert_eq!(*sends.lock().unwrap(), vec![2]);
   }
 
   #[tokio::test]

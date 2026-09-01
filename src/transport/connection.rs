@@ -554,6 +554,22 @@ impl ManagedSocket {
       })
   }
 
+  /// Sends a frame only if `expected_epoch` is still the active transport.
+  pub(crate) fn send_at_epoch(
+    &self,
+    expected_epoch: ConnectionEpoch,
+    frame: SocketFrame,
+  ) -> BoxFuture<'static, Result<(), SendError>> {
+    let socket = self.clone();
+    Box::pin(async move {
+      socket
+        .lease()
+        .send(expected_epoch, frame)
+        .await
+        .map_err(map_send_error)
+    })
+  }
+
   /// Permanently stops this driver. A stopped socket cannot be restarted.
   pub fn shutdown(&self) {
     self.shared.shutdown.store(true, Ordering::Release);
