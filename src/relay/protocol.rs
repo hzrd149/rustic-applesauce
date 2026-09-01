@@ -846,11 +846,21 @@ mod tests {
   impl ParentSignal for CleanupParent {}
 
   #[derive(Clone, Debug)]
-  struct EpochParent(u64);
+  enum EpochParent {
+    Opened(u64),
+    Disconnected(u64),
+  }
 
   impl ParentSignal for EpochParent {
     fn open_epoch(&self) -> Option<u64> {
-      Some(self.0)
+      match self {
+        Self::Opened(epoch) => Some(*epoch),
+        Self::Disconnected(_) => None,
+      }
+    }
+
+    fn disconnected(&self) -> bool {
+      matches!(self, Self::Disconnected(_))
     }
   }
 
@@ -860,6 +870,7 @@ mod tests {
     sampled: Arc<Notify>,
     admit: Arc<Notify>,
     sends: Arc<Mutex<Vec<u64>>>,
+    event_sends: Arc<Mutex<Vec<u64>>>,
   }
 
   impl TypedRelaySocket for EpochRaceSocket {
@@ -916,7 +927,13 @@ mod tests {
     }
 
     fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { Ok(()) })
+      let socket = self.clone();
+      Box::pin(async move {
+        socket.sampled.notify_one();
+        socket.admit.notified().await;
+        socket.event_sends.lock().unwrap().push(2);
+        Ok(())
+      })
     }
 
     fn capabilities(&self) -> RelayCapabilities {
@@ -1196,6 +1213,7 @@ mod tests {
       sampled: sampled.clone(),
       admit: admit.clone(),
       sends: sends.clone(),
+      event_sends: Arc::new(Mutex::new(Vec::new())),
     };
     let relay = Relay::new(socket);
     let request = relay.request(vec![Filter::default()]);
@@ -1213,13 +1231,108 @@ mod tests {
 
     sampled.notified().await;
     events_tx
-      .send(RelayEvent::Parent(EpochParent(2)))
+      .send(RelayEvent::Parent(EpochParent::Opened(2)))
       .await
       .unwrap();
     admit.notify_one();
 
     assert_eq!(consumer.await.unwrap(), vec![Some(2)]);
     assert_eq!(*sends.lock().unwrap(), vec![2]);
+  }
+
+  #[tokio::test]
+  async fn publish_reconnect_between_epoch_sample_and_send_admission_sends_once_on_matching_epoch()
+  {
+    let (events_tx, events_rx) = mpsc::channel(4);
+    let sampled = Arc::new(Notify::new());
+    let admit = Arc::new(Notify::new());
+    let event_sends = Arc::new(Mutex::new(Vec::new()));
+    let socket = EpochRaceSocket {
+      events: Arc::new(Mutex::new(Some(events_rx))),
+      sampled: sampled.clone(),
+      admit: admit.clone(),
+      sends: Arc::new(Mutex::new(Vec::new())),
+      event_sends: event_sends.clone(),
+    };
+    let publication = Relay::new(socket).publish(event("replacement"));
+    let consumer = tokio::spawn(async move {
+      let mut publication = publication;
+      let mut sent = 0;
+      let mut accepted = 0;
+      let mut completed = 0;
+      let mut errors = 0;
+      while let Some(item) = publication.next().await {
+        match item {
+          PublishEvent::Sent { .. } => sent += 1,
+          PublishEvent::Ok { accepted: true, .. } => accepted += 1,
+          PublishEvent::Completed => {
+            completed += 1;
+            break;
+          }
+          PublishEvent::Error(_) => errors += 1,
+          _ => {}
+        }
+      }
+      (sent, accepted, completed, errors)
+    });
+
+    sampled.notified().await;
+    events_tx
+      .send(RelayEvent::Parent(EpochParent::Disconnected(1)))
+      .await
+      .unwrap();
+    events_tx
+      .send(RelayEvent::Parent(EpochParent::Opened(2)))
+      .await
+      .unwrap();
+    events_tx
+      .send(RelayEvent::Message(RelayMessage::Ok {
+        event_id: "replacement".into(),
+        accepted: true,
+        message: "saved".into(),
+      }))
+      .await
+      .unwrap();
+    admit.notify_one();
+
+    assert_eq!(consumer.await.unwrap(), (1, 1, 1, 0));
+    assert_eq!(*event_sends.lock().unwrap(), vec![2]);
+  }
+
+  #[tokio::test]
+  async fn publish_disconnect_of_carrying_epoch_is_terminal_without_replay() {
+    let (events_tx, events_rx) = mpsc::channel(2);
+    let sampled = Arc::new(Notify::new());
+    let admit = Arc::new(Notify::new());
+    let event_sends = Arc::new(Mutex::new(Vec::new()));
+    let socket = EpochRaceSocket {
+      events: Arc::new(Mutex::new(Some(events_rx))),
+      sampled: sampled.clone(),
+      admit: admit.clone(),
+      sends: Arc::new(Mutex::new(Vec::new())),
+      event_sends: event_sends.clone(),
+    };
+    let mut publication = Relay::new(socket).publish(event("disconnect"));
+    let next = tokio::spawn(async move {
+      let mut errors = 0;
+      while let Some(item) = publication.next().await {
+        if matches!(item, PublishEvent::Error(_)) {
+          errors += 1;
+        }
+      }
+      errors
+    });
+
+    sampled.notified().await;
+    admit.notify_one();
+    events_tx
+      .send(RelayEvent::Parent(EpochParent::Disconnected(2)))
+      .await
+      .unwrap();
+    drop(events_tx);
+
+    assert_eq!(next.await.unwrap(), 1);
+    assert_eq!(*event_sends.lock().unwrap(), vec![2]);
   }
 
   #[tokio::test]
