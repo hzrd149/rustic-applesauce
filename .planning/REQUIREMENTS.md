@@ -11,7 +11,7 @@ Requirements for the first publishable release. Each requirement maps to exactly
 
 - [ ] **STRM-01**: A consumer can construct and clone relay operation values without opening a connection or starting background I/O
 - [ ] **STRM-02**: A consumer starts relay demand by polling an operation stream and releases that demand by dropping the stream
-- [ ] **STRM-03**: A consumer receives typed lifecycle, protocol, timeout, cancellation, lag, and saturation outcomes instead of ambiguous termination or erased errors
+- [x] **STRM-03**: A consumer receives typed lifecycle, protocol, timeout, cancellation, lag, and saturation outcomes instead of ambiguous termination or erased errors
 - [ ] **STRM-04**: A slow stream consumer cannot block the shared connection indefinitely, and bounded fan-out loss is reported explicitly
 - [ ] **STRM-05**: A consumer can shut down drivers deterministically from connect, backoff, idle, and active-operation states
 
@@ -96,7 +96,7 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 |-------------|-------|--------|
 | STRM-01 | Phase 1 | Gaps Found |
 | STRM-02 | Phase 1 | Gaps Found |
-| STRM-03 | Phase 1 | Gaps Found |
+| STRM-03 | Phase 1 | Complete |
 | STRM-04 | Phase 1 | Gaps Found |
 | STRM-05 | Phase 1 | Gaps Found |
 | CONN-01 | Phase 2 | Pending |

@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 01
 current_phase_name: stream-contracts-and-client-surface
 status: executing
-stopped_at: Completed 01-16-PLAN.md
-last_updated: "2026-09-01T21:20:45.992Z"
+stopped_at: Completed 01-17-PLAN.md
+last_updated: "2026-09-01T21:27:20.377Z"
 last_activity: 2026-09-01
 last_activity_desc: Phase 01 execution started
-state_head: 43e11d0b9ced27fb85a8f295c360cbe05cbbd6e1
+state_head: 37de99f60c392b4c1062d505477f6f265489e782
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 17
-  completed_plans: 16
+  completed_plans: 17
   percent: 0
 ---
 
@@ -28,9 +28,9 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 
 ## Current Position
 
-Phase: 01 (stream-contracts-and-client-surface) — READY TO EXECUTE
-Plan: 2 of 16
-Status: Ready to execute
+Phase: 01 (stream-contracts-and-client-surface) — READY TO VERIFY
+Plan: 17 of 17
+Status: Ready to verify
 Last activity: 2026-09-01 — Phase 01 execution started
 
 Progress: [░░░░░░░░░░] 0%
@@ -72,6 +72,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 01 P12 | 8min | 2 tasks | 1 files |
 | Phase 01 P15 | 10min | 3 tasks | 3 files |
 | Phase 01 P16 | 3min | 2 tasks | 2 files |
+| Phase 01 P17 | 4min | 2 tasks | 1 files |
 
 ## Accumulated Context
 
@@ -109,6 +110,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 01]: Failed nonblocking REQ CLOSE cleanup escalates through driver shutdown for typed cancellation visibility.
 - [Phase 01]: Epoch-aware request success is acknowledged only by the transport epoch that admitted the frame.
 - [Phase 01]: Multiplex delegates its atomic subscription and snapshot operation to the inner typed socket unchanged.
+- [Phase 01]: Publish success and connection loss are correlated only with the epoch that admitted the EVENT.
+- [Phase 01]: REQ drop cleanup remains inert until the first request admission succeeds.
 
 ### Pending Todos
 
@@ -127,6 +130,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-01T15:20:45.738Z
-Stopped at: Completed 01-16-PLAN.md
+Last session: 2026-09-01T21:27:20.361Z
+Stopped at: Completed 01-17-PLAN.md
 Resume file: None
