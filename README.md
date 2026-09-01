@@ -21,11 +21,13 @@ Demand is acquired only on the operation's first poll—not when its specificati
 
 ```rust
 use futures_util::{stream, StreamExt};
-use rustic_applesauce::streams::OperationSpec;
+use rustic_applesauce::streams::{BoxStream, OperationSpec};
 
 # async fn example() {
-let specification = OperationSpec::new(|| {
-  Ok::<_, &'static str>(((), stream::iter(["first", "second"])))
+let specification: OperationSpec<&'static str, &'static str, ()> = OperationSpec::new(|| {
+  let values: BoxStream<Result<&'static str, &'static str>> =
+    Box::pin(stream::iter([Ok("first"), Ok("second")]));
+  Ok(((), values))
 });
 
 // Specifications are inert and cloneable. Each activation is a fresh action.
@@ -80,7 +82,10 @@ A child operation's terminal failure is terminal only at that operation's scope.
 Handles are inert. A separately owned `Driver` future performs background work, and the application chooses where it is polled. `shutdown()` is a synchronous, cloneable, idempotent signal outside bounded work queues. Once signalled it is permanent: new work is rejected, active and queued work is resolved with typed outcomes where a consumer remains, leases and owned resources are released, and connect, backoff, idle, and active wait states are awakened promptly. Await the driver to confirm cleanup.
 
 ```rust,no_run
-use rustic_applesauce::transport::connection::{ConnectionConfig, managed_socket};
+use futures_util::StreamExt;
+use rustic_applesauce::Filter;
+use rustic_applesauce::relay::{Nip01Codec, Relay, ReqEvent};
+use rustic_applesauce::transport::{ConnectionConfig, managed_socket};
 
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 let (socket, driver) = managed_socket(
@@ -88,10 +93,22 @@ let (socket, driver) = managed_socket(
   ConnectionConfig::default(),
 )?;
 let driver = tokio::spawn(driver);
+let relay = Relay::new(Nip01Codec::new(socket));
 
-// Creating the socket and driver did not connect. Polling an operation later
-// creates demand; dropping that operation cancels only its own action.
-socket.shutdown();
+// Construction is inert. Polling the request creates transport demand and
+// yields protocol values alongside typed parent lifecycle and delivery events.
+let mut request = relay.request(vec![Filter {
+  kinds: Some(vec![1]),
+  limit: Some(1),
+  ..Filter::default()
+}]);
+while let Some(event) = request.next().await {
+  if matches!(event, ReqEvent::Completed) {
+    break;
+  }
+}
+
+relay.shutdown();
 driver.await??; // confirms that driver-owned cleanup completed
 # Ok(())
 # }
@@ -114,13 +131,13 @@ cargo fmt --all -- --check && \
 |---:|---|---|
 | 1 | STRM-01 concurrency | Plan 01 flagged the assumption and added an independent cloned-spec activation test. |
 | 2 | STRM-02 unclassified cancellation | Plan 01 flagged the assumption; drop releases the lease without an item, per D-14. |
-| 3 | STRM-03 scoped outcomes | Plan 09 flagged the assumption and added a six-category equality/discriminant test. |
+| 3 | STRM-03 scoped outcomes | Active `relay::protocol` tests cover concrete composition, malformed frames, correlation, cancellation, and typed parent loss. |
 | 4 | STRM-04 concurrency | Plan 02 flagged the assumption and added a slow/fast consumer test. |
 | 5 | REL-02 adjacency | Plan 02 flagged the assumption; zero is rejected and one is accepted. |
 | 6 | REL-02 empty input | Plan 02 flagged the assumption; an open empty source remains pending. |
 | 7 | REL-02 equal order | Plan 02 flagged the assumption; duplicates preserve send order. |
 | 8 | STRM-05 unclassified states | Plan 03 flagged the assumption and added a four-state shutdown harness. |
-| 9 | STRM-03 no-silent-drop equality | Plan 09's behavior test proves every category is typed and distinct from `None` and every other category. |
+| 9 | Compiled client inventory | Cargo metadata registers one library and exactly one retained binary; all-target checks therefore compile the WebSocket demo while deferred targets remain absent. |
 
 ## Current crate surface
 
