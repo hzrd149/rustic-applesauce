@@ -717,11 +717,15 @@ impl<S: TypedRelaySocket> Relay<S> {
       NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
     );
     Box::pin(stream! {
-      let _close = CloseReqOnDrop { socket: socket.clone(), id: id.clone() };
       if filters.len() > 1 && !capabilities.multiple_filters {
         yield ReqEvent::CapabilityMissing(RelayCapability::MultipleFilters);
         return;
       }
+      let mut close = CloseReqOnDrop {
+        socket: socket.clone(),
+        id: id.clone(),
+        armed: false,
+      };
       if !capabilities.eose {
         yield ReqEvent::CapabilityMissing(RelayCapability::Eose);
       }
@@ -733,13 +737,17 @@ impl<S: TypedRelaySocket> Relay<S> {
       let mut opened_epoch = None;
       if !capabilities.connection_epochs {
         match socket.send_req(id.clone(), filters.clone(), mode).await {
-          Ok(()) => yield ReqEvent::Opened { id: id.clone(), epoch: None },
+          Ok(()) => {
+            close.armed = true;
+            yield ReqEvent::Opened { id: id.clone(), epoch: None };
+          }
           Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
         }
       }
       if capabilities.connection_epochs && let Some(epoch) = current_epoch {
         match socket.send_req_at_epoch(epoch, id.clone(), filters.clone(), mode).await {
           Ok(carrying_epoch) => {
+            close.armed = true;
             opened_epoch = Some(carrying_epoch);
             yield ReqEvent::Opened { id: id.clone(), epoch: Some(carrying_epoch) };
           }
@@ -760,6 +768,7 @@ impl<S: TypedRelaySocket> Relay<S> {
             {
               match socket.send_req_at_epoch(expected_epoch, id.clone(), filters.clone(), mode).await {
                 Ok(carrying_epoch) => {
+                  close.armed = true;
                   opened_epoch = Some(carrying_epoch);
                   yield ReqEvent::Opened { id: id.clone(), epoch: Some(carrying_epoch) };
                 }
@@ -874,10 +883,14 @@ impl<S: TypedRelaySocket> Relay<S> {
 struct CloseReqOnDrop<S: TypedRelaySocket> {
   socket: S,
   id: String,
+  armed: bool,
 }
 
 impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
   fn drop(&mut self) {
+    if !self.armed {
+      return;
+    }
     if self.socket.close_req(self.id.clone()).is_err() {
       // Drop cannot wait for capacity. If bounded cleanup cannot be queued,
       // transfer ownership to the driver shutdown path so surviving observers
