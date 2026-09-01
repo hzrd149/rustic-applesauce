@@ -2,7 +2,9 @@
 
 use crate::event::{Event, Filter};
 use crate::streams::{BoxStream, Duplex, Multiplex, MultiplexParent, SendError};
-use crate::transport::connection::SocketFrame;
+use crate::transport::connection::{
+  ConnectionEvent, ManagedSocket, ManagedSocketEvent, SocketFrame,
+};
 use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
@@ -52,6 +54,32 @@ pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
   type ParentEvent: Clone + Send + ParentSignal + 'static;
 
   fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent>;
+}
+
+impl ParentSignal for ManagedSocketEvent {
+  fn open_epoch(&self) -> Option<u64> {
+    match self {
+      Self::Connection(ConnectionEvent::Opened { epoch }) => Some(*epoch),
+      _ => None,
+    }
+  }
+
+  fn disconnected(&self) -> bool {
+    matches!(self, Self::Connection(ConnectionEvent::Disconnected { .. }))
+  }
+}
+
+impl RawRelaySocket for ManagedSocket {
+  type ParentEvent = ManagedSocketEvent;
+
+  fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent> {
+    match event {
+      ManagedSocketEvent::Connection(ConnectionEvent::Frame { frame, .. }) => {
+        Ok(frame.as_ref().clone())
+      }
+      parent => Err(parent),
+    }
+  }
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +272,12 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
 
   match label {
     "EVENT" => {
+      if values.len() != 3 {
+        return Err(failure(
+          raw,
+          "EVENT requires exactly a subscription id and event",
+        ));
+      }
       let id = string_at(1)?;
       let event = values
         .get(2)
@@ -252,7 +286,7 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
       let event = serde_json::from_value(event).map_err(|error| failure(raw, error.to_string()))?;
       Ok(RelayMessage::Event { id, event })
     }
-    "OK" => Ok(RelayMessage::Ok {
+    "OK" if values.len() == 4 => Ok(RelayMessage::Ok {
       event_id: string_at(1)?,
       accepted: values
         .get(2)
@@ -260,12 +294,16 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
         .ok_or_else(|| failure(raw, "OK field 2 is not a boolean"))?,
       message: string_at(3)?,
     }),
-    "EOSE" => Ok(RelayMessage::Eose { id: string_at(1)? }),
-    "CLOSED" => Ok(RelayMessage::Closed {
+    "EOSE" if values.len() == 2 => Ok(RelayMessage::Eose { id: string_at(1)? }),
+    "CLOSED" if values.len() == 3 => Ok(RelayMessage::Closed {
       id: string_at(1)?,
       message: string_at(2)?,
     }),
-    "NOTICE" => Ok(RelayMessage::Notice(string_at(1)?)),
+    "NOTICE" if values.len() == 2 => Ok(RelayMessage::Notice(string_at(1)?)),
+    "OK" | "EOSE" | "CLOSED" | "NOTICE" => Err(failure(
+      raw,
+      format!("{label} has an invalid number of fields"),
+    )),
     other => Err(failure(raw, format!("unsupported relay message {other}"))),
   }
 }
@@ -673,8 +711,8 @@ impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
   }
 }
 
-#[cfg(all(test, any()))]
-mod tests {
+#[cfg(any())]
+mod disabled_legacy_tests {
   use super::*;
   use crate::connection::{BackoffConfig, ConnectionConfig, SocketFrame};
   use crate::layered::{
@@ -1060,4 +1098,149 @@ mod tests {
 
   #[allow(dead_code)]
   fn _frame_type_is_not_in_req_union(_frame: SocketFrame) {}
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::streams::StreamError;
+  use crate::transport::connection::{ConnectionConfig, managed_socket};
+  use futures_util::{SinkExt, StreamExt};
+  use tokio::net::TcpListener;
+  use tokio_tungstenite::accept_async;
+  use tokio_tungstenite::tungstenite::Message;
+
+  fn event(id: &str) -> Event {
+    Event {
+      id: id.into(),
+      pubkey: "author".into(),
+      created_at: 1,
+      kind: 1,
+      tags: vec![],
+      content: "hello".into(),
+      sig: "signature".into(),
+    }
+  }
+
+  #[test]
+  fn fixed_shape_messages_reject_trailing_fields() {
+    for raw in [
+      r#"["EVENT","sub",{},"extra"]"#,
+      r#"["EOSE","sub","extra"]"#,
+      r#"["CLOSED","sub","reason","extra"]"#,
+      r#"["NOTICE","hello","extra"]"#,
+      r#"["OK","event",true,"saved","extra"]"#,
+    ] {
+      assert!(decode_relay_message(raw).is_err(), "accepted {raw}");
+    }
+  }
+
+  #[test]
+  fn managed_parent_values_preserve_lifecycle_and_delivery_loss() {
+    let opened = ManagedSocketEvent::Connection(ConnectionEvent::Opened { epoch: 7 });
+    assert_eq!(opened.open_epoch(), Some(7));
+    assert!(ManagedSocket::split_event(opened).is_err());
+
+    let lag = ManagedSocketEvent::Delivery(StreamError::Lagged { missed: 3 });
+    assert!(matches!(
+      ManagedSocket::split_event(lag),
+      Err(ManagedSocketEvent::Delivery(StreamError::Lagged {
+        missed: 3
+      }))
+    ));
+  }
+
+  #[tokio::test]
+  async fn managed_websocket_request_composes_end_to_end() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut websocket = accept_async(stream).await.unwrap();
+      let request = match websocket.next().await.unwrap().unwrap() {
+        Message::Text(text) => text.to_string(),
+        other => panic!("unexpected request: {other:?}"),
+      };
+      let value: Value = serde_json::from_str(&request).unwrap();
+      assert_eq!(value[0], "REQ");
+      let id = value[1].as_str().unwrap();
+      websocket
+        .send(Message::Text(json!(["EOSE", id]).to_string().into()))
+        .await
+        .unwrap();
+    });
+
+    let (socket, driver) =
+      managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
+    let relay = Relay::new(Nip01Codec::new(socket));
+    let mut request = relay.request(vec![Filter::default()]);
+    let driver = tokio::spawn(driver);
+    let mut opened = false;
+    let mut eose = false;
+    while let Some(item) = request.next().await {
+      match item {
+        ReqEvent::Opened { .. } => opened = true,
+        ReqEvent::Eose => eose = true,
+        ReqEvent::Completed => break,
+        _ => {}
+      }
+    }
+    assert!(opened && eose);
+    relay.shutdown();
+    driver.await.unwrap().unwrap();
+    server.await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn malformed_frame_does_not_stop_later_valid_reply() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut websocket = accept_async(stream).await.unwrap();
+      let request = websocket
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+      let value: Value = serde_json::from_str(request.as_ref()).unwrap();
+      let id = value[1].as_str().unwrap();
+      websocket
+        .send(Message::Text("not-json".into()))
+        .await
+        .unwrap();
+      websocket
+        .send(Message::Text(json!(["EOSE", id]).to_string().into()))
+        .await
+        .unwrap();
+    });
+    let (socket, driver) =
+      managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
+    let relay = Relay::new(Nip01Codec::new(socket));
+    let mut request = relay.request(vec![Filter::default()]);
+    let driver = tokio::spawn(driver);
+    let mut decode_error = false;
+    while let Some(item) = request.next().await {
+      match item {
+        ReqEvent::DecodeError(_) => decode_error = true,
+        ReqEvent::Completed => break,
+        _ => {}
+      }
+    }
+    assert!(decode_error);
+    relay.shutdown();
+    driver.await.unwrap().unwrap();
+    server.await.unwrap();
+  }
+
+  #[test]
+  fn event_id_routing_shape_is_distinct() {
+    let message =
+      decode_relay_message(&json!(["EVENT", "wanted", event("event-id")]).to_string()).unwrap();
+    assert!(matches!(message, RelayMessage::Event { id, .. } if id == "wanted"));
+    let ok = decode_relay_message(r#"["OK","event-id",true,"saved"]"#).unwrap();
+    assert!(matches!(ok, RelayMessage::Ok { event_id, .. } if event_id == "event-id"));
+  }
 }

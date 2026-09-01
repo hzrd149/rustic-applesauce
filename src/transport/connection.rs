@@ -4,7 +4,9 @@
 //! explicit [`SocketDriver`]. The driver owns the full-duplex transport but
 //! does not run until the caller spawns or awaits it.
 
-use crate::streams::{BoxStream, DriverError, Latest, Multicast, SendError};
+use crate::streams::{
+  BoxStream, DriverError, Duplex, Latest, Multicast, SendError, Sender, Source,
+};
 use futures_util::future::BoxFuture;
 use futures_util::{Future, Sink, SinkExt, Stream, StreamExt};
 use std::fmt;
@@ -154,6 +156,15 @@ pub enum ConnectionEvent {
   },
   /// Driver shutdown cancelled observation while the receiver was live.
   Cancelled,
+}
+
+/// Values exposed by the generic stream view of a managed connection.
+#[derive(Clone, Debug)]
+pub enum ManagedSocketEvent {
+  /// A lifecycle transition or received frame from the connection driver.
+  Connection(ConnectionEvent),
+  /// Bounded fan-out loss observed by this subscriber.
+  Delivery(StreamError),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -539,6 +550,56 @@ impl ManagedSocket {
   pub fn shutdown(&self) {
     self.shared.shutdown.store(true, Ordering::Release);
     self.shared.changed.notify_waiters();
+  }
+}
+
+impl Source for ManagedSocket {
+  type Event = ManagedSocketEvent;
+
+  fn events(&self) -> BoxStream<Self::Event> {
+    let socket = self.clone();
+    Box::pin(async_stream::stream! {
+      let mut events = socket.subscribe();
+      while let Some(event) = events.next().await {
+        yield match event {
+          Ok(event) => ManagedSocketEvent::Connection(event),
+          Err(error) => ManagedSocketEvent::Delivery(error),
+        };
+      }
+    })
+  }
+}
+
+impl Sender for ManagedSocket {
+  type Outbound = SocketFrame;
+
+  fn send(&self, frame: Self::Outbound) -> BoxFuture<'static, Result<(), SendError>> {
+    let socket = self.clone();
+    Box::pin(async move {
+      let lease = socket.lease();
+      let epoch = lease.wait_open().await.map_err(map_send_error)?;
+      lease.send(epoch, frame).await.map_err(map_send_error)
+    })
+  }
+
+  fn try_send(&self, frame: Self::Outbound) -> Result<(), SendError> {
+    ManagedSocket::try_send(self, frame).map_err(map_send_error)
+  }
+}
+
+impl Duplex for ManagedSocket {
+  fn shutdown(&self) {
+    ManagedSocket::shutdown(self);
+  }
+}
+
+fn map_send_error(error: LeaseSendError) -> SendError {
+  match error {
+    LeaseSendError::NotOpen => SendError::NotOpen,
+    LeaseSendError::Saturated => SendError::Failed("connection command queue is saturated".into()),
+    LeaseSendError::StaleEpoch { .. } => SendError::Stale,
+    LeaseSendError::DriverStopped => SendError::Stopped,
+    LeaseSendError::Write(error) => SendError::Failed(error.to_string()),
   }
 }
 
