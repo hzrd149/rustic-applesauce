@@ -764,6 +764,16 @@ impl<S: TypedRelaySocket> Relay<S> {
           RelayEvent::Parent(parent) => {
             let epoch = parent.open_epoch();
             let finished = parent.operation_finished(&id);
+            let disconnected = parent.disconnected();
+            let disconnected_epoch = parent.disconnected_epoch();
+            if finished
+              || (close.armed
+                && disconnected
+                && (!capabilities.connection_epochs || disconnected_epoch == opened_epoch))
+            {
+              close.armed = false;
+              opened_epoch = None;
+            }
             yield ReqEvent::Parent(parent);
             if capabilities.connection_epochs
               && let Some(expected_epoch) = epoch
@@ -791,6 +801,9 @@ impl<S: TypedRelaySocket> Relay<S> {
           RelayEvent::Message { message: RelayMessage::Eose { id: message_id }, epoch }
             if message_id == id
               && (!capabilities.connection_epochs || epoch == opened_epoch) => {
+            if mode == ReqMode::Request {
+              close.armed = false;
+            }
             yield ReqEvent::Eose;
             if mode == ReqMode::Request {
               yield ReqEvent::Completed;
@@ -800,6 +813,7 @@ impl<S: TypedRelaySocket> Relay<S> {
           RelayEvent::Message { message: RelayMessage::Closed { id: message_id, message }, epoch }
             if message_id == id
               && (!capabilities.connection_epochs || epoch == opened_epoch) => {
+            close.armed = false;
             yield ReqEvent::Closed(message);
             yield ReqEvent::Completed;
             break;
@@ -1067,6 +1081,109 @@ mod tests {
   struct AdmissionParent;
 
   impl ParentSignal for AdmissionParent {}
+
+  #[derive(Clone, Debug)]
+  enum CleanupLifecycleParent {
+    Disconnected(u64),
+    Finished,
+  }
+
+  impl ParentSignal for CleanupLifecycleParent {
+    fn disconnected(&self) -> bool {
+      matches!(self, Self::Disconnected(_))
+    }
+
+    fn disconnected_epoch(&self) -> Option<u64> {
+      match self {
+        Self::Disconnected(epoch) => Some(*epoch),
+        Self::Finished => None,
+      }
+    }
+
+    fn operation_finished(&self, _operation: &str) -> bool {
+      matches!(self, Self::Finished)
+    }
+  }
+
+  #[derive(Clone)]
+  struct LifecycleCleanupSocket {
+    events: Arc<Mutex<Option<mpsc::Receiver<RelayEvent<CleanupLifecycleParent>>>>>,
+    close_calls: Arc<AtomicUsize>,
+    shutdown_calls: Arc<AtomicUsize>,
+  }
+
+  impl TypedRelaySocket for LifecycleCleanupSocket {
+    type ParentEvent = CleanupLifecycleParent;
+
+    fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
+      self.relay_events_with_open_epoch().0
+    }
+
+    fn relay_events_with_open_epoch(
+      &self,
+    ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
+      let mut receiver = self.events.lock().unwrap().take().unwrap();
+      (
+        Box::pin(stream! {
+          while let Some(event) = receiver.recv().await {
+            yield event;
+          }
+        }),
+        Some(1),
+      )
+    }
+
+    fn send_req(
+      &self,
+      _id: String,
+      _filters: Vec<Filter>,
+      _mode: ReqMode,
+    ) -> BoxFuture<'static, Result<(), SendError>> {
+      Box::pin(async { panic!("epoch-aware backend used epoch-agnostic send") })
+    }
+
+    fn send_req_at_epoch(
+      &self,
+      expected_epoch: u64,
+      _id: String,
+      _filters: Vec<Filter>,
+      _mode: ReqMode,
+    ) -> BoxFuture<'static, Result<u64, SendError>> {
+      Box::pin(async move { Ok(expected_epoch) })
+    }
+
+    fn close_req(&self, _id: String) -> Result<(), SendError> {
+      self.close_calls.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    }
+
+    fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
+      Box::pin(async { Ok(()) })
+    }
+
+    fn capabilities(&self) -> RelayCapabilities {
+      RelayCapabilities::WIRE
+    }
+
+    fn shutdown(&self) {
+      self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
+    }
+  }
+
+  fn lifecycle_cleanup_socket() -> (
+    LifecycleCleanupSocket,
+    mpsc::Sender<RelayEvent<CleanupLifecycleParent>>,
+  ) {
+    let (events_tx, events_rx) = mpsc::channel(4);
+    (
+      LifecycleCleanupSocket {
+        events: Arc::new(Mutex::new(Some(events_rx))),
+        close_calls: Arc::new(AtomicUsize::new(0)),
+        shutdown_calls: Arc::new(AtomicUsize::new(0)),
+      },
+      events_tx,
+    )
+  }
 
   #[derive(Clone)]
   struct AdmissionCleanupSocket {
@@ -1821,6 +1938,65 @@ mod tests {
 
     assert_eq!(socket.close_calls.load(Ordering::Relaxed), 1);
     assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+  }
+
+  #[tokio::test]
+  async fn terminal_request_states_disarm_cleanup_before_they_are_yielded() {
+    let (socket, events) = lifecycle_cleanup_socket();
+    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    let id = match request.next().await {
+      Some(ReqEvent::Opened { id, .. }) => id,
+      other => panic!("expected opened request, got {other:?}"),
+    };
+    events
+      .send(RelayEvent::Message {
+        message: RelayMessage::Eose { id },
+        epoch: Some(1),
+      })
+      .await
+      .unwrap();
+    assert!(matches!(request.next().await, Some(ReqEvent::Eose)));
+    drop(request);
+    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+
+    let (socket, events) = lifecycle_cleanup_socket();
+    let mut request = Relay::new(socket.clone()).req(vec![Filter::default()]);
+    let id = match request.next().await {
+      Some(ReqEvent::Opened { id, .. }) => id,
+      other => panic!("expected opened request, got {other:?}"),
+    };
+    events
+      .send(RelayEvent::Message {
+        message: RelayMessage::Closed {
+          id,
+          message: "done".into(),
+        },
+        epoch: Some(1),
+      })
+      .await
+      .unwrap();
+    assert!(matches!(request.next().await, Some(ReqEvent::Closed(_))));
+    drop(request);
+    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+
+    for parent in [
+      CleanupLifecycleParent::Disconnected(1),
+      CleanupLifecycleParent::Finished,
+    ] {
+      let (socket, events) = lifecycle_cleanup_socket();
+      let mut request = Relay::new(socket.clone()).req(vec![Filter::default()]);
+      assert!(matches!(
+        request.next().await,
+        Some(ReqEvent::Opened { .. })
+      ));
+      events.send(RelayEvent::Parent(parent)).await.unwrap();
+      assert!(matches!(request.next().await, Some(ReqEvent::Parent(_))));
+      drop(request);
+      assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
+      assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+    }
   }
 
   #[tokio::test]
