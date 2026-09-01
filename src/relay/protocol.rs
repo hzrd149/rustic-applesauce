@@ -621,15 +621,13 @@ impl<S: TypedRelaySocket> Relay<S> {
           Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
         }
       }
-      if capabilities.connection_epochs {
-        if let Some(epoch) = current_epoch {
-          match socket.send_req(id.clone(), filters.clone(), mode).await {
-            Ok(()) => {
-              opened_epoch = Some(epoch);
-              yield ReqEvent::Opened { id: id.clone(), epoch: Some(epoch) };
-            }
-            Err(error) => yield ReqEvent::Error(error.to_string()),
+      if capabilities.connection_epochs && let Some(epoch) = current_epoch {
+        match socket.send_req(id.clone(), filters.clone(), mode).await {
+          Ok(()) => {
+            opened_epoch = Some(epoch);
+            yield ReqEvent::Opened { id: id.clone(), epoch: Some(epoch) };
           }
+          Err(error) => yield ReqEvent::Error(error.to_string()),
         }
       }
 
@@ -748,7 +746,12 @@ struct CloseReqOnDrop<S: TypedRelaySocket> {
 
 impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
   fn drop(&mut self) {
-    let _ = self.socket.close_req(self.id.clone());
+    if self.socket.close_req(self.id.clone()).is_err() {
+      // Drop cannot wait for capacity. If bounded cleanup cannot be queued,
+      // transfer ownership to the driver shutdown path so surviving observers
+      // receive its typed cancellation event and no stale REQ remains active.
+      self.socket.shutdown();
+    }
   }
 }
 
@@ -761,6 +764,67 @@ mod tests {
   use tokio::net::TcpListener;
   use tokio_tungstenite::accept_async;
   use tokio_tungstenite::tungstenite::Message;
+
+  #[derive(Clone, Debug)]
+  enum CleanupParent {
+    Cancelled,
+  }
+
+  impl ParentSignal for CleanupParent {}
+
+  #[derive(Clone)]
+  struct SaturatedCleanupSocket {
+    cancelled: tokio::sync::watch::Sender<bool>,
+  }
+
+  impl TypedRelaySocket for SaturatedCleanupSocket {
+    type ParentEvent = CleanupParent;
+
+    fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
+      let mut cancelled = self.cancelled.subscribe();
+      Box::pin(stream! {
+        if !*cancelled.borrow() && cancelled.changed().await.is_err() {
+          return;
+        }
+        if *cancelled.borrow() {
+          yield RelayEvent::Parent(CleanupParent::Cancelled);
+        }
+      })
+    }
+
+    fn send_req(
+      &self,
+      _id: String,
+      _filters: Vec<Filter>,
+      _mode: ReqMode,
+    ) -> BoxFuture<'static, Result<(), SendError>> {
+      Box::pin(async { Ok(()) })
+    }
+
+    fn close_req(&self, _id: String) -> Result<(), SendError> {
+      Err(SendError::Failed(
+        "connection command queue is saturated".into(),
+      ))
+    }
+
+    fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
+      Box::pin(async { Ok(()) })
+    }
+
+    fn capabilities(&self) -> RelayCapabilities {
+      RelayCapabilities {
+        connection_epochs: false,
+        eose: true,
+        closed_reason: true,
+        publish_ack: true,
+        multiple_filters: true,
+      }
+    }
+
+    fn shutdown(&self) {
+      self.cancelled.send_replace(true);
+    }
+  }
 
   fn event(id: &str) -> Event {
     Event {
@@ -1051,6 +1115,26 @@ mod tests {
     server.await.unwrap();
     relay.shutdown();
     driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn dropping_request_with_saturated_command_queue_is_observable() {
+    let (cancelled, _) = tokio::sync::watch::channel(false);
+    let socket = SaturatedCleanupSocket { cancelled };
+    let relay = Relay::new(socket.clone());
+    let mut observer = socket.relay_events();
+    let mut request = relay.req(vec![Filter::default()]);
+    assert!(matches!(
+      request.next().await,
+      Some(ReqEvent::Opened { epoch: None, .. })
+    ));
+
+    drop(request);
+
+    assert!(matches!(
+      observer.next().await,
+      Some(RelayEvent::Parent(CleanupParent::Cancelled))
+    ));
   }
 
   #[test]

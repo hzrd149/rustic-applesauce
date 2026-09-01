@@ -15,9 +15,7 @@ async fn main() {
       println!();
       println!("usage: cargo run -- relay-websocket [url] [--publish]");
       println!();
-      println!(
-        "  relay-websocket [url] [--publish]  WebSocket request (default: wss://nos.lol)"
-      );
+      println!("  relay-websocket [url] [--publish]  WebSocket request (default: wss://nos.lol)");
     }
   }
 
