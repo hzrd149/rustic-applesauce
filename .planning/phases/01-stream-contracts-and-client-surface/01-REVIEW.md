@@ -1,6 +1,6 @@
 ---
 phase: 01-stream-contracts-and-client-surface
-reviewed: 2026-09-01T21:32:08Z
+reviewed: 2026-09-01T21:43:29Z
 depth: standard
 files_reviewed: 16
 files_reviewed_list:
@@ -30,7 +30,7 @@ status: issues_found
 
 # Phase 01: Code Review Report
 
-**Reviewed:** 2026-09-01T21:32:08Z
+**Reviewed:** 2026-09-01T21:43:29Z
 **Depth:** standard
 **Files Reviewed:** 16
 **Status:** issues_found
@@ -65,6 +65,6 @@ The retained Phase 01 client surface was reviewed after Plan 01-17, with focused
 
 ---
 
-_Reviewed: 2026-09-01T21:32:08Z_
+_Reviewed: 2026-09-01T21:43:29Z_
 _Reviewer: the agent (gsd-code-reviewer)_
 _Depth: standard_
