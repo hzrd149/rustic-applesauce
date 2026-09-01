@@ -63,7 +63,7 @@ impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
 pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
   type ParentEvent: Clone + Send + ParentSignal + 'static;
 
-  fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent>;
+  fn split_event(event: Self::Event) -> Result<(SocketFrame, Option<u64>), Self::ParentEvent>;
 
   /// Atomically subscribes to parent events before sampling an open epoch.
   fn events_with_open_epoch(&self) -> (BoxStream<Self::Event>, Option<u64>) {
@@ -103,10 +103,10 @@ impl ParentSignal for ManagedSocketEvent {
 impl RawRelaySocket for ManagedSocket {
   type ParentEvent = ManagedSocketEvent;
 
-  fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent> {
+  fn split_event(event: Self::Event) -> Result<(SocketFrame, Option<u64>), Self::ParentEvent> {
     match event {
-      ManagedSocketEvent::Connection(ConnectionEvent::Frame { frame, .. }) => {
-        Ok(frame.as_ref().clone())
+      ManagedSocketEvent::Connection(ConnectionEvent::Frame { epoch, frame }) => {
+        Ok((frame.as_ref().clone(), Some(epoch)))
       }
       parent => Err(parent),
     }
@@ -360,7 +360,10 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
 #[derive(Clone, Debug)]
 /// A decoded relay message or a retained parent-layer value.
 pub enum RelayEvent<P> {
-  Message(RelayMessage),
+  Message {
+    message: RelayMessage,
+    epoch: Option<u64>,
+  },
   Parent(P),
   DecodeError(Nip01DecodeError),
 }
@@ -481,13 +484,13 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
     let (events, epoch) = self.inner.events_with_open_epoch();
     let events = Box::pin(events.map(|event| match S::split_event(event) {
-      Ok(SocketFrame::Text(raw)) => match decode_relay_message(&raw) {
-        Ok(message) => RelayEvent::Message(message),
+      Ok((SocketFrame::Text(raw), epoch)) => match decode_relay_message(&raw) {
+        Ok(message) => RelayEvent::Message { message, epoch },
         Err(error) => RelayEvent::DecodeError(error),
       },
-      Ok(SocketFrame::Binary(bytes)) => match String::from_utf8(bytes) {
+      Ok((SocketFrame::Binary(bytes), epoch)) => match String::from_utf8(bytes) {
         Ok(raw) => match decode_relay_message(&raw) {
-          Ok(message) => RelayEvent::Message(message),
+          Ok(message) => RelayEvent::Message { message, epoch },
           Err(error) => RelayEvent::DecodeError(error),
         },
         Err(error) => RelayEvent::DecodeError(Nip01DecodeError {
@@ -590,7 +593,7 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
   ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
     let (events, epoch) = self.inner().relay_events_with_open_epoch();
     let events = Box::pin(events.map(|event| match event {
-      RelayEvent::Message(message) => RelayEvent::Message(message),
+      RelayEvent::Message { message, epoch } => RelayEvent::Message { message, epoch },
       RelayEvent::Parent(parent) => RelayEvent::Parent(MultiplexParent::Inner(parent)),
       RelayEvent::DecodeError(error) => RelayEvent::DecodeError(error),
     }));
@@ -782,23 +785,27 @@ impl<S: TypedRelaySocket> Relay<S> {
             }
           }
           RelayEvent::DecodeError(error) => yield ReqEvent::DecodeError(error),
-          RelayEvent::Message(RelayMessage::Event { id: message_id, event }) if message_id == id => {
+          RelayEvent::Message { message: RelayMessage::Event { id: message_id, event }, .. } if message_id == id => {
             yield ReqEvent::Event(event);
           }
-          RelayEvent::Message(RelayMessage::Eose { id: message_id }) if message_id == id => {
+          RelayEvent::Message { message: RelayMessage::Eose { id: message_id }, epoch }
+            if message_id == id
+              && (!capabilities.connection_epochs || epoch == opened_epoch) => {
             yield ReqEvent::Eose;
             if mode == ReqMode::Request {
               yield ReqEvent::Completed;
               break;
             }
           }
-          RelayEvent::Message(RelayMessage::Closed { id: message_id, message }) if message_id == id => {
+          RelayEvent::Message { message: RelayMessage::Closed { id: message_id, message }, epoch }
+            if message_id == id
+              && (!capabilities.connection_epochs || epoch == opened_epoch) => {
             yield ReqEvent::Closed(message);
             yield ReqEvent::Completed;
             break;
           }
-          RelayEvent::Message(RelayMessage::Notice(message)) => yield ReqEvent::Notice(message),
-          RelayEvent::Message(_) => {}
+          RelayEvent::Message { message: RelayMessage::Notice(message), .. } => yield ReqEvent::Notice(message),
+          RelayEvent::Message { .. } => {}
         }
       }
     })
@@ -815,15 +822,20 @@ impl<S: TypedRelaySocket> Relay<S> {
       }
       let (mut events, current_epoch) = socket.relay_events_with_open_epoch();
       let mut sent_epoch = None;
+      let mut admitted = false;
       if !capabilities.connection_epochs {
         match socket.send_event(event.clone()).await {
-          Ok(()) => yield PublishEvent::Sent { event_id: event_id.clone() },
+          Ok(()) => {
+            admitted = true;
+            yield PublishEvent::Sent { event_id: event_id.clone() };
+          }
           Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
         }
       }
       if capabilities.connection_epochs && let Some(epoch) = current_epoch {
         match socket.send_event_at_epoch(epoch, event.clone()).await {
           Ok(carrying_epoch) => {
+            admitted = true;
             sent_epoch = Some(carrying_epoch);
             yield PublishEvent::Sent { event_id: event_id.clone() };
           }
@@ -845,6 +857,7 @@ impl<S: TypedRelaySocket> Relay<S> {
             {
               match socket.send_event_at_epoch(expected_epoch, event.clone()).await {
                 Ok(carrying_epoch) => {
+                  admitted = true;
                   sent_epoch = Some(carrying_epoch);
                   yield PublishEvent::Sent { event_id: event_id.clone() };
                 }
@@ -862,13 +875,18 @@ impl<S: TypedRelaySocket> Relay<S> {
             }
           }
           RelayEvent::DecodeError(error) => yield PublishEvent::DecodeError(error),
-          RelayEvent::Message(RelayMessage::Ok { event_id: incoming_id, accepted, message }) if incoming_id == event_id => {
+          RelayEvent::Message {
+            message: RelayMessage::Ok { event_id: incoming_id, accepted, message },
+            epoch,
+          } if incoming_id == event_id
+            && admitted
+            && (!capabilities.connection_epochs || epoch == sent_epoch) => {
             yield PublishEvent::Ok { accepted, message };
             yield PublishEvent::Completed;
             return;
           }
-          RelayEvent::Message(RelayMessage::Notice(message)) => yield PublishEvent::Notice(message),
-          RelayEvent::Message(_) => {}
+          RelayEvent::Message { message: RelayMessage::Notice(message), .. } => yield PublishEvent::Notice(message),
+          RelayEvent::Message { .. } => {}
         }
       }
     })
@@ -954,6 +972,7 @@ mod tests {
     sends: Arc<Mutex<Vec<u64>>>,
     event_sends: Arc<Mutex<Vec<u64>>>,
     stale_first_event: bool,
+    current_epoch: Option<u64>,
   }
 
   impl TypedRelaySocket for EpochRaceSocket {
@@ -973,7 +992,7 @@ mod tests {
             yield event;
           }
         }),
-        Some(1),
+        self.current_epoch,
       )
     }
 
@@ -1401,6 +1420,7 @@ mod tests {
       sends: sends.clone(),
       event_sends: Arc::new(Mutex::new(Vec::new())),
       stale_first_event: false,
+      current_epoch: Some(1),
     };
     let relay = Relay::new(socket);
     let request = relay.request(vec![Filter::default()]);
@@ -1441,6 +1461,7 @@ mod tests {
       sends: Arc::new(Mutex::new(Vec::new())),
       event_sends: event_sends.clone(),
       stale_first_event: true,
+      current_epoch: Some(1),
     };
     let publication = Relay::new(socket).publish(event("replacement"));
     let consumer = tokio::spawn(async move {
@@ -1474,11 +1495,14 @@ mod tests {
       .await
       .unwrap();
     events_tx
-      .send(RelayEvent::Message(RelayMessage::Ok {
-        event_id: "replacement".into(),
-        accepted: true,
-        message: "saved".into(),
-      }))
+      .send(RelayEvent::Message {
+        message: RelayMessage::Ok {
+          event_id: "replacement".into(),
+          accepted: true,
+          message: "saved".into(),
+        },
+        epoch: Some(2),
+      })
       .await
       .unwrap();
     admit.notify_one();
@@ -1500,6 +1524,7 @@ mod tests {
       sends: Arc::new(Mutex::new(Vec::new())),
       event_sends: event_sends.clone(),
       stale_first_event: false,
+      current_epoch: Some(1),
     };
     let mut publication = Relay::new(socket).publish(event("disconnect"));
     let next = tokio::spawn(async move {
@@ -1522,6 +1547,121 @@ mod tests {
 
     assert_eq!(next.await.unwrap(), 1);
     assert_eq!(*event_sends.lock().unwrap(), vec![1]);
+  }
+
+  #[tokio::test]
+  async fn publish_ignores_acknowledgement_from_an_old_epoch() {
+    let (events_tx, events_rx) = mpsc::channel(4);
+    let sampled = Arc::new(Notify::new());
+    let admit = Arc::new(Notify::new());
+    let socket = EpochRaceSocket {
+      events: Arc::new(Mutex::new(Some(events_rx))),
+      sampled: sampled.clone(),
+      admit: admit.clone(),
+      sends: Arc::new(Mutex::new(Vec::new())),
+      event_sends: Arc::new(Mutex::new(Vec::new())),
+      stale_first_event: false,
+      current_epoch: Some(1),
+    };
+    let mut publication = Relay::new(socket).publish(event("epoch-bound"));
+    let next = tokio::spawn(async move {
+      let mut accepted = 0;
+      while let Some(item) = publication.next().await {
+        if matches!(item, PublishEvent::Ok { accepted: true, .. }) {
+          accepted += 1;
+        }
+        if matches!(item, PublishEvent::Completed) {
+          break;
+        }
+      }
+      accepted
+    });
+
+    sampled.notified().await;
+    admit.notify_one();
+    events_tx
+      .send(RelayEvent::Message {
+        message: RelayMessage::Ok {
+          event_id: "epoch-bound".into(),
+          accepted: true,
+          message: "old".into(),
+        },
+        epoch: Some(0),
+      })
+      .await
+      .unwrap();
+    events_tx
+      .send(RelayEvent::Message {
+        message: RelayMessage::Ok {
+          event_id: "epoch-bound".into(),
+          accepted: true,
+          message: "current".into(),
+        },
+        epoch: Some(1),
+      })
+      .await
+      .unwrap();
+
+    assert_eq!(next.await.unwrap(), 1);
+  }
+
+  #[tokio::test]
+  async fn publish_ignores_same_id_acknowledgement_before_admission() {
+    let (events_tx, events_rx) = mpsc::channel(4);
+    let sampled = Arc::new(Notify::new());
+    let admit = Arc::new(Notify::new());
+    let event_sends = Arc::new(Mutex::new(Vec::new()));
+    let socket = EpochRaceSocket {
+      events: Arc::new(Mutex::new(Some(events_rx))),
+      sampled,
+      admit,
+      sends: Arc::new(Mutex::new(Vec::new())),
+      event_sends: event_sends.clone(),
+      stale_first_event: false,
+      current_epoch: None,
+    };
+    let mut publication = Relay::new(socket).publish(event("not-yet-sent"));
+
+    events_tx
+      .send(RelayEvent::Message {
+        message: RelayMessage::Ok {
+          event_id: "not-yet-sent".into(),
+          accepted: true,
+          message: "unrelated".into(),
+        },
+        epoch: Some(2),
+      })
+      .await
+      .unwrap();
+    events_tx
+      .send(RelayEvent::Parent(EpochParent::Opened(2)))
+      .await
+      .unwrap();
+
+    assert!(matches!(
+      publication.next().await,
+      Some(PublishEvent::Parent(EpochParent::Opened(2)))
+    ));
+    assert!(matches!(
+      publication.next().await,
+      Some(PublishEvent::Sent { .. })
+    ));
+    events_tx
+      .send(RelayEvent::Message {
+        message: RelayMessage::Ok {
+          event_id: "not-yet-sent".into(),
+          accepted: true,
+          message: "current".into(),
+        },
+        epoch: Some(2),
+      })
+      .await
+      .unwrap();
+    assert!(matches!(
+      publication.next().await,
+      Some(PublishEvent::Ok { accepted: true, .. })
+    ));
+    assert_eq!(*event_sends.lock().unwrap(), vec![2]);
   }
 
   #[tokio::test]
