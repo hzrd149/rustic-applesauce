@@ -490,15 +490,23 @@ fn encode_and_send<S: Duplex<Outbound = SocketFrame>>(
   })
 }
 
-impl<S: TypedRelaySocket + Duplex> TypedRelaySocket for Multiplex<S> {
+impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
   type ParentEvent = MultiplexParent<S::ParentEvent>;
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-    Box::pin(self.inner().relay_events().map(|event| match event {
+    self.relay_events_with_open_epoch().0
+  }
+
+  fn relay_events_with_open_epoch(
+    &self,
+  ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
+    let (events, epoch) = self.inner().relay_events_with_open_epoch();
+    let events = Box::pin(events.map(|event| match event {
       RelayEvent::Message(message) => RelayEvent::Message(message),
       RelayEvent::Parent(parent) => RelayEvent::Parent(MultiplexParent::Inner(parent)),
       RelayEvent::DecodeError(error) => RelayEvent::DecodeError(error),
-    }))
+    }));
+    (events, epoch)
   }
 
   fn send_req(
