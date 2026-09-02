@@ -1,12 +1,15 @@
 //! Cold, finite WebSocket session specifications.
 
 use crate::streams::BoxStream;
+use futures_util::SinkExt;
 use futures_util::StreamExt;
 use std::fmt;
 use std::sync::Arc;
-use tokio_tungstenite::connect_async;
+use std::time::Duration;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig as TungsteniteConfig;
 
 /// Application data emitted by one cold WebSocket session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +29,13 @@ pub enum WebSocketError {
   Connect(String),
   /// The established session failed.
   Transport(String),
+  /// The peer ended the session without a normal close handshake.
+  RemoteClose {
+    /// Received RFC 6455 close code, when the peer supplied one.
+    code: Option<u16>,
+    /// Peer reason or a factual description of the missing close frame.
+    reason: String,
+  },
 }
 
 impl fmt::Display for WebSocketError {
@@ -34,11 +44,87 @@ impl fmt::Display for WebSocketError {
       Self::InvalidEndpoint(error) => write!(f, "invalid WebSocket endpoint: {error}"),
       Self::Connect(error) => write!(f, "WebSocket connection failed: {error}"),
       Self::Transport(error) => write!(f, "WebSocket transport failed: {error}"),
+      Self::RemoteClose { code, reason } => {
+        write!(f, "WebSocket closed abnormally ({code:?}): {reason}")
+      }
     }
   }
 }
 
 impl std::error::Error for WebSocketError {}
+
+/// Validated resource and shutdown bounds for a WebSocket session.
+#[derive(Clone, Debug)]
+pub struct WebSocketConfig {
+  /// Maximum complete application message size.
+  pub max_message_size: usize,
+  /// Maximum individual frame size.
+  pub max_frame_size: usize,
+  /// Bytes buffered before tungstenite starts writing.
+  pub write_buffer_size: usize,
+  /// Maximum queued write bytes.
+  pub max_write_buffer_size: usize,
+  /// Maximum time allowed for a peer close response during local teardown.
+  pub close_timeout: Duration,
+}
+
+impl Default for WebSocketConfig {
+  fn default() -> Self {
+    Self {
+      max_message_size: 16 * 1024 * 1024,
+      max_frame_size: 4 * 1024 * 1024,
+      write_buffer_size: 128 * 1024,
+      max_write_buffer_size: 1024 * 1024,
+      close_timeout: Duration::from_secs(5),
+    }
+  }
+}
+
+impl WebSocketConfig {
+  /// Rejects zero and internally inconsistent resource limits.
+  pub fn validate(&self) -> Result<(), WebSocketError> {
+    if self.max_message_size == 0
+      || self.max_frame_size == 0
+      || self.write_buffer_size == 0
+      || self.max_write_buffer_size < self.write_buffer_size
+      || self.close_timeout.is_zero()
+    {
+      return Err(WebSocketError::InvalidEndpoint(
+        "WebSocket sizes and close timeout must be non-zero and write bounds ordered".into(),
+      ));
+    }
+    Ok(())
+  }
+
+  fn tungstenite(&self) -> TungsteniteConfig {
+    TungsteniteConfig::default()
+      .max_message_size(Some(self.max_message_size))
+      .max_frame_size(Some(self.max_frame_size))
+      .write_buffer_size(self.write_buffer_size)
+      .max_write_buffer_size(self.max_write_buffer_size)
+  }
+}
+
+/// Normal terminal outcome from a remote WebSocket close frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebSocketClose {
+  /// RFC 6455 normal closure (1000).
+  Normal,
+}
+
+fn classify_close(close: Option<(u16, &str)>) -> Result<WebSocketClose, WebSocketError> {
+  match close {
+    Some((1000, _)) => Ok(WebSocketClose::Normal),
+    Some((code, reason)) => Err(WebSocketError::RemoteClose {
+      code: Some(code),
+      reason: reason.to_owned(),
+    }),
+    None => Err(WebSocketError::RemoteClose {
+      code: None,
+      reason: "transport ended before a normal close frame".into(),
+    }),
+  }
+}
 
 #[derive(Clone)]
 enum Connector {
@@ -52,15 +138,29 @@ enum Connector {
 pub struct ColdWebSocket {
   endpoint: Arc<str>,
   connector: Connector,
+  config: WebSocketConfig,
 }
 
 impl ColdWebSocket {
   /// Validates a WebSocket endpoint without opening a connection.
   pub fn new(endpoint: impl Into<Arc<str>>) -> Result<Self, WebSocketError> {
-    Self::build(endpoint.into(), Connector::Native)
+    Self::with_config(endpoint, WebSocketConfig::default())
   }
 
-  fn build(endpoint: Arc<str>, connector: Connector) -> Result<Self, WebSocketError> {
+  /// Builds an inert session specification with validated protocol bounds.
+  pub fn with_config(
+    endpoint: impl Into<Arc<str>>,
+    config: WebSocketConfig,
+  ) -> Result<Self, WebSocketError> {
+    config.validate()?;
+    Self::build(endpoint.into(), Connector::Native, config)
+  }
+
+  fn build(
+    endpoint: Arc<str>,
+    connector: Connector,
+    config: WebSocketConfig,
+  ) -> Result<Self, WebSocketError> {
     let request = endpoint
       .as_ref()
       .into_client_request()
@@ -69,6 +169,7 @@ impl ColdWebSocket {
       Some("ws" | "wss") => Ok(Self {
         endpoint,
         connector,
+        config,
       }),
       _ => Err(WebSocketError::InvalidEndpoint(
         "endpoint scheme must be ws or wss".into(),
@@ -80,6 +181,7 @@ impl ColdWebSocket {
   pub fn session(&self) -> BoxStream<Result<WebSocketFrame, WebSocketError>> {
     let endpoint = Arc::clone(&self.endpoint);
     let connector = self.connector.clone();
+    let config = self.config.clone();
     Box::pin(async_stream::stream! {
       #[cfg(test)]
       if let Connector::Counter(calls) = &connector {
@@ -88,7 +190,8 @@ impl ColdWebSocket {
         std::future::pending::<()>().await;
       }
       if matches!(connector, Connector::Native) {
-        let (mut socket, _) = match connect_async(endpoint.as_ref()).await {
+        let request = endpoint.as_ref().into_client_request().expect("endpoint was validated");
+        let (mut socket, _) = match connect_async_with_config(request, Some(config.tungstenite()), false).await {
           Ok(value) => value,
           Err(error) => {
             yield Err(WebSocketError::Connect(error.to_string()));
@@ -99,14 +202,25 @@ impl ColdWebSocket {
           match message {
             Ok(Message::Text(text)) => yield Ok(WebSocketFrame::Text(text.to_string())),
             Ok(Message::Binary(bytes)) => yield Ok(WebSocketFrame::Binary(bytes.to_vec())),
-            Ok(Message::Close(_)) => return,
-            Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
+            Ok(Message::Close(frame)) => {
+              let result = classify_close(frame.as_ref().map(|frame| (u16::from(frame.code), frame.reason.as_ref())));
+              if let Err(error) = result { yield Err(error); }
+              return;
+            }
+            Ok(Message::Ping(_) | Message::Pong(_)) => {
+              if let Err(error) = socket.flush().await {
+                yield Err(WebSocketError::Transport(error.to_string()));
+                return;
+              }
+            }
+            Ok(Message::Frame(_)) => {}
             Err(error) => {
               yield Err(WebSocketError::Transport(error.to_string()));
               return;
             }
           }
         }
+        yield Err(classify_close(None).unwrap_err());
       }
     })
   }
@@ -116,7 +230,11 @@ impl ColdWebSocket {
     endpoint: impl Into<Arc<str>>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
   ) -> Result<Self, WebSocketError> {
-    Self::build(endpoint.into(), Connector::Counter(calls))
+    Self::build(
+      endpoint.into(),
+      Connector::Counter(calls),
+      WebSocketConfig::default(),
+    )
   }
 }
 
@@ -153,7 +271,10 @@ mod tests {
 
   #[test]
   fn only_normal_close_completes_without_error() {
-    assert_eq!(classify_close(Some((1000, "done"))), Ok(WebSocketClose::Normal));
+    assert_eq!(
+      classify_close(Some((1000, "done"))),
+      Ok(WebSocketClose::Normal)
+    );
     for code in [1001, 1002, 1003, 1007, 1008, 1009, 1011, 1006] {
       assert!(matches!(
         classify_close(Some((code, "peer reason"))),
