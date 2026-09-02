@@ -32,6 +32,12 @@ pub struct ShareConfig {
   reset_on_ref_count_zero: ResetPolicy,
 }
 
+impl Default for ShareConfig {
+  fn default() -> Self {
+    Self::new(64)
+  }
+}
+
 impl ShareConfig {
   /// Creates a bounded share configuration with immediate terminal resets and
   /// the transport-facing default 60-second zero-demand keep-alive.
@@ -357,8 +363,9 @@ where
           task.abort();
         }
         let owned = Arc::clone(inner);
+        let deadline = tokio::time::Instant::now() + delay;
         let task = tokio::spawn(async move {
-          tokio::time::sleep(delay).await;
+          tokio::time::sleep_until(deadline).await;
           Self::reset(&owned, id, Some(token));
         });
         let mut state = inner.state.lock().expect("share state poisoned");
