@@ -1300,6 +1300,23 @@ mod tests {
     task.await.unwrap().unwrap();
   }
 
+  #[tokio::test]
+  async fn pending_handshake_shutdown_releases_resources_without_late_effects() {
+    let connector = Arc::new(PendingConnector { attempts: AtomicUsize::new(0) });
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+    let task = tokio::spawn(driver);
+    let lease = socket.lease();
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Connecting { .. })).await;
+    let mut backoff = socket.backoff_state();
+    assert!(matches!(backoff.next().await, Some(BackoffState::Ready)));
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+    drop(lease);
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+    assert!(matches!(socket.current_state(), ConnectionState::Stopped));
+  }
+
   #[test]
   fn connection_config_rejects_each_invalid_field() {
     let mut invalid = config();
