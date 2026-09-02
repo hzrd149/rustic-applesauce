@@ -1140,6 +1140,48 @@ mod tests {
     }
   }
 
+  #[tokio::test(start_paused = true)]
+  async fn cooldown_wait_is_cancelled_when_all_demand_drops() {
+    let gate = ConstructionBackoff::new(BackoffConfig::default(), Duration::from_secs(60));
+    gate.record_failure(ConnectionFailure::Setup);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let waiter = {
+      let gate = gate.clone();
+      let calls = calls.clone();
+      tokio::spawn(async move {
+        gate.wait().await;
+        calls.fetch_add(1, Ordering::SeqCst);
+      })
+    };
+    tokio::task::yield_now().await;
+    waiter.abort();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gate.failed_attempts(), 1);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn stable_session_resets_bounded_backoff() {
+    let gate = ConstructionBackoff::new(
+      BackoffConfig {
+        initial_delay: Duration::from_secs(1),
+        multiplier: 2.0,
+        max_delay: Duration::from_secs(3),
+      },
+      Duration::from_secs(60),
+    );
+    gate.record_failure(ConnectionFailure::Transport);
+    gate.record_failure(ConnectionFailure::AbnormalClose);
+    assert_eq!(gate.remaining_cooldown(), Duration::from_secs(2));
+    gate.record_open();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    gate.refresh_stability();
+    assert_eq!(gate.failed_attempts(), 2);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    gate.refresh_stability();
+    assert_eq!(gate.failed_attempts(), 0);
+  }
+
   #[test]
   fn connection_config_rejects_each_invalid_field() {
     let mut invalid = config();
