@@ -96,7 +96,7 @@ impl WebSocketConfig {
     Ok(())
   }
 
-  fn tungstenite(&self) -> TungsteniteConfig {
+  pub(crate) fn tungstenite(&self) -> TungsteniteConfig {
     TungsteniteConfig::default()
       .max_message_size(Some(self.max_message_size))
       .max_frame_size(Some(self.max_frame_size))
