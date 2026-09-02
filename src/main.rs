@@ -2,6 +2,12 @@ mod demos;
 
 #[tokio::main]
 async fn main() {
+  // tokio-tungstenite enables rustls without a crypto provider feature, so the
+  // process-level default must be installed before any TLS handshake happens.
+  rustls::crypto::ring::default_provider()
+    .install_default()
+    .expect("install rustls ring crypto provider");
+
   let mut args = std::env::args().skip(1);
   let demo = args.next().unwrap_or_default();
   let options: Vec<String> = args.collect();
