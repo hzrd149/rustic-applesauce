@@ -1437,6 +1437,38 @@ mod tests {
     }
   }
 
+  #[tokio::test(start_paused = true)]
+  async fn public_managed_path_uses_validated_bounded_cold_share() {
+    let (transport, _peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let (socket, driver) = managed_socket_with_connector(
+      "wss://example.test",
+      ConnectionConfig::default(),
+      connector.clone(),
+    )
+    .unwrap();
+    let task = tokio::spawn(driver);
+
+    yield_driver().await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 0);
+    let demand = socket.lease();
+    demand.wait_open().await.unwrap();
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+    drop(demand);
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert!(socket.current_state().is_open() || matches!(socket.current_state(), ConnectionState::KeepingAlive { .. }));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    yield_driver().await;
+    assert!(matches!(socket.current_state(), ConnectionState::Dormant));
+
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+
+    let rejected = FakeConnector::new(Vec::new());
+    assert!(managed_socket_with_connector("https://example.test", config(), rejected.clone()).is_err());
+    assert_eq!(rejected.attempts.load(Ordering::SeqCst), 0);
+  }
+
   async fn wait_for_state(
     socket: &ManagedSocket,
     predicate: impl Fn(&ConnectionState) -> bool,
