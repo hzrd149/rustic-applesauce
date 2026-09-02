@@ -9,7 +9,7 @@ pub async fn print_request<P: Debug>(mut events: BoxStream<ReqEvent<P>>) -> Opti
   while let Some(item) = events.next().await {
     match item {
       ReqEvent::Parent(parent) => println!("[parent] {parent:?}"),
-      ReqEvent::Opened { id, epoch } => println!("[req] opened id={id} epoch={epoch:?}"),
+      ReqEvent::Opened { id } => println!("[req] opened id={id}"),
       ReqEvent::Event(event) => {
         println!(
           "[req] event kind={} id={} content={:?}",

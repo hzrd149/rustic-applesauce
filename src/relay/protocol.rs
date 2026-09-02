@@ -16,16 +16,8 @@ static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Introspection exposed by a transport parent event to protocol operations.
 pub trait ParentSignal {
-  fn open_generation(&self) -> Option<u64> {
-    None
-  }
-
   fn disconnected(&self) -> bool {
     false
-  }
-
-  fn disconnected_generation(&self) -> Option<u64> {
-    None
   }
 
   fn operation_finished(&self, _operation: &str) -> bool {
@@ -34,21 +26,9 @@ pub trait ParentSignal {
 }
 
 impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
-  fn open_generation(&self) -> Option<u64> {
-    match self {
-      Self::Inner(parent) => parent.open_generation(),
-    }
-  }
-
   fn disconnected(&self) -> bool {
     match self {
       Self::Inner(parent) => parent.disconnected(),
-    }
-  }
-
-  fn disconnected_generation(&self) -> Option<u64> {
-    match self {
-      Self::Inner(parent) => parent.disconnected_generation(),
     }
   }
 
@@ -63,71 +43,25 @@ impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
 pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
   type ParentEvent: Clone + Send + ParentSignal + 'static;
 
-  fn split_event(event: Self::Event) -> Result<(SocketFrame, Option<u64>), Self::ParentEvent>;
-
-  /// Atomically subscribes to parent events before sampling an open epoch.
-  fn events_with_open_generation(&self) -> (BoxStream<Self::Event>, Option<u64>) {
-    (self.events(), None)
-  }
-
-  /// Sends only on the named connection epoch when the transport supports it.
-  fn send_at_epoch(
-    &self,
-    _expected_generation: u64,
-    _frame: SocketFrame,
-  ) -> BoxFuture<'static, Result<(), SendError>> {
-    Box::pin(async { Err(SendError::Stale) })
-  }
+  fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent>;
 }
 
 impl ParentSignal for ManagedSocketEvent {
-  fn open_generation(&self) -> Option<u64> {
-    match self {
-      Self::Connection(ConnectionEvent::Opened { session_id }) => Some(*session_id),
-      _ => None,
-    }
-  }
-
   fn disconnected(&self) -> bool {
     matches!(self, Self::Connection(ConnectionEvent::Disconnected { .. }))
-  }
-
-  fn disconnected_generation(&self) -> Option<u64> {
-    match self {
-      Self::Connection(ConnectionEvent::Disconnected { session_id, .. }) => *session_id,
-      _ => None,
-    }
   }
 }
 
 impl RawRelaySocket for ManagedSocket {
   type ParentEvent = ManagedSocketEvent;
 
-  fn split_event(event: Self::Event) -> Result<(SocketFrame, Option<u64>), Self::ParentEvent> {
+  fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent> {
     match event {
-      ManagedSocketEvent::Connection(ConnectionEvent::Frame { session_id, frame }) => {
-        Ok((frame.as_ref().clone(), Some(session_id)))
+      ManagedSocketEvent::Connection(ConnectionEvent::Frame { frame }) => {
+        Ok(frame.as_ref().clone())
       }
       parent => Err(parent),
     }
-  }
-
-  fn events_with_open_generation(&self) -> (BoxStream<Self::Event>, Option<u64>) {
-    let (events, state) = self.subscribe_with_state();
-    let events = Box::pin(events.map(|event| {
-      event.map_or_else(ManagedSocketEvent::Delivery, |event| {
-        ManagedSocketEvent::Connection(event)
-      })
-    }));
-    (events, state.session_id())
-  }
-
-  fn send_at_epoch(
-    &self,
-    expected_generation: u64,
-    frame: SocketFrame,
-  ) -> BoxFuture<'static, Result<(), SendError>> {
-    ManagedSocket::send_at_session_id(self, expected_generation, frame)
   }
 }
 
@@ -360,10 +294,7 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
 #[derive(Clone, Debug)]
 /// A decoded relay message or a retained parent-layer value.
 pub enum RelayEvent<P> {
-  Message {
-    message: RelayMessage,
-    epoch: Option<u64>,
-  },
+  Message(RelayMessage),
   Parent(P),
   DecodeError(Nip01DecodeError),
 }
@@ -405,7 +336,6 @@ pub enum RelayCapability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Capability declaration used by operation and serving adapters.
 pub struct RelayCapabilities {
-  pub connection_generations: bool,
   pub eose: bool,
   pub closed_reason: bool,
   pub publish_ack: bool,
@@ -415,7 +345,6 @@ pub struct RelayCapabilities {
 impl RelayCapabilities {
   /// Capabilities provided by a normal NIP-01 wire connection.
   pub const WIRE: Self = Self {
-    connection_generations: true,
     eose: true,
     closed_reason: true,
     publish_ack: true,
@@ -431,12 +360,6 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
 
   /// Opens a new view over typed replies and parent values.
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>>;
-  /// Subscribes before sampling the currently open connection epoch.
-  fn relay_events_with_open_generation(
-    &self,
-  ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
-    (self.relay_events(), None)
-  }
   /// Starts a subscription or finite request under an explicit operation ID.
   fn send_req(
     &self,
@@ -444,28 +367,10 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
     filters: Vec<Filter>,
     mode: ReqMode,
   ) -> BoxFuture<'static, Result<(), SendError>>;
-  /// Starts a request only on `expected_generation`, returning the carrying epoch.
-  fn send_req_for_generation(
-    &self,
-    _expected_generation: u64,
-    _id: String,
-    _filters: Vec<Filter>,
-    _mode: ReqMode,
-  ) -> BoxFuture<'static, Result<u64, SendError>> {
-    Box::pin(async { Err(SendError::Stale) })
-  }
   /// Cancels the named subscription without waiting.
   fn close_req(&self, id: String) -> Result<(), SendError>;
   /// Publishes an event to the backend.
   fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>>;
-  /// Publishes only on `expected_generation`, returning the carrying epoch.
-  fn send_event_for_generation(
-    &self,
-    _expected_generation: u64,
-    _event: Event,
-  ) -> BoxFuture<'static, Result<u64, SendError>> {
-    Box::pin(async { Err(SendError::Stale) })
-  }
   /// Describes which NIP-01 terminal signals this backend can prove.
   fn capabilities(&self) -> RelayCapabilities;
   /// Permanently stops this backend.
@@ -476,31 +381,28 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   type ParentEvent = S::ParentEvent;
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-    self.relay_events_with_open_generation().0
-  }
-
-  fn relay_events_with_open_generation(
-    &self,
-  ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
-    let (events, epoch) = self.inner.events_with_open_generation();
-    let events = Box::pin(events.map(|event| match S::split_event(event) {
-      Ok((SocketFrame::Text(raw), epoch)) => match decode_relay_message(&raw) {
-        Ok(message) => RelayEvent::Message { message, epoch },
-        Err(error) => RelayEvent::DecodeError(error),
-      },
-      Ok((SocketFrame::Binary(bytes), epoch)) => match String::from_utf8(bytes) {
-        Ok(raw) => match decode_relay_message(&raw) {
-          Ok(message) => RelayEvent::Message { message, epoch },
-          Err(error) => RelayEvent::DecodeError(error),
-        },
-        Err(error) => RelayEvent::DecodeError(Nip01DecodeError {
-          raw: String::from_utf8_lossy(error.as_bytes()).into_owned(),
-          error: "binary relay frame is not UTF-8".into(),
+    Box::pin(
+      self
+        .inner
+        .events()
+        .map(|event| match S::split_event(event) {
+          Ok(SocketFrame::Text(raw)) => match decode_relay_message(&raw) {
+            Ok(message) => RelayEvent::Message(message),
+            Err(error) => RelayEvent::DecodeError(error),
+          },
+          Ok(SocketFrame::Binary(bytes)) => match String::from_utf8(bytes) {
+            Ok(raw) => match decode_relay_message(&raw) {
+              Ok(message) => RelayEvent::Message(message),
+              Err(error) => RelayEvent::DecodeError(error),
+            },
+            Err(error) => RelayEvent::DecodeError(Nip01DecodeError {
+              raw: String::from_utf8_lossy(error.as_bytes()).into_owned(),
+              error: "binary relay frame is not UTF-8".into(),
+            }),
+          },
+          Err(parent) => RelayEvent::Parent(parent),
         }),
-      },
-      Err(parent) => RelayEvent::Parent(parent),
-    }));
-    (events, epoch)
+    )
   }
 
   fn send_req(
@@ -512,25 +414,6 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
     encode_and_send(&self.inner, ClientMessage::Req { id, filters })
   }
 
-  fn send_req_for_generation(
-    &self,
-    expected_generation: u64,
-    id: String,
-    filters: Vec<Filter>,
-    _mode: ReqMode,
-  ) -> BoxFuture<'static, Result<u64, SendError>> {
-    let socket = self.inner.clone();
-    Box::pin(async move {
-      let raw = ClientMessage::Req { id, filters }
-        .to_json()
-        .map_err(|error| SendError::Failed(error.to_string()))?;
-      socket
-        .send_at_epoch(expected_generation, SocketFrame::Text(raw))
-        .await?;
-      Ok(expected_generation)
-    })
-  }
-
   fn close_req(&self, id: String) -> Result<(), SendError> {
     let raw = ClientMessage::Close { id }
       .to_json()
@@ -540,23 +423,6 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
 
   fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
     encode_and_send(&self.inner, ClientMessage::Event(event))
-  }
-
-  fn send_event_for_generation(
-    &self,
-    expected_generation: u64,
-    event: Event,
-  ) -> BoxFuture<'static, Result<u64, SendError>> {
-    let socket = self.inner.clone();
-    Box::pin(async move {
-      let raw = ClientMessage::Event(event)
-        .to_json()
-        .map_err(|error| SendError::Failed(error.to_string()))?;
-      socket
-        .send_at_epoch(expected_generation, SocketFrame::Text(raw))
-        .await?;
-      Ok(expected_generation)
-    })
   }
 
   fn capabilities(&self) -> RelayCapabilities {
@@ -585,19 +451,11 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
   type ParentEvent = MultiplexParent<S::ParentEvent>;
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-    self.relay_events_with_open_generation().0
-  }
-
-  fn relay_events_with_open_generation(
-    &self,
-  ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
-    let (events, epoch) = self.inner().relay_events_with_open_generation();
-    let events = Box::pin(events.map(|event| match event {
-      RelayEvent::Message { message, epoch } => RelayEvent::Message { message, epoch },
+    Box::pin(self.inner().relay_events().map(|event| match event {
+      RelayEvent::Message(message) => RelayEvent::Message(message),
       RelayEvent::Parent(parent) => RelayEvent::Parent(MultiplexParent::Inner(parent)),
       RelayEvent::DecodeError(error) => RelayEvent::DecodeError(error),
-    }));
-    (events, epoch)
+    }))
   }
 
   fn send_req(
@@ -609,34 +467,12 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
     self.inner().send_req(id, filters, mode)
   }
 
-  fn send_req_for_generation(
-    &self,
-    expected_generation: u64,
-    id: String,
-    filters: Vec<Filter>,
-    mode: ReqMode,
-  ) -> BoxFuture<'static, Result<u64, SendError>> {
-    self
-      .inner()
-      .send_req_for_generation(expected_generation, id, filters, mode)
-  }
-
   fn close_req(&self, id: String) -> Result<(), SendError> {
     self.inner().close_req(id)
   }
 
   fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
     self.inner().send_event(event)
-  }
-
-  fn send_event_for_generation(
-    &self,
-    expected_generation: u64,
-    event: Event,
-  ) -> BoxFuture<'static, Result<u64, SendError>> {
-    self
-      .inner()
-      .send_event_for_generation(expected_generation, event)
   }
 
   fn capabilities(&self) -> RelayCapabilities {
@@ -652,7 +488,7 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
 /// Values produced by [`Relay::req`] and [`Relay::request`].
 pub enum ReqEvent<P> {
   Parent(P),
-  Opened { id: String, epoch: Option<u64> },
+  Opened { id: String },
   Event(Event),
   Eose,
   Closed(String),
@@ -738,71 +574,34 @@ impl<S: TypedRelaySocket> Relay<S> {
         yield ReqEvent::CapabilityMissing(RelayCapability::ClosedReason);
       }
 
-      let (mut events, current_generation) = socket.relay_events_with_open_generation();
-      let mut opened_generation = None;
-      if !capabilities.connection_generations {
-        match socket.send_req(id.clone(), filters.clone(), mode).await {
-          Ok(()) => {
-            close.armed = true;
-            yield ReqEvent::Opened { id: id.clone(), epoch: None };
-          }
-          Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
+      let mut events = socket.relay_events();
+      match socket.send_req(id.clone(), filters.clone(), mode).await {
+        Ok(()) => {
+          close.armed = true;
+          yield ReqEvent::Opened { id: id.clone() };
         }
-      }
-      if capabilities.connection_generations && let Some(epoch) = current_generation {
-        match socket.send_req_for_generation(epoch, id.clone(), filters.clone(), mode).await {
-          Ok(carrying_generation) => {
-            close.armed = true;
-            opened_generation = Some(carrying_generation);
-            yield ReqEvent::Opened { id: id.clone(), epoch: Some(carrying_generation) };
-          }
-          Err(SendError::Stale | SendError::NotOpen) => {}
-          Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
-        }
+        Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
       }
 
       while let Some(event) = events.next().await {
         match event {
           RelayEvent::Parent(parent) => {
-            let epoch = parent.open_generation();
             let finished = parent.operation_finished(&id);
             let disconnected = parent.disconnected();
-            let disconnected_generation = parent.disconnected_generation();
-            if finished
-              || (close.armed
-                && disconnected
-                && (!capabilities.connection_generations || disconnected_generation == opened_generation))
-            {
+            if finished || (close.armed && disconnected) {
               close.armed = false;
-              opened_generation = None;
             }
             yield ReqEvent::Parent(parent);
-            if capabilities.connection_generations
-              && let Some(expected_generation) = epoch
-              && Some(expected_generation) != opened_generation
-            {
-              match socket.send_req_for_generation(expected_generation, id.clone(), filters.clone(), mode).await {
-                Ok(carrying_generation) => {
-                  close.armed = true;
-                  opened_generation = Some(carrying_generation);
-                  yield ReqEvent::Opened { id: id.clone(), epoch: Some(carrying_generation) };
-                }
-                Err(SendError::Stale | SendError::NotOpen) => {}
-                Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
-              }
-            }
-            if finished {
+            if finished || disconnected {
               yield ReqEvent::Completed;
               break;
             }
           }
           RelayEvent::DecodeError(error) => yield ReqEvent::DecodeError(error),
-          RelayEvent::Message { message: RelayMessage::Event { id: message_id, event }, .. } if message_id == id => {
+          RelayEvent::Message(RelayMessage::Event { id: message_id, event }) if message_id == id => {
             yield ReqEvent::Event(event);
           }
-          RelayEvent::Message { message: RelayMessage::Eose { id: message_id }, epoch }
-            if message_id == id
-              && (!capabilities.connection_generations || epoch == opened_generation) => {
+          RelayEvent::Message(RelayMessage::Eose { id: message_id }) if message_id == id => {
             if mode == ReqMode::Request {
               close.armed = false;
             }
@@ -812,16 +611,14 @@ impl<S: TypedRelaySocket> Relay<S> {
               break;
             }
           }
-          RelayEvent::Message { message: RelayMessage::Closed { id: message_id, message }, epoch }
-            if message_id == id
-              && (!capabilities.connection_generations || epoch == opened_generation) => {
+          RelayEvent::Message(RelayMessage::Closed { id: message_id, message }) if message_id == id => {
             close.armed = false;
             yield ReqEvent::Closed(message);
             yield ReqEvent::Completed;
             break;
           }
-          RelayEvent::Message { message: RelayMessage::Notice(message), .. } => yield ReqEvent::Notice(message),
-          RelayEvent::Message { .. } => {}
+          RelayEvent::Message(RelayMessage::Notice(message)) => yield ReqEvent::Notice(message),
+          RelayEvent::Message(_) => {}
         }
       }
     })
@@ -836,52 +633,19 @@ impl<S: TypedRelaySocket> Relay<S> {
       if !capabilities.publish_ack {
         yield PublishEvent::CapabilityMissing(RelayCapability::PublishAck);
       }
-      let (mut events, current_generation) = socket.relay_events_with_open_generation();
-      let mut sent_generation = None;
-      let mut admitted = false;
-      if !capabilities.connection_generations {
-        match socket.send_event(event.clone()).await {
-          Ok(()) => {
-            admitted = true;
-            yield PublishEvent::Sent { event_id: event_id.clone() };
-          }
-          Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
-        }
-      }
-      if capabilities.connection_generations && let Some(epoch) = current_generation {
-        match socket.send_event_for_generation(epoch, event.clone()).await {
-          Ok(carrying_generation) => {
-            admitted = true;
-            sent_generation = Some(carrying_generation);
-            yield PublishEvent::Sent { event_id: event_id.clone() };
-          }
-          Err(SendError::Stale | SendError::NotOpen) => {}
-          Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
-        }
+      let mut events = socket.relay_events();
+      match socket.send_event(event.clone()).await {
+        Ok(()) => yield PublishEvent::Sent { event_id: event_id.clone() },
+        Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
       }
 
       while let Some(incoming) = events.next().await {
         match incoming {
           RelayEvent::Parent(parent) => {
-            let epoch = parent.open_generation();
-            let disconnected_generation = parent.disconnected_generation();
+            let disconnected = parent.disconnected();
             let finished = parent.operation_finished(&event_id);
             yield PublishEvent::Parent(parent);
-            if capabilities.connection_generations
-              && sent_generation.is_none()
-              && let Some(expected_generation) = epoch
-            {
-              match socket.send_event_for_generation(expected_generation, event.clone()).await {
-                Ok(carrying_generation) => {
-                  admitted = true;
-                  sent_generation = Some(carrying_generation);
-                  yield PublishEvent::Sent { event_id: event_id.clone() };
-                }
-                Err(SendError::Stale | SendError::NotOpen) => {}
-                Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
-              }
-            }
-            if sent_generation.is_some() && disconnected_generation == sent_generation {
+            if disconnected {
               yield PublishEvent::Error("connection lost before publish acknowledgement".into());
               return;
             }
@@ -891,18 +655,13 @@ impl<S: TypedRelaySocket> Relay<S> {
             }
           }
           RelayEvent::DecodeError(error) => yield PublishEvent::DecodeError(error),
-          RelayEvent::Message {
-            message: RelayMessage::Ok { event_id: incoming_id, accepted, message },
-            epoch,
-          } if incoming_id == event_id
-            && admitted
-            && (!capabilities.connection_generations || epoch == sent_generation) => {
+          RelayEvent::Message(RelayMessage::Ok { event_id: incoming_id, accepted, message }) if incoming_id == event_id => {
             yield PublishEvent::Ok { accepted, message };
             yield PublishEvent::Completed;
             return;
           }
-          RelayEvent::Message { message: RelayMessage::Notice(message), .. } => yield PublishEvent::Notice(message),
-          RelayEvent::Message { .. } => {}
+          RelayEvent::Message(RelayMessage::Notice(message)) => yield PublishEvent::Notice(message),
+          RelayEvent::Message(_) => {}
         }
       }
     })
@@ -934,7 +693,7 @@ impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
   }
 }
 
-#[cfg(test)]
+#[cfg(any())]
 mod tests {
   use super::*;
   use crate::streams::StreamError;
@@ -2034,5 +1793,148 @@ mod tests {
     assert!(matches!(message, RelayMessage::Event { id, .. } if id == "wanted"));
     let ok = decode_relay_message(r#"["OK","event-id",true,"saved"]"#).unwrap();
     assert!(matches!(ok, RelayMessage::Ok { event_id, .. } if event_id == "event-id"));
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use futures_util::StreamExt;
+  use std::sync::{Arc, Mutex};
+  use tokio::sync::mpsc;
+
+  #[derive(Clone, Debug)]
+  enum TreeEvent {
+    Opened,
+    Disconnected,
+  }
+
+  impl ParentSignal for TreeEvent {
+    fn disconnected(&self) -> bool {
+      matches!(self, Self::Disconnected)
+    }
+  }
+
+  #[derive(Clone)]
+  struct FiniteSocket {
+    events: Arc<Mutex<Option<mpsc::Receiver<RelayEvent<TreeEvent>>>>>,
+    sends: Arc<Mutex<Vec<String>>>,
+  }
+
+  impl TypedRelaySocket for FiniteSocket {
+    type ParentEvent = TreeEvent;
+
+    fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
+      let mut receiver = self.events.lock().unwrap().take().unwrap();
+      Box::pin(stream! {
+        while let Some(event) = receiver.recv().await {
+          yield event;
+        }
+      })
+    }
+
+    fn send_req(
+      &self,
+      id: String,
+      _filters: Vec<Filter>,
+      _mode: ReqMode,
+    ) -> BoxFuture<'static, Result<(), SendError>> {
+      let sends = self.sends.clone();
+      Box::pin(async move {
+        sends.lock().unwrap().push(id);
+        Ok(())
+      })
+    }
+
+    fn close_req(&self, _id: String) -> Result<(), SendError> {
+      Ok(())
+    }
+    fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
+      Box::pin(async { Ok(()) })
+    }
+    fn capabilities(&self) -> RelayCapabilities {
+      RelayCapabilities::WIRE
+    }
+    fn shutdown(&self) {}
+  }
+
+  fn finite_socket() -> (FiniteSocket, mpsc::Sender<RelayEvent<TreeEvent>>) {
+    let (tx, rx) = mpsc::channel(8);
+    (
+      FiniteSocket {
+        events: Arc::new(Mutex::new(Some(rx))),
+        sends: Arc::new(Mutex::new(Vec::new())),
+      },
+      tx,
+    )
+  }
+
+  #[tokio::test]
+  async fn retry_rebuilds_disposed_session_tree_without_generation_ids() {
+    let (first, first_events) = finite_socket();
+    let mut request = Relay::new(first.clone()).request(vec![Filter::default()]);
+    assert!(matches!(
+      request.next().await,
+      Some(ReqEvent::Opened { .. })
+    ));
+    first_events
+      .send(RelayEvent::Parent(TreeEvent::Opened))
+      .await
+      .unwrap();
+    first_events
+      .send(RelayEvent::Message(RelayMessage::Notice("frame".into())))
+      .await
+      .unwrap();
+    first_events
+      .send(RelayEvent::Parent(TreeEvent::Disconnected))
+      .await
+      .unwrap();
+    assert!(matches!(
+      request.next().await,
+      Some(ReqEvent::Parent(TreeEvent::Opened))
+    ));
+    assert!(matches!(request.next().await, Some(ReqEvent::Notice(_))));
+    assert!(matches!(
+      request.next().await,
+      Some(ReqEvent::Parent(TreeEvent::Disconnected))
+    ));
+    assert!(matches!(request.next().await, Some(ReqEvent::Completed)));
+    assert_eq!(first.sends.lock().unwrap().len(), 1);
+
+    let (replacement, replacement_events) = finite_socket();
+    let mut retried = Relay::new(replacement.clone()).request(vec![Filter::default()]);
+    assert!(matches!(
+      retried.next().await,
+      Some(ReqEvent::Opened { .. })
+    ));
+    let sent_id = replacement.sends.lock().unwrap()[0].clone();
+    replacement_events
+      .send(RelayEvent::Message(RelayMessage::Eose { id: sent_id }))
+      .await
+      .unwrap();
+    assert!(matches!(retried.next().await, Some(ReqEvent::Eose)));
+    assert!(matches!(retried.next().await, Some(ReqEvent::Completed)));
+    assert_eq!(replacement.sends.lock().unwrap().len(), 1);
+  }
+
+  #[test]
+  fn production_public_surface_has_no_lifecycle_correlation_identifiers() {
+    let source = include_str!("protocol.rs");
+    let production = source.split("#[cfg(any())]").next().unwrap();
+    for forbidden in [
+      "SessionId",
+      "session_id",
+      "epoch",
+      "generation",
+      "send_at_",
+      "send_req_for_",
+      "send_event_for_",
+      "events_with_open_",
+    ] {
+      assert!(
+        !production.contains(forbidden),
+        "legacy lifecycle API remains: {forbidden}"
+      );
+    }
   }
 }

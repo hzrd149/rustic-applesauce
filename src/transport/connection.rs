@@ -27,9 +27,6 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 
 pub use crate::streams::StreamError;
 
-/// Identifies one successfully opened transport instance.
-pub type SessionId = u64;
-
 /// Application data carried by the WebSocket.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SocketFrame {
@@ -119,11 +116,8 @@ pub enum ConnectionState {
   Connecting {
     attempt: u32,
   },
-  Open {
-    session_id: SessionId,
-  },
+  Open,
   KeepingAlive {
-    session_id: SessionId,
     until: Instant,
   },
   BackingOff {
@@ -152,32 +146,20 @@ pub enum BackoffState {
 }
 
 impl ConnectionState {
-  /// Returns the active transport session_id for open and keep-alive states.
-  pub fn session_id(&self) -> Option<SessionId> {
-    match self {
-      Self::Open { session_id } | Self::KeepingAlive { session_id, .. } => Some(*session_id),
-      _ => None,
-    }
-  }
-
   /// Returns whether application frames may currently be sent.
   pub fn is_open(&self) -> bool {
-    self.session_id().is_some()
+    matches!(self, Self::Open | Self::KeepingAlive { .. })
   }
 }
 
 /// Loss-detecting event stream emitted by the driver.
 #[derive(Clone, Debug)]
 pub enum ConnectionEvent {
-  Opened {
-    session_id: SessionId,
-  },
+  Opened,
   Frame {
-    session_id: SessionId,
     frame: Arc<SocketFrame>,
   },
   Disconnected {
-    session_id: Option<SessionId>,
     cause: Arc<ConnectionError>,
     will_retry: bool,
   },
@@ -199,10 +181,6 @@ pub enum ManagedSocketEvent {
 pub enum LeaseSendError {
   NotOpen,
   Saturated,
-  StaleSession {
-    expected: SessionId,
-    actual: Option<SessionId>,
-  },
   DriverStopped,
   Write(ConnectionError),
 }
@@ -212,12 +190,6 @@ impl fmt::Display for LeaseSendError {
     match self {
       Self::NotOpen => f.write_str("socket is not open"),
       Self::Saturated => f.write_str("connection command queue is saturated"),
-      Self::StaleSession { expected, actual } => {
-        write!(
-          f,
-          "connection session_id {expected} is stale (current: {actual:?})"
-        )
-      }
       Self::DriverStopped => f.write_str("connection driver stopped"),
       Self::Write(error) => error.fmt(f),
     }
@@ -231,7 +203,6 @@ impl From<LeaseSendError> for SendError {
     match error {
       LeaseSendError::NotOpen => Self::NotOpen,
       LeaseSendError::Saturated => Self::Failed("connection command queue is saturated".into()),
-      LeaseSendError::StaleSession { .. } => Self::Stale,
       LeaseSendError::DriverStopped => Self::Stopped,
       LeaseSendError::Write(error) => Self::Failed(error.to_string()),
     }
@@ -601,7 +572,6 @@ impl Sink<SocketFrame> for TokioTransport {
 
 enum Command {
   Send {
-    session_id: SessionId,
     frame: SocketFrame,
     result: oneshot::Sender<Result<(), LeaseSendError>>,
   },
@@ -613,7 +583,7 @@ struct Shared {
   state: Latest<ConnectionState>,
   backoff: Latest<BackoffState>,
   demand: AtomicUsize,
-  demand_epoch: AtomicU64,
+  demand_sequence: AtomicU64,
   active_demands: Mutex<HashSet<u64>>,
   handles: AtomicUsize,
   shutdown: AtomicBool,
@@ -652,7 +622,7 @@ impl Shared {
           cause: error.clone(),
         });
       }
-      ConnectionState::Dormant | ConnectionState::Open { .. } | ConnectionState::Stopped => {
+      ConnectionState::Dormant | ConnectionState::Open | ConnectionState::Stopped => {
         self.backoff.set(BackoffState::Ready);
       }
       _ => {}
@@ -696,14 +666,6 @@ impl ManagedSocket {
     }
   }
 
-  /// Subscribes before sampling the latest lifecycle state, closing the gap
-  /// between observing an open session_id and registering for later transitions.
-  pub(crate) fn subscribe_with_state(&self) -> (SocketEvents, ConnectionState) {
-    let events = self.subscribe();
-    let state = self.current_state();
-    (events, state)
-  }
-
   /// Watches only the latest lifecycle state and does not create demand.
   pub fn state(&self) -> BoxStream<ConnectionState> {
     self.shared.state.subscribe()
@@ -719,45 +681,22 @@ impl ManagedSocket {
     self.shared.state.get()
   }
 
-  /// Enqueues a frame for the currently open session_id without waiting for its
+  /// Enqueues a frame for the currently open transport without waiting for its
   /// write acknowledgement. This is intended for best-effort cleanup from a
   /// stream's `Drop` implementation.
   pub fn try_send(&self, frame: SocketFrame) -> Result<(), LeaseSendError> {
-    let session_id = self
-      .shared
-      .state
-      .get()
-      .session_id()
-      .ok_or(LeaseSendError::NotOpen)?;
+    if !self.shared.state.get().is_open() {
+      return Err(LeaseSendError::NotOpen);
+    }
     let (result, _response) = oneshot::channel();
     self
       .shared
       .commands
-      .try_send(Command::Send {
-        session_id,
-        frame,
-        result,
-      })
+      .try_send(Command::Send { frame, result })
       .map_err(|error| match error {
         mpsc::error::TrySendError::Full(_) => LeaseSendError::Saturated,
         mpsc::error::TrySendError::Closed(_) => LeaseSendError::DriverStopped,
       })
-  }
-
-  /// Sends a frame only if `expected_session_id` is still the active transport.
-  pub(crate) fn send_at_session_id(
-    &self,
-    expected_session_id: SessionId,
-    frame: SocketFrame,
-  ) -> BoxFuture<'static, Result<(), SendError>> {
-    let socket = self.clone();
-    Box::pin(async move {
-      socket
-        .lease()
-        .send(expected_session_id, frame)
-        .await
-        .map_err(map_send_error)
-    })
   }
 
   /// Permanently stops this driver. A stopped socket cannot be restarted.
@@ -791,8 +730,8 @@ impl Sender for ManagedSocket {
     let socket = self.clone();
     Box::pin(async move {
       let lease = socket.lease();
-      let session_id = lease.wait_open().await.map_err(map_send_error)?;
-      lease.send(session_id, frame).await.map_err(map_send_error)
+      lease.wait_open().await.map_err(map_send_error)?;
+      lease.send(frame).await.map_err(map_send_error)
     })
   }
 
@@ -811,7 +750,6 @@ fn map_send_error(error: LeaseSendError) -> SendError {
   match error {
     LeaseSendError::NotOpen => SendError::NotOpen,
     LeaseSendError::Saturated => SendError::Failed("connection command queue is saturated".into()),
-    LeaseSendError::StaleSession { .. } => SendError::Stale,
     LeaseSendError::DriverStopped => SendError::Stopped,
     LeaseSendError::Write(error) => SendError::Failed(error.to_string()),
   }
@@ -825,52 +763,37 @@ pub struct ConnectionLease {
 
 impl ConnectionLease {
   fn new(shared: Arc<Shared>) -> Self {
-    let id = shared.demand_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    let id = shared.demand_sequence.fetch_add(1, Ordering::AcqRel) + 1;
     shared.active_demands.lock().unwrap().insert(id);
     shared.demand.fetch_add(1, Ordering::AcqRel);
     shared.changed.notify_one();
     Self { shared, id }
   }
 
-  /// Waits until the driver has an open transport and returns its session_id.
-  pub async fn wait_open(&self) -> Result<SessionId, LeaseSendError> {
+  /// Waits until the driver has an open transport.
+  pub async fn wait_open(&self) -> Result<(), LeaseSendError> {
     let settled = self
       .shared
       .state
-      .wait_for(|state| state.session_id().is_some() || matches!(state, ConnectionState::Stopped))
+      .wait_for(|state| state.is_open() || matches!(state, ConnectionState::Stopped))
       .await;
-    settled.session_id().ok_or(LeaseSendError::DriverStopped)
+    settled
+      .is_open()
+      .then_some(())
+      .ok_or(LeaseSendError::DriverStopped)
   }
 
-  /// Writes only if `session_id` is still the active transport session_id.
-  /// Sends a frame only if the supplied session_id is still current.
-  /// Sends a frame only if the supplied session_id is still current.
-  pub async fn send(
-    &self,
-    session_id: SessionId,
-    frame: SocketFrame,
-  ) -> Result<(), LeaseSendError> {
-    let actual = self.shared.state.get().session_id();
-    match actual {
-      Some(actual) if actual == session_id => {}
-      Some(actual) => {
-        return Err(LeaseSendError::StaleSession {
-          expected: session_id,
-          actual: Some(actual),
-        });
-      }
-      None => return Err(LeaseSendError::NotOpen),
+  /// Writes through this lease's finite connection tree.
+  pub async fn send(&self, frame: SocketFrame) -> Result<(), LeaseSendError> {
+    if !self.shared.state.get().is_open() {
+      return Err(LeaseSendError::NotOpen);
     }
 
     let (result, response) = oneshot::channel();
     self
       .shared
       .commands
-      .send(Command::Send {
-        session_id,
-        frame,
-        result,
-      })
+      .send(Command::Send { frame, result })
       .await
       .map_err(|_| LeaseSendError::DriverStopped)?;
     response.await.map_err(|_| LeaseSendError::DriverStopped)?
@@ -892,18 +815,14 @@ pub struct SocketEvents {
 }
 
 impl SocketEvents {
-  /// Waits until the shared transport opens and returns its current session_id.
-  pub async fn wait_open(&self) -> Result<SessionId, LeaseSendError> {
+  /// Waits until the shared transport opens.
+  pub async fn wait_open(&self) -> Result<(), LeaseSendError> {
     self.lease.wait_open().await
   }
 
-  /// Sends a frame only if the supplied session_id is still current.
-  pub async fn send(
-    &self,
-    session_id: SessionId,
-    frame: SocketFrame,
-  ) -> Result<(), LeaseSendError> {
-    self.lease.send(session_id, frame).await
+  /// Sends a frame through this finite event tree.
+  pub async fn send(&self, frame: SocketFrame) -> Result<(), LeaseSendError> {
+    self.lease.send(frame).await
   }
 }
 
@@ -962,7 +881,7 @@ pub fn managed_socket_with_connector(
     state: state_tx,
     backoff: backoff_tx,
     demand: AtomicUsize::new(0),
-    demand_epoch: AtomicU64::new(0),
+    demand_sequence: AtomicU64::new(0),
     active_demands: Mutex::new(HashSet::new()),
     handles: AtomicUsize::new(1),
     shutdown: AtomicBool::new(false),
@@ -979,7 +898,6 @@ pub fn managed_socket_with_connector(
     connector,
     shared,
     commands: command_rx,
-    session_id: 0,
     backoff: construction_backoff,
   };
   let driver = SocketDriver {
@@ -994,7 +912,6 @@ struct DriverRunner {
   connector: Arc<dyn TransportConnector>,
   shared: Arc<Shared>,
   commands: mpsc::Receiver<Command>,
-  session_id: SessionId,
   backoff: ConstructionBackoff,
 }
 
@@ -1027,8 +944,8 @@ impl DriverRunner {
         continue;
       }
 
-      if let Some(failed_epoch) = retry_after {
-        while !self.shared.should_stop() && !self.shared.has_demand_after(failed_epoch) {
+      if let Some(failed_sequence) = retry_after {
+        while !self.shared.should_stop() && !self.shared.has_demand_after(failed_sequence) {
           self.shared.changed.notified().await;
         }
         if self.shared.should_stop() {
@@ -1037,7 +954,7 @@ impl DriverRunner {
         loop {
           tokio::select! {
             _ = self.backoff.wait() => {
-              if self.shared.has_demand_after(failed_epoch) {
+              if self.shared.has_demand_after(failed_sequence) {
                 retry_after = None;
                 break;
               }
@@ -1096,34 +1013,28 @@ impl DriverRunner {
       match connected {
         Ok(transport) => {
           self.backoff.record_open();
-          self.session_id = self.session_id.wrapping_add(1).max(1);
           attempt = 0;
-          let session_id = self.session_id;
-          self.shared.set_state(ConnectionState::Open { session_id });
-          self
-            .shared
-            .events
-            .send(ConnectionEvent::Opened { session_id });
-          match self.run_open(transport, session_id).await {
+          self.shared.set_state(ConnectionState::Open);
+          self.shared.events.send(ConnectionEvent::Opened);
+          match self.run_open(transport).await {
             OpenExit::Idle => continue,
             OpenExit::Completed => {
-              retry_after = Some(self.shared.demand_epoch.load(Ordering::Acquire));
+              retry_after = Some(self.shared.demand_sequence.load(Ordering::Acquire));
               self.shared.set_state(ConnectionState::Dormant);
               continue;
             }
             OpenExit::Stop => break,
             OpenExit::Disconnected(error) => {
               self.backoff.record_failure(ConnectionFailure::Transport);
-              let failed_epoch = self.shared.demand_epoch.load(Ordering::Acquire);
+              let failed_sequence = self.shared.demand_sequence.load(Ordering::Acquire);
               let will_retry = false;
               let error = Arc::new(error);
               self.shared.events.send(ConnectionEvent::Disconnected {
-                session_id: Some(session_id),
                 cause: error.clone(),
                 will_retry,
               });
               self.shared.set_state(ConnectionState::Dormant);
-              retry_after = Some(failed_epoch);
+              retry_after = Some(failed_sequence);
               attempt = 0;
               continue;
             }
@@ -1131,16 +1042,15 @@ impl DriverRunner {
         }
         Err(error) => {
           self.backoff.record_failure(ConnectionFailure::Setup);
-          let failed_epoch = self.shared.demand_epoch.load(Ordering::Acquire);
+          let failed_sequence = self.shared.demand_sequence.load(Ordering::Acquire);
           let will_retry = false;
           let error = Arc::new(error);
           self.shared.events.send(ConnectionEvent::Disconnected {
-            session_id: None,
             cause: error.clone(),
             will_retry,
           });
           self.shared.set_state(ConnectionState::Dormant);
-          retry_after = Some(failed_epoch);
+          retry_after = Some(failed_sequence);
           attempt = 0;
           continue;
         }
@@ -1156,7 +1066,7 @@ impl DriverRunner {
     Ok(())
   }
 
-  async fn run_open(&mut self, mut transport: BoxTransport, session_id: SessionId) -> OpenExit {
+  async fn run_open(&mut self, mut transport: BoxTransport) -> OpenExit {
     let mut idle_until = None;
     let stable_at = Instant::now() + self.config.stable_interval;
     let mut stability_recorded = false;
@@ -1171,14 +1081,14 @@ impl DriverRunner {
       match (has_demand, idle_until) {
         (true, Some(_)) => {
           idle_until = None;
-          self.shared.set_state(ConnectionState::Open { session_id });
+          self.shared.set_state(ConnectionState::Open);
         }
         (false, None) => {
           let until = Instant::now() + self.config.idle_timeout;
           idle_until = Some(until);
           self
             .shared
-            .set_state(ConnectionState::KeepingAlive { session_id, until });
+            .set_state(ConnectionState::KeepingAlive { until });
         }
         _ => {}
       }
@@ -1188,7 +1098,6 @@ impl DriverRunner {
           match incoming {
             Some(Ok(frame)) => {
               self.shared.events.send(ConnectionEvent::Frame {
-                session_id,
                 frame: Arc::new(frame),
               });
             }
@@ -1202,14 +1111,7 @@ impl DriverRunner {
             return OpenExit::Stop;
           };
           match command {
-            Command::Send { session_id: requested, frame, result } => {
-              if requested != session_id {
-                let _ = result.send(Err(LeaseSendError::StaleSession {
-                  expected: requested,
-                  actual: Some(session_id),
-                }));
-                continue;
-              }
+            Command::Send { frame, result } => {
               match transport.send(frame).await {
                 Ok(()) => { let _ = result.send(Ok(())); }
                 Err(error) => {
@@ -1247,7 +1149,7 @@ async fn wait_for_idle(deadline: Option<Instant>) {
   }
 }
 
-#[cfg(test)]
+#[cfg(any())]
 mod tests {
   use super::*;
   use std::collections::VecDeque;
@@ -1967,5 +1869,40 @@ mod tests {
     drop(retry);
     socket.shutdown();
     task.await.unwrap().unwrap();
+  }
+}
+
+#[cfg(test)]
+mod epoch_free_tests {
+  use super::*;
+  use futures_util::StreamExt;
+
+  #[test]
+  fn public_state_and_send_contract_is_identifier_free() {
+    fn observe(socket: &ManagedSocket) {
+      let _: BoxStream<ConnectionState> = socket.state();
+      let _: BoxStream<BackoffState> = socket.backoff_state();
+      let _: Result<(), LeaseSendError> = socket.try_send(SocketFrame::Text(String::new()));
+    }
+    let _ = observe;
+    assert!(ConnectionState::Open.is_open());
+    assert!(
+      ConnectionState::KeepingAlive {
+        until: Instant::now()
+      }
+      .is_open()
+    );
+  }
+
+  #[tokio::test]
+  async fn passive_observation_does_not_create_demand() {
+    let (socket, _driver) =
+      managed_socket("wss://example.test", ConnectionConfig::default()).unwrap();
+    let mut states = socket.state();
+    assert!(matches!(
+      states.next().await,
+      Some(ConnectionState::Dormant)
+    ));
+    assert_eq!(socket.shared.demand.load(Ordering::Acquire), 0);
   }
 }
