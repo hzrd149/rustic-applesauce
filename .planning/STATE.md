@@ -3,17 +3,17 @@ gsd_state_version: 1.0
 milestone: v0.1.0
 current_phase: 02
 current_phase_name: Demand-Driven WebSocket Lifecycle
-status: executing
-stopped_at: Completed 02-04-PLAN.md
-last_updated: "2026-09-02T20:54:58.035Z"
+status: verifying
+stopped_at: Completed 02-05-PLAN.md
+last_updated: "2026-09-02T21:03:16.454Z"
 last_activity: 2026-09-02
 last_activity_desc: Phase 02 execution started
-state_head: 5c715d038e3f82585257b23b144643895110bb27
+state_head: 7478303f0ef2b75f40cf3a3a6c3bd0f44f6e1513
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 22
-  completed_plans: 21
+  completed_plans: 22
   percent: 20
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 
 Phase: 02 (Demand-Driven WebSocket Lifecycle) — EXECUTING
 Plan: 5 of 5
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-09-02 — Phase 02 execution started
 
 Progress: [██░░░░░░░░] 20%
@@ -74,6 +74,7 @@ Progress: [██░░░░░░░░] 20%
 | Phase 01 P16 | 3min | 2 tasks | 2 files |
 | Phase 01 P17 | 4min | 2 tasks | 1 files |
 | Phase 02 P04 | 8min | 3 tasks | 2 files |
+| Phase 02 P05 | 10min | 2 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -115,6 +116,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 01]: REQ drop cleanup remains inert until the first request admission succeeds.
 - [Phase 02]: A terminal transport may reconstruct only after a newly acquired operation lease remains live through cooldown.
 - [Phase 02]: Only RFC 6455 code 1000 is a clean remote completion; local close is bounded by WebSocketConfig::close_timeout.
+- [Phase 02]: Connection lifecycle safety is enforced by finite tree ownership and channel disposal, not public correlation counters.
+- [Phase 02]: Relay request and publish streams terminate on their owning transport tree; retry is an explicit new operation.
 
 ### Pending Todos
 
@@ -133,6 +136,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-02T20:54:57.992Z
-Stopped at: Completed 02-04-PLAN.md
+Last session: 2026-09-02T21:03:16.422Z
+Stopped at: Completed 02-05-PLAN.md
 Resume file: None

@@ -103,7 +103,7 @@ Plans:
   4. A consumer can observe current and changing connection status without creating demand.
   5. Ping, pong, clean close, and deterministic shutdown behave correctly in connecting, backoff, idle, and active states.
 
-**Plans**: 4/5 plans executed
+**Plans**: 5/5 plans executed
 
 Plans:
 **Wave 1**
@@ -124,7 +124,7 @@ Plans:
 
 **Wave 5** *(gap closure; blocked on Wave 4 completion)*
 
-- [ ] 02-05-PLAN.md — Remove downstream lifecycle identifiers and migrate the retained relay/demo to finite session ownership.
+- [x] 02-05-PLAN.md — Remove downstream lifecycle identifiers and migrate the retained relay/demo to finite session ownership.
 
 ### Phase 3: Typed Single-Relay Operations
 
@@ -176,7 +176,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Stream Contracts and Client Surface | 17/17 | Complete    | 2026-09-01 |
-| 2. Demand-Driven WebSocket Lifecycle | 4/5 | In Progress|  |
+| 2. Demand-Driven WebSocket Lifecycle | 5/5 | In Progress|  |
 | 3. Typed Single-Relay Operations | 0/TBD | Not started | - |
 | 4. Pool and Multi-Relay Composition | 0/TBD | Not started | - |
 | 5. v0.1.0 Release Validation | 0/TBD | Not started | - |

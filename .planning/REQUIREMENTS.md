@@ -21,7 +21,7 @@ Requirements for the first publishable release. Each requirement maps to exactly
 - [x] **CONN-02**: The first live demand opens the WebSocket, while dropping the final demand starts a configurable idle keep-alive period before closing it
 - [ ] **CONN-03**: New demand arriving during keep-alive reuses the existing WebSocket without reconnecting
 - [x] **CONN-04**: Operation-scoped retry may reconstruct a failed demanded session through a passive cancellable bounded backoff gate, while idle state never initiates connection work
-- [ ] **CONN-05**: A terminal session atomically disposes its operation tree before resubscription, so stale commands and emissions cannot cross into the replacement tree
+- [x] **CONN-05**: A terminal session atomically disposes its operation tree before resubscription, so stale commands and emissions cannot cross into the replacement tree
 - [ ] **CONN-06**: A consumer can observe current and changing connection status without that observation itself creating relay demand
 - [x] **CONN-07**: The transport handles WebSocket ping, pong, and clean-close behavior correctly
 
@@ -103,7 +103,7 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 | CONN-02 | Phase 2 | Complete |
 | CONN-03 | Phase 2 | Pending |
 | CONN-04 | Phase 2 | Complete |
-| CONN-05 | Phase 2 | Pending |
+| CONN-05 | Phase 2 | Complete |
 | CONN-06 | Phase 2 | Pending |
 | CONN-07 | Phase 2 | Complete |
 | NIP1-01 | Phase 3 | Pending |
