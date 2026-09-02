@@ -169,6 +169,7 @@ where
     SharedView {
       inner: Arc::clone(&self.inner),
       state: ViewState::Cold,
+      lease_generation: None,
     }
   }
 }
@@ -176,7 +177,6 @@ where
 enum ViewState<T, E> {
   Cold,
   Live {
-    generation: u64,
     receiver: BroadcastStream<Fanout<T, E>>,
     initial_terminal: Option<Terminal<E>>,
   },
@@ -187,6 +187,7 @@ enum ViewState<T, E> {
 pub struct SharedView<T: Clone + Send + 'static, E: Clone + Send + 'static> {
   inner: Arc<Inner<T, E>>,
   state: ViewState<T, E>,
+  lease_generation: Option<u64>,
 }
 
 impl<T, E> SharedView<T, E>
@@ -203,10 +204,10 @@ where
         task.abort();
       }
       self.state = ViewState::Live {
-        generation: generation.id,
         receiver: BroadcastStream::new(generation.sender.subscribe()),
         initial_terminal: generation.terminal.clone(),
       };
+      self.lease_generation = Some(generation.id);
       return;
     }
 
@@ -244,10 +245,10 @@ where
       reset_task: None,
     });
     self.state = ViewState::Live {
-      generation: id,
       receiver: BroadcastStream::new(receiver),
       initial_terminal: None,
     };
+    self.lease_generation = Some(id);
   }
 }
 
@@ -298,7 +299,7 @@ where
 
 impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Drop for SharedView<T, E> {
   fn drop(&mut self) {
-    if let ViewState::Live { generation, .. } = self.state {
+    if let Some(generation) = self.lease_generation.take() {
       Inner::release(&self.inner, generation);
     }
   }
@@ -480,8 +481,9 @@ mod tests {
     let mut first = shared.events();
     let mut second = shared.events();
 
-    assert_eq!(first.next().await, Some(Ok(1)));
-    assert_eq!(second.next().await, Some(Ok(1)));
+    let (left, right) = tokio::join!(first.next(), second.next());
+    assert_eq!(left, Some(Ok(1)));
+    assert_eq!(right, Some(Ok(1)));
     assert!(matches!(first.next().await, Some(Err(_))));
     assert!(matches!(second.next().await, Some(Err(_))));
     let mut later = shared.events();
