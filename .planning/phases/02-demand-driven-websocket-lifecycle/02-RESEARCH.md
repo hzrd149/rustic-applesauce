@@ -329,27 +329,15 @@ This is a behavioral skeleton, not a copy-ready API contract; exact error handli
 | A3 | Expose configurable tungstenite message/frame/write-buffer limits in Phase 2. | Pitfalls/Security | Medium; scope may choose safe fixed private defaults instead. |
 | A4 | The close-handshake code skeleton matches the desired adapter shape. | Code Examples | Medium; exact 0.30 API/error sequencing needs implementation-time compilation. |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-1. **What exact public type names and state split should be locked?**
-   - What we know: focused, typed, epoch-free observables are required. [VERIFIED: .planning/phases/02-demand-driven-websocket-lifecycle/02-CONTEXT.md]
-   - What's unclear: whether cooldown details belong in `ConnectionState` or a separate `BackoffState`, and exact connector/reset policy names.
-   - Recommendation: lock these in the first API-shape plan before implementation because D-03/D-24 are costly public contracts.
+1. **Public state and policy types:** Use separate epoch-free `ConnectionState` and `BackoffState` public types. Model each share reset axis with one reusable `ResetPolicy` enum (`Immediate`, `Never`, `Delayed(Duration)`) and select bounded fan-out through a `ShareConnector` contract. This keeps cooldown details out of structural connection state and implements D-03/D-18/D-20 without an aggregate lifecycle object. [PLANNER DISCRETION]
 
-2. **Which close codes count as normal completion beyond `1000`?**
-   - What we know: RFC 6455 defines `1000` as normal closure and `1001` as going away; D-22 requires normal versus typed failure classification. [CITED: https://datatracker.ietf.org/doc/html/rfc6455#section-7.4.1]
-   - What's unclear: whether remote `1001` is a clean completion or a retry-relevant abnormal disconnect for this library.
-   - Recommendation: make the mapping an explicit tested policy table; do not bury it in string conversion.
+2. **Close-code policy:** Treat only remote code `1000` as normal completion. Treat `1001` (going away), protocol/policy/unsupported-data codes, reserved/absent codes, and EOF before a clean close handshake as typed retry-relevant failures retaining the factual code and reason. Keep the mapping in an explicit tested table per D-22. [PLANNER DISCRETION]
 
-3. **Do control-frame diagnostics ship now?**
-   - What we know: correct automatic Ping/Pong is required; diagnostics are optional planner discretion. [VERIFIED: .planning/phases/02-demand-driven-websocket-lifecycle/02-CONTEXT.md]
-   - What's unclear: whether a stable diagnostic event shape is proven enough for v0.1.
-   - Recommendation: preserve a private tap point and defer the public diagnostic subject unless a Phase 2 acceptance test needs it.
+3. **Control diagnostics:** Do not expose a public control-frame diagnostic type in Phase 2. Handle and flush Ping/Pong privately at the socket layer and retain an internal tap seam; additional public observables remain deferred under D-09's phase boundary. [PLANNER DISCRETION]
 
-4. **What default operational values accompany the locked 60-second keep-alive?**
-   - What we know: connect timeout, close timeout, delays, multiplier, cap, and stable interval must all be configurable. [VERIFIED: .planning/phases/02-demand-driven-websocket-lifecycle/02-CONTEXT.md]
-   - What's unclear: their default values.
-   - Recommendation: retain the prototype's connect/backoff values initially only if documented as compatibility defaults, but separately choose and test a short bounded close timeout and stability interval. [ASSUMED]
+4. **Operational defaults:** Use a 10-second connect timeout, 5-second close-handshake timeout, backoff starting at 1 second with multiplier 1.5 and a 5-minute cap, and a 60-second healthy-session stability interval. Keep every value consumer-configurable and retain the separately locked 60-second idle keep-alive. These defaults preserve the prototype's connect/backoff values while making close and stability bounds explicit. [PLANNER DISCRETION]
 
 ## Environment Availability
 

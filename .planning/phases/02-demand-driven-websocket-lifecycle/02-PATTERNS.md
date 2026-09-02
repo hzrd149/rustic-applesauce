@@ -8,7 +8,7 @@
 
 The context explicitly names `src/streams/operators.rs`, `src/streams/multicast.rs`, `src/transport/connection.rs`, `src/streams/mod.rs`, `src/transport/mod.rs`, and `src/lib.rs` as Phase 02 integration points. Research additionally proposes `src/streams/share.rs` (if sharing warrants its own state-machine module) and `src/transport/websocket.rs` for the cold finite WebSocket session. This map treats both proposed files as planner-visible implied files; the planner may keep `share` in `operators.rs`, but should preserve the assignment below.
 
-`src/relay/protocol.rs` is a Phase 3 consumer, not a Phase 02 implementation target. `Cargo.toml` needs no dependency change.
+`src/relay/protocol.rs` remains a Phase 3 semantic owner, but Phase 02 must migrate its transport adapter away from the removed epoch-bearing boundary. The retained WebSocket demo and README likewise require composition/documentation updates, while ROADMAP.md, REQUIREMENTS.md, and Phase 02 COVERAGE.md record requirement reconciliation and source coverage. `Cargo.toml` needs no dependency change.
 
 ## File Classification
 
@@ -21,6 +21,10 @@ The context explicitly names `src/streams/operators.rs`, `src/streams/multicast.
 | `src/transport/connection.rs` | service/provider | event-driven / request-response | `src/transport/connection.rs` | exact (decomposition in place) |
 | `src/streams/mod.rs` | config/module facade | transform | `src/streams/mod.rs` | exact |
 | `src/transport/mod.rs`, `src/lib.rs` | config/module facade | transform | existing module facades | exact |
+| `src/relay/protocol.rs` | adapter/consumer | typed streaming | its existing socket-adapter seam | exact (boundary migration only) |
+| `src/demos/relay_websocket.rs` | application composition | request/stream ownership | existing relay WebSocket demo | exact (update in place) |
+| `README.md` | public documentation | consumer guidance | existing compiling lifecycle examples and rustdoc links | exact (update in place) |
+| `.planning/ROADMAP.md`, `.planning/REQUIREMENTS.md`, Phase 02 `COVERAGE.md` | planning/coverage artifacts | requirement traceability | existing phase sections and Phase 01 coverage artifacts | role + flow match |
 
 Tests should remain colocated under `#[cfg(test)]` in the implementation file. `src/transport/connection.rs` is the closest test analog for paused-clock demand, cancellation, fake connector, and fake transport coverage.
 
@@ -265,6 +269,14 @@ pub use connection::*;
 ```
 
 Declare every new module before importing it. Keep canonical internal paths (`crate::streams`, `crate::transport`) and expose only the composable cold duplex primitive, typed frame/error/config types, and focused observation surface. Do not restore compatibility aliases or expose raw Tokio connector machinery merely to satisfy old prototype imports.
+
+---
+
+### Retained relay, demo, documentation, and planning artifacts
+
+**Analogs:** `src/relay/protocol.rs`, `src/demos/relay_websocket.rs`, `README.md`, `.planning/ROADMAP.md`, `.planning/REQUIREMENTS.md`, and Phase 01 coverage artifacts.
+
+Limit `src/relay/protocol.rs` to adapting typed data and terminal events across the new transport boundary; operation retry policy remains Phase 3. In the demo and README, preserve the existing explicit ownership pattern: construct inert values, spawn or await every returned driver/future, and demonstrate that passive state observation has no socket-demand edge. For ROADMAP.md and REQUIREMENTS.md, edit only Phase 02/CONN-04/CONN-05 wording while preserving IDs and traceability. Model `COVERAGE.md` after existing planning coverage artifacts: record the no-third-party-application-API determination and map every GOAL, REQ, RESEARCH, and CONTEXT item to a concrete plan or an explicit context-authorized exclusion.
 
 ## Shared Patterns
 
