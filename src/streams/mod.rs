@@ -54,6 +54,7 @@ mod multicast;
 mod operation;
 mod operators;
 mod read;
+mod share;
 mod transform;
 mod write;
 
@@ -67,5 +68,6 @@ pub use operators::{
 pub use read::{
   AdmissionError, BoxStream, Capacity, CapacityError, Source, StreamError, strict_on_lag,
 };
+pub use share::{ResetPolicy, ShareConfig, Shared};
 pub use transform::{Multiplex, MultiplexEvent, MultiplexParent};
 pub use write::{Duplex, SendError, Sender};
