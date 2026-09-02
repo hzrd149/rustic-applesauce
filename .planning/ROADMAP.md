@@ -103,24 +103,24 @@ Plans:
   4. A consumer can observe current and changing connection status without creating demand.
   5. Ping, pong, clean close, and deterministic shutdown behave correctly in connecting, backoff, idle, and active states.
 
-**Plans**: 5 plans
+**Plans**: 4/5 plans executed
 
 Plans:
 **Wave 1**
 
-- [ ] 02-01-PLAN.md — Trace cold WebSocket demand through configurable sharing and keep-alive reset.
+- [x] 02-01-PLAN.md — Trace cold WebSocket demand through configurable sharing and keep-alive reset.
 
 **Wave 2** *(blocked on Wave 1 completion)*
 
-- [ ] 02-02-PLAN.md — Compose passive construction backoff, focused state, and epoch-free managed lifecycle.
+- [x] 02-02-PLAN.md — Compose passive construction backoff, focused state, and epoch-free managed lifecycle.
 
 **Wave 3** *(blocked on Wave 2 completion)*
 
-- [ ] 02-03-PLAN.md — Complete WebSocket control/teardown semantics and reconcile retained consumers and planning artifacts.
+- [x] 02-03-PLAN.md — Complete WebSocket control/teardown semantics and reconcile retained consumers and planning artifacts.
 
 **Wave 4** *(gap closure; blocked on Wave 3 completion)*
 
-- [ ] 02-04-PLAN.md — Replace the exported managed path with cold sessions, passive backoff, demand sharing, and bounded close handling.
+- [x] 02-04-PLAN.md — Replace the exported managed path with cold sessions, passive backoff, demand sharing, and bounded close handling.
 
 **Wave 5** *(gap closure; blocked on Wave 4 completion)*
 
@@ -176,7 +176,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Stream Contracts and Client Surface | 17/17 | Complete    | 2026-09-01 |
-| 2. Demand-Driven WebSocket Lifecycle | 0/TBD | Not started | - |
+| 2. Demand-Driven WebSocket Lifecycle | 4/5 | In Progress|  |
 | 3. Typed Single-Relay Operations | 0/TBD | Not started | - |
 | 4. Pool and Multi-Relay Composition | 0/TBD | Not started | - |
 | 5. v0.1.0 Release Validation | 0/TBD | Not started | - |

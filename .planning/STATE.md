@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 02
 current_phase_name: Demand-Driven WebSocket Lifecycle
 status: executing
-stopped_at: Phase 02 context gathered
-last_updated: "2026-09-02T19:36:32.019Z"
+stopped_at: Completed 02-04-PLAN.md
+last_updated: "2026-09-02T20:54:58.035Z"
 last_activity: 2026-09-02
 last_activity_desc: Phase 02 execution started
-state_head: 80faf44892fc35edb79521890aa779ffba91dd59
+state_head: 5c715d038e3f82585257b23b144643895110bb27
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 22
-  completed_plans: 17
+  completed_plans: 21
   percent: 20
 ---
 
@@ -28,12 +28,12 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 
 ## Current Position
 
-Phase: 02 (Demand-Driven WebSocket Lifecycle) — READY TO EXECUTE
-Plan: 1 of 3
+Phase: 02 (Demand-Driven WebSocket Lifecycle) — EXECUTING
+Plan: 5 of 5
 Status: Ready to execute
 Last activity: 2026-09-02 — Phase 02 execution started
 
-Progress: [░░░░░░░░░░] 0%
+Progress: [██░░░░░░░░] 20%
 
 ## Performance Metrics
 
@@ -73,6 +73,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 01 P15 | 10min | 3 tasks | 3 files |
 | Phase 01 P16 | 3min | 2 tasks | 2 files |
 | Phase 01 P17 | 4min | 2 tasks | 1 files |
+| Phase 02 P04 | 8min | 3 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -112,6 +113,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 01]: Multiplex delegates its atomic subscription and snapshot operation to the inner typed socket unchanged.
 - [Phase 01]: Publish success and connection loss are correlated only with the epoch that admitted the EVENT.
 - [Phase 01]: REQ drop cleanup remains inert until the first request admission succeeds.
+- [Phase 02]: A terminal transport may reconstruct only after a newly acquired operation lease remains live through cooldown.
+- [Phase 02]: Only RFC 6455 code 1000 is a clean remote completion; local close is bounded by WebSocketConfig::close_timeout.
 
 ### Pending Todos
 
@@ -130,6 +133,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-02T16:40:12.948Z
-Stopped at: Phase 02 context gathered
-Resume file: .planning/phases/02-demand-driven-websocket-lifecycle/02-CONTEXT.md
+Last session: 2026-09-02T20:54:57.992Z
+Stopped at: Completed 02-04-PLAN.md
+Resume file: None
