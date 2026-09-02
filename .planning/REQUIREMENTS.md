@@ -20,8 +20,8 @@ Requirements for the first publishable release. Each requirement maps to exactly
 - [ ] **CONN-01**: A consumer can connect to a validated `ws://` or `wss://` Nostr relay endpoint through a managed WebSocket connection
 - [ ] **CONN-02**: The first live demand opens the WebSocket, while dropping the final demand starts a configurable idle keep-alive period before closing it
 - [ ] **CONN-03**: New demand arriving during keep-alive reuses the existing WebSocket without reconnecting
-- [ ] **CONN-04**: A demanded connection reconnects after transport failure using cancellable bounded backoff, while an idle connection does not reconnect
-- [ ] **CONN-05**: Commands and operation state are scoped to monotonic connection epochs so stale work cannot cross a reconnect boundary
+- [ ] **CONN-04**: Operation-scoped retry may reconstruct a failed demanded session through a passive cancellable bounded backoff gate, while idle state never initiates connection work
+- [ ] **CONN-05**: A terminal session atomically disposes its operation tree before resubscription, so stale commands and emissions cannot cross into the replacement tree
 - [ ] **CONN-06**: A consumer can observe current and changing connection status without that observation itself creating relay demand
 - [ ] **CONN-07**: The transport handles WebSocket ping, pong, and clean-close behavior correctly
 

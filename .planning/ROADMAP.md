@@ -7,7 +7,7 @@ Rustic Applesauce v0.1.0 progresses through five coarse dependency layers: first
 ## Phases
 
 - [x] **Phase 1: Stream Contracts and Client Surface** - Establish an inert, bounded, typed stream foundation and remove deferred experimental surfaces. (completed 2026-09-01)
-- [ ] **Phase 2: Demand-Driven WebSocket Lifecycle** - Deliver predictable connection demand, reuse, reconnection, epochs, status, control frames, and shutdown.
+- [ ] **Phase 2: Demand-Driven WebSocket Lifecycle** - Deliver predictable connection demand, reuse, operation-scoped retry, passive backoff, status, control frames, and shutdown.
 - [ ] **Phase 3: Typed Single-Relay Operations** - Deliver subscription, finite request, and publish streams with explicit NIP-01 outcomes.
 - [ ] **Phase 4: Pool and Multi-Relay Composition** - Share normalized relay connections and compose fixed and dynamic groups without hiding partial outcomes.
 - [ ] **Phase 5: v0.1.0 Release Validation** - Prove the documented, tested, packaged crate is ready to publish.
@@ -92,14 +92,14 @@ Plans:
 
 ### Phase 2: Demand-Driven WebSocket Lifecycle
 
-**Goal**: Consumers can use a managed Nostr WebSocket whose physical connection lifetime follows operation demand predictably across idle, failure, reconnect, and shutdown states.
+**Goal**: Consumers can use a shared finite Nostr WebSocket session whose physical lifetime follows operation demand predictably across idle, failure, operation-scoped reconstruction, and shutdown states.
 **Depends on**: Phase 1
 **Requirements**: CONN-01, CONN-02, CONN-03, CONN-04, CONN-05, CONN-06, CONN-07
 **Success Criteria** (what must be TRUE):
 
   1. A consumer can connect to a validated `ws://` or `wss://` relay, with the first live demand opening the socket and the last demand starting the configured idle keep-alive before closure.
-  2. Demand returning during keep-alive reuses the existing socket, while transport failure reconnects with cancellable bounded backoff only when demand still exists.
-  3. Work is scoped to monotonic connection epochs so stale commands cannot cross a reconnect boundary.
+  2. Demand returning during keep-alive reuses the existing socket, while operation-scoped retry resubscribes through a passive cancellable bounded backoff gate only while demand exists.
+  3. A failed session atomically disposes its old observable tree before renewed demand constructs a replacement, so stale commands or emissions cannot cross the boundary without downstream generation identifiers.
   4. A consumer can observe current and changing connection status without creating demand.
   5. Ping, pong, clean close, and deterministic shutdown behave correctly in connecting, backoff, idle, and active states.
 
