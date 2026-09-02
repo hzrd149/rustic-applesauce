@@ -1279,6 +1279,22 @@ mod tests {
     assert_eq!(gate.failed_attempts(), 0);
   }
 
+  #[tokio::test(start_paused = true)]
+  async fn state_observation_is_passive_during_idle_and_cooldown() {
+    let connector = Arc::new(PendingConnector { attempts: AtomicUsize::new(0) });
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+    let task = tokio::spawn(driver);
+    let mut first = socket.state();
+    let mut second = socket.state();
+    assert!(matches!(first.next().await, Some(ConnectionState::Dormant)));
+    assert!(matches!(second.next().await, Some(ConnectionState::Dormant)));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 0);
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+  }
+
   #[test]
   fn connection_config_rejects_each_invalid_field() {
     let mut invalid = config();

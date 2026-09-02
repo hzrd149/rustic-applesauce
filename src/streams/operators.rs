@@ -287,7 +287,7 @@ where
 mod tests {
   use super::super::Multicast;
   use super::{
-    combine_latest, distinct_until_changed, retry, share, share_replay, start_with, switch_map,
+    combine_latest, distinct_until_changed, retry, share, share_replay, start_with, switch_map, tap,
     with_latest_from,
   };
   use futures_util::{Stream, StreamExt, stream::iter};
@@ -421,6 +421,45 @@ mod tests {
       vec![Ok(0), Ok(1), Ok(2), Err("boom")]
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
+  }
+
+  #[tokio::test]
+  async fn tap_preserves_values_and_observes_all_terminal_paths() {
+    let next = Arc::new(AtomicUsize::new(0));
+    let complete = Arc::new(AtomicUsize::new(0));
+    let cancel = Arc::new(AtomicUsize::new(0));
+    let tapped = tap(
+      iter([Ok::<_, &'static str>(1), Err("boom")]),
+      {
+        let next = next.clone();
+        move |_| { next.fetch_add(1, Ordering::SeqCst); }
+      },
+      {
+        let complete = complete.clone();
+        move || { complete.fetch_add(1, Ordering::SeqCst); }
+      },
+      {
+        let cancel = cancel.clone();
+        move || { cancel.fetch_add(1, Ordering::SeqCst); }
+      },
+    );
+    assert_eq!(collect(tapped).await, vec![Ok(1), Err("boom")]);
+    assert_eq!(next.load(Ordering::SeqCst), 2);
+    assert_eq!(complete.load(Ordering::SeqCst), 1);
+    assert_eq!(cancel.load(Ordering::SeqCst), 0);
+
+    let mut cancelled = Box::pin(tap(
+      futures_util::stream::pending::<u8>(),
+      |_| {},
+      || {},
+      {
+        let cancel = cancel.clone();
+        move || { cancel.fetch_add(1, Ordering::SeqCst); }
+      },
+    ));
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(1), cancelled.next()).await.is_err());
+    drop(cancelled);
+    assert_eq!(cancel.load(Ordering::SeqCst), 1);
   }
 
   #[tokio::test]
