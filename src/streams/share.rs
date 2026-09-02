@@ -1,6 +1,6 @@
 //! Demand-driven sharing for cold, finite streams.
 
-use super::{BoxStream, Capacity, CapacityError};
+use super::{BoxStream, Capacity, CapacityError, Source};
 use futures_util::{Stream, StreamExt};
 use std::fmt;
 use std::pin::Pin;
@@ -177,6 +177,18 @@ where
       state: ViewState::Cold,
       lease_generation: None,
     }
+  }
+}
+
+impl<T, E> Source for Shared<T, E>
+where
+  T: Clone + Send + 'static,
+  E: Clone + Send + 'static,
+{
+  type Event = Result<T, ShareError<E>>;
+
+  fn events(&self) -> BoxStream<Self::Event> {
+    Box::pin(Shared::events(self))
   }
 }
 
