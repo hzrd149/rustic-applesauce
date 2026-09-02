@@ -617,6 +617,15 @@ impl Shared {
     self.demand.load(Ordering::Acquire) > 0
   }
 
+  fn has_demand_after(&self, id: u64) -> bool {
+    self
+      .active_demands
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|active| *active > id)
+  }
+
   fn should_stop(&self) -> bool {
     self.shutdown.load(Ordering::Acquire)
       || (self.handles.load(Ordering::Acquire) == 0 && !self.has_demand())
@@ -990,6 +999,7 @@ enum OpenExit {
 impl DriverRunner {
   async fn run(mut self) -> Result<(), ConnectionDriverError> {
     let mut attempt = 0u32;
+    let mut retry_after = None;
     loop {
       if self.shared.should_stop() {
         break;
@@ -1008,11 +1018,38 @@ impl DriverRunner {
         continue;
       }
 
+      if let Some(failed_epoch) = retry_after {
+        while !self.shared.should_stop() && !self.shared.has_demand_after(failed_epoch) {
+          self.shared.changed.notified().await;
+        }
+        if self.shared.should_stop() {
+          break;
+        }
+        loop {
+          tokio::select! {
+            _ = self.backoff.wait() => {
+              if self.shared.has_demand_after(failed_epoch) {
+                retry_after = None;
+                break;
+              }
+            }
+            _ = self.shared.changed.notified() => {
+              if self.shared.should_stop() { break; }
+            }
+          }
+          if self.shared.should_stop() {
+            break;
+          }
+        }
+        if self.shared.should_stop() {
+          break;
+        }
+      }
+
       attempt += 1;
       self
         .shared
         .set_state(ConnectionState::Connecting { attempt });
-      self.backoff.wait().await;
       let connection = timeout(
         self.config.connect_timeout,
         self
@@ -1071,7 +1108,8 @@ impl DriverRunner {
                 cause: error.clone(),
                 will_retry,
               });
-              self.wait_for_retry_demand(failed_epoch).await;
+              self.shared.set_state(ConnectionState::Dormant);
+              retry_after = Some(failed_epoch);
               attempt = 0;
               continue;
             }
@@ -1087,7 +1125,8 @@ impl DriverRunner {
             cause: error.clone(),
             will_retry,
           });
-          self.wait_for_retry_demand(failed_epoch).await;
+          self.shared.set_state(ConnectionState::Dormant);
+          retry_after = Some(failed_epoch);
           attempt = 0;
           continue;
         }
@@ -1101,16 +1140,6 @@ impl DriverRunner {
     self.shared.events.send(ConnectionEvent::Cancelled);
     self.shared.set_state(ConnectionState::Stopped);
     Ok(())
-  }
-
-  async fn wait_for_retry_demand(&self, failed_epoch: u64) {
-    self.shared.set_state(ConnectionState::Dormant);
-    while !self.shared.should_stop() {
-      if self.shared.demand_epoch.load(Ordering::Acquire) != failed_epoch {
-        return;
-      }
-      self.shared.changed.notified().await;
-    }
   }
 
   async fn run_open(&mut self, mut transport: BoxTransport, session_id: SessionId) -> OpenExit {
@@ -1784,10 +1813,8 @@ mod tests {
       .incoming
       .send(Err(ConnectionError::Read("reset".into())))
       .unwrap();
-    wait_for_state(&socket, |state| {
-      matches!(state, ConnectionState::BackingOff { .. })
-    })
-    .await;
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
+    let retry = socket.lease();
     tokio::time::advance(Duration::from_secs(1)).await;
     let second_session_id = wait_for_state(
       &socket,
@@ -1805,6 +1832,7 @@ mod tests {
     ));
     assert_eq!(connector.attempts.load(Ordering::SeqCst), 2);
 
+    drop(retry);
     socket.shutdown();
     task.await.unwrap().unwrap();
   }
@@ -1816,10 +1844,10 @@ mod tests {
       managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
-    wait_for_state(&socket, |state| {
-      matches!(state, ConnectionState::BackingOff { .. })
-    })
-    .await;
+    while connector.attempts.load(Ordering::SeqCst) == 0 {
+      tokio::task::yield_now().await;
+    }
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
     drop(lease);
     wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
     tokio::time::advance(Duration::from_secs(20)).await;
@@ -1893,7 +1921,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn clean_remote_close_retries_while_demand_remains() {
+  async fn clean_remote_close_requires_fresh_demand() {
     let (first_transport, first_peer) = fake_transport();
     let (second_transport, _second_peer) = fake_transport();
     let connector = FakeConnector::new(vec![Ok(first_transport), Ok(second_transport)]);
@@ -1905,7 +1933,10 @@ mod tests {
     let lease = socket.lease();
     let first_session_id = lease.wait_open().await.unwrap();
     drop(first_peer.incoming);
-
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
+    yield_driver().await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+    let retry = socket.lease();
     wait_for_state(
       &socket,
       |state| matches!(state, ConnectionState::Open { session_id } if *session_id > first_session_id),
@@ -1913,6 +1944,7 @@ mod tests {
     .await;
     assert_eq!(connector.attempts.load(Ordering::SeqCst), 2);
 
+    drop(retry);
     socket.shutdown();
     task.await.unwrap().unwrap();
   }
