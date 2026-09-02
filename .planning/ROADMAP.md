@@ -103,7 +103,12 @@ Plans:
   4. A consumer can observe current and changing connection status without creating demand.
   5. Ping, pong, clean close, and deterministic shutdown behave correctly in connecting, backoff, idle, and active states.
 
-**Plans**: TBD
+**Plans**: 3 plans
+
+Plans:
+- [ ] 02-01-PLAN.md — Trace cold WebSocket demand through configurable sharing and keep-alive reset.
+- [ ] 02-02-PLAN.md — Compose passive construction backoff, focused state, and epoch-free managed lifecycle.
+- [ ] 02-03-PLAN.md — Complete WebSocket control/teardown semantics and reconcile retained consumers and planning artifacts.
 
 ### Phase 3: Typed Single-Relay Operations
 
