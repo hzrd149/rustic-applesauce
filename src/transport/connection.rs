@@ -26,7 +26,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 pub use crate::streams::StreamError;
 
 /// Identifies one successfully opened transport instance.
-pub type ConnectionEpoch = u64;
+pub type SessionId = u64;
 
 /// Application data carried by the WebSocket.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,10 +110,10 @@ pub enum ConnectionState {
     attempt: u32,
   },
   Open {
-    epoch: ConnectionEpoch,
+    session_id: SessionId,
   },
   KeepingAlive {
-    epoch: ConnectionEpoch,
+    session_id: SessionId,
     until: Instant,
   },
   BackingOff {
@@ -125,7 +125,7 @@ pub enum ConnectionState {
   Stopped,
 }
 
-/// Focused, epoch-free socket construction cooldown state.
+/// Focused, session_id-free socket construction cooldown state.
 #[derive(Clone, Debug)]
 pub enum BackoffState {
   /// A requested construction may proceed immediately.
@@ -142,17 +142,17 @@ pub enum BackoffState {
 }
 
 impl ConnectionState {
-  /// Returns the active transport epoch for open and keep-alive states.
-  pub fn epoch(&self) -> Option<ConnectionEpoch> {
+  /// Returns the active transport session_id for open and keep-alive states.
+  pub fn session_id(&self) -> Option<SessionId> {
     match self {
-      Self::Open { epoch } | Self::KeepingAlive { epoch, .. } => Some(*epoch),
+      Self::Open { session_id } | Self::KeepingAlive { session_id, .. } => Some(*session_id),
       _ => None,
     }
   }
 
   /// Returns whether application frames may currently be sent.
   pub fn is_open(&self) -> bool {
-    self.epoch().is_some()
+    self.session_id().is_some()
   }
 }
 
@@ -160,16 +160,16 @@ impl ConnectionState {
 #[derive(Clone, Debug)]
 pub enum ConnectionEvent {
   Opened {
-    epoch: ConnectionEpoch,
+    session_id: SessionId,
   },
   Frame {
-    epoch: ConnectionEpoch,
+    session_id: SessionId,
     frame: Arc<SocketFrame>,
   },
   Disconnected {
-    epoch: Option<ConnectionEpoch>,
+    session_id: Option<SessionId>,
     cause: Arc<ConnectionError>,
-    retrying: bool,
+    will_retry: bool,
   },
   /// Driver shutdown cancelled observation while the receiver was live.
   Cancelled,
@@ -189,9 +189,9 @@ pub enum ManagedSocketEvent {
 pub enum LeaseSendError {
   NotOpen,
   Saturated,
-  StaleEpoch {
-    expected: ConnectionEpoch,
-    actual: Option<ConnectionEpoch>,
+  StaleSession {
+    expected: SessionId,
+    actual: Option<SessionId>,
   },
   DriverStopped,
   Write(ConnectionError),
@@ -202,10 +202,10 @@ impl fmt::Display for LeaseSendError {
     match self {
       Self::NotOpen => f.write_str("socket is not open"),
       Self::Saturated => f.write_str("connection command queue is saturated"),
-      Self::StaleEpoch { expected, actual } => {
+      Self::StaleSession { expected, actual } => {
         write!(
           f,
-          "connection epoch {expected} is stale (current: {actual:?})"
+          "connection session_id {expected} is stale (current: {actual:?})"
         )
       }
       Self::DriverStopped => f.write_str("connection driver stopped"),
@@ -221,7 +221,7 @@ impl From<LeaseSendError> for SendError {
     match error {
       LeaseSendError::NotOpen => Self::NotOpen,
       LeaseSendError::Saturated => Self::Failed("connection command queue is saturated".into()),
-      LeaseSendError::StaleEpoch { .. } => Self::Stale,
+      LeaseSendError::StaleSession { .. } => Self::Stale,
       LeaseSendError::DriverStopped => Self::Stopped,
       LeaseSendError::Write(error) => Self::Failed(error.to_string()),
     }
@@ -299,7 +299,7 @@ struct BackoffMemory {
 
 /// Passive, cloneable gate that delays requested construction after failures.
 ///
-/// The gate owns no reconnect loop: [`ConstructionBackoff::wait`] only waits
+/// The gate owns no renew loop: [`ConstructionBackoff::wait`] only waits
 /// while its caller remains alive, and dropping that future cancels the timer.
 #[derive(Clone, Debug)]
 pub struct ConstructionBackoff {
@@ -558,7 +558,7 @@ impl Sink<SocketFrame> for TokioTransport {
 
 enum Command {
   Send {
-    epoch: ConnectionEpoch,
+    session_id: SessionId,
     frame: SocketFrame,
     result: oneshot::Sender<Result<(), LeaseSendError>>,
   },
@@ -643,7 +643,7 @@ impl ManagedSocket {
   }
 
   /// Subscribes before sampling the latest lifecycle state, closing the gap
-  /// between observing an open epoch and registering for later transitions.
+  /// between observing an open session_id and registering for later transitions.
   pub(crate) fn subscribe_with_state(&self) -> (SocketEvents, ConnectionState) {
     let events = self.subscribe();
     let state = self.current_state();
@@ -665,22 +665,22 @@ impl ManagedSocket {
     self.shared.state.get()
   }
 
-  /// Enqueues a frame for the currently open epoch without waiting for its
+  /// Enqueues a frame for the currently open session_id without waiting for its
   /// write acknowledgement. This is intended for best-effort cleanup from a
   /// stream's `Drop` implementation.
   pub fn try_send(&self, frame: SocketFrame) -> Result<(), LeaseSendError> {
-    let epoch = self
+    let session_id = self
       .shared
       .state
       .get()
-      .epoch()
+      .session_id()
       .ok_or(LeaseSendError::NotOpen)?;
     let (result, _response) = oneshot::channel();
     self
       .shared
       .commands
       .try_send(Command::Send {
-        epoch,
+        session_id,
         frame,
         result,
       })
@@ -690,17 +690,17 @@ impl ManagedSocket {
       })
   }
 
-  /// Sends a frame only if `expected_epoch` is still the active transport.
-  pub(crate) fn send_at_epoch(
+  /// Sends a frame only if `expected_session_id` is still the active transport.
+  pub(crate) fn send_at_session_id(
     &self,
-    expected_epoch: ConnectionEpoch,
+    expected_session_id: SessionId,
     frame: SocketFrame,
   ) -> BoxFuture<'static, Result<(), SendError>> {
     let socket = self.clone();
     Box::pin(async move {
       socket
         .lease()
-        .send(expected_epoch, frame)
+        .send(expected_session_id, frame)
         .await
         .map_err(map_send_error)
     })
@@ -737,8 +737,8 @@ impl Sender for ManagedSocket {
     let socket = self.clone();
     Box::pin(async move {
       let lease = socket.lease();
-      let epoch = lease.wait_open().await.map_err(map_send_error)?;
-      lease.send(epoch, frame).await.map_err(map_send_error)
+      let session_id = lease.wait_open().await.map_err(map_send_error)?;
+      lease.send(session_id, frame).await.map_err(map_send_error)
     })
   }
 
@@ -757,7 +757,7 @@ fn map_send_error(error: LeaseSendError) -> SendError {
   match error {
     LeaseSendError::NotOpen => SendError::NotOpen,
     LeaseSendError::Saturated => SendError::Failed("connection command queue is saturated".into()),
-    LeaseSendError::StaleEpoch { .. } => SendError::Stale,
+    LeaseSendError::StaleSession { .. } => SendError::Stale,
     LeaseSendError::DriverStopped => SendError::Stopped,
     LeaseSendError::Write(error) => SendError::Failed(error.to_string()),
   }
@@ -775,30 +775,30 @@ impl ConnectionLease {
     Self { shared }
   }
 
-  /// Waits until the driver has an open transport and returns its epoch.
-  pub async fn wait_open(&self) -> Result<ConnectionEpoch, LeaseSendError> {
+  /// Waits until the driver has an open transport and returns its session_id.
+  pub async fn wait_open(&self) -> Result<SessionId, LeaseSendError> {
     let settled = self
       .shared
       .state
-      .wait_for(|state| state.epoch().is_some() || matches!(state, ConnectionState::Stopped))
+      .wait_for(|state| state.session_id().is_some() || matches!(state, ConnectionState::Stopped))
       .await;
-    settled.epoch().ok_or(LeaseSendError::DriverStopped)
+    settled.session_id().ok_or(LeaseSendError::DriverStopped)
   }
 
-  /// Writes only if `epoch` is still the active transport epoch.
-  /// Sends a frame only if the supplied epoch is still current.
-  /// Sends a frame only if the supplied epoch is still current.
+  /// Writes only if `session_id` is still the active transport session_id.
+  /// Sends a frame only if the supplied session_id is still current.
+  /// Sends a frame only if the supplied session_id is still current.
   pub async fn send(
     &self,
-    epoch: ConnectionEpoch,
+    session_id: SessionId,
     frame: SocketFrame,
   ) -> Result<(), LeaseSendError> {
-    let actual = self.shared.state.get().epoch();
+    let actual = self.shared.state.get().session_id();
     match actual {
-      Some(actual) if actual == epoch => {}
+      Some(actual) if actual == session_id => {}
       Some(actual) => {
-        return Err(LeaseSendError::StaleEpoch {
-          expected: epoch,
+        return Err(LeaseSendError::StaleSession {
+          expected: session_id,
           actual: Some(actual),
         });
       }
@@ -810,7 +810,7 @@ impl ConnectionLease {
       .shared
       .commands
       .send(Command::Send {
-        epoch,
+        session_id,
         frame,
         result,
       })
@@ -834,18 +834,18 @@ pub struct SocketEvents {
 }
 
 impl SocketEvents {
-  /// Waits until the shared transport opens and returns its current epoch.
-  pub async fn wait_open(&self) -> Result<ConnectionEpoch, LeaseSendError> {
+  /// Waits until the shared transport opens and returns its current session_id.
+  pub async fn wait_open(&self) -> Result<SessionId, LeaseSendError> {
     self.lease.wait_open().await
   }
 
-  /// Sends a frame only if the supplied epoch is still current.
+  /// Sends a frame only if the supplied session_id is still current.
   pub async fn send(
     &self,
-    epoch: ConnectionEpoch,
+    session_id: SessionId,
     frame: SocketFrame,
   ) -> Result<(), LeaseSendError> {
-    self.lease.send(epoch, frame).await
+    self.lease.send(session_id, frame).await
   }
 }
 
@@ -919,7 +919,7 @@ pub fn managed_socket_with_connector(
     connector,
     shared,
     commands: command_rx,
-    epoch: 0,
+    session_id: 0,
   };
   let driver = SocketDriver {
     future: Box::pin(runner.run()),
@@ -933,7 +933,7 @@ struct DriverRunner {
   connector: Arc<dyn TransportConnector>,
   shared: Arc<Shared>,
   commands: mpsc::Receiver<Command>,
-  epoch: ConnectionEpoch,
+  session_id: SessionId,
 }
 
 enum OpenExit {
@@ -1001,23 +1001,26 @@ impl DriverRunner {
 
       match connected {
         Ok(transport) => {
-          self.epoch = self.epoch.wrapping_add(1).max(1);
+          self.session_id = self.session_id.wrapping_add(1).max(1);
           attempt = 0;
-          let epoch = self.epoch;
-          self.shared.set_state(ConnectionState::Open { epoch });
-          self.shared.events.send(ConnectionEvent::Opened { epoch });
-          match self.run_open(transport, epoch).await {
+          let session_id = self.session_id;
+          self.shared.set_state(ConnectionState::Open { session_id });
+          self
+            .shared
+            .events
+            .send(ConnectionEvent::Opened { session_id });
+          match self.run_open(transport, session_id).await {
             OpenExit::Idle => continue,
             OpenExit::Stop => break,
             OpenExit::Disconnected(error) => {
-              let retrying = self.shared.has_demand() && !self.shared.should_stop();
+              let will_retry = self.shared.has_demand() && !self.shared.should_stop();
               let error = Arc::new(error);
               self.shared.events.send(ConnectionEvent::Disconnected {
-                epoch: Some(epoch),
+                session_id: Some(session_id),
                 cause: error.clone(),
-                retrying,
+                will_retry,
               });
-              if retrying {
+              if will_retry {
                 let _ = self.back_off(1, error).await;
                 attempt = 0;
                 continue;
@@ -1026,14 +1029,14 @@ impl DriverRunner {
           }
         }
         Err(error) => {
-          let retrying = self.shared.has_demand() && !self.shared.should_stop();
+          let will_retry = self.shared.has_demand() && !self.shared.should_stop();
           let error = Arc::new(error);
           self.shared.events.send(ConnectionEvent::Disconnected {
-            epoch: None,
+            session_id: None,
             cause: error.clone(),
-            retrying,
+            will_retry,
           });
-          if retrying && self.back_off(attempt, error).await {
+          if will_retry && self.back_off(attempt, error).await {
             continue;
           }
         }
@@ -1072,7 +1075,7 @@ impl DriverRunner {
     }
   }
 
-  async fn run_open(&mut self, mut transport: BoxTransport, epoch: ConnectionEpoch) -> OpenExit {
+  async fn run_open(&mut self, mut transport: BoxTransport, session_id: SessionId) -> OpenExit {
     let mut idle_until = None;
     loop {
       let changed = self.shared.changed.notified();
@@ -1085,14 +1088,14 @@ impl DriverRunner {
       match (has_demand, idle_until) {
         (true, Some(_)) => {
           idle_until = None;
-          self.shared.set_state(ConnectionState::Open { epoch });
+          self.shared.set_state(ConnectionState::Open { session_id });
         }
         (false, None) => {
           let until = Instant::now() + self.config.idle_timeout;
           idle_until = Some(until);
           self
             .shared
-            .set_state(ConnectionState::KeepingAlive { epoch, until });
+            .set_state(ConnectionState::KeepingAlive { session_id, until });
         }
         _ => {}
       }
@@ -1102,7 +1105,7 @@ impl DriverRunner {
           match incoming {
             Some(Ok(frame)) => {
               self.shared.events.send(ConnectionEvent::Frame {
-                epoch,
+                session_id,
                 frame: Arc::new(frame),
               });
             }
@@ -1116,11 +1119,11 @@ impl DriverRunner {
             return OpenExit::Stop;
           };
           match command {
-            Command::Send { epoch: requested, frame, result } => {
-              if requested != epoch {
-                let _ = result.send(Err(LeaseSendError::StaleEpoch {
+            Command::Send { session_id: requested, frame, result } => {
+              if requested != session_id {
+                let _ = result.send(Err(LeaseSendError::StaleSession {
                   expected: requested,
-                  actual: Some(epoch),
+                  actual: Some(session_id),
                 }));
                 continue;
               }
@@ -1545,10 +1548,10 @@ mod tests {
     let task = tokio::spawn(driver);
     let mut first = socket.subscribe();
     let mut second = socket.subscribe();
-    let epoch = first.wait_open().await.unwrap();
+    let session_id = first.wait_open().await.unwrap();
 
     first
-      .send(epoch, SocketFrame::Text("outbound".into()))
+      .send(session_id, SocketFrame::Text("outbound".into()))
       .await
       .unwrap();
     assert_eq!(
@@ -1605,24 +1608,24 @@ mod tests {
       managed_socket_with_connector("wss://example.test", config(), connector).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
-    let epoch = lease.wait_open().await.unwrap();
+    let session_id = lease.wait_open().await.unwrap();
     drop(lease);
     wait_for_state(&socket, |state| {
-      matches!(state, ConnectionState::KeepingAlive { epoch: current, .. } if *current == epoch)
+      matches!(state, ConnectionState::KeepingAlive { session_id: current, .. } if *current == session_id)
     })
     .await;
 
     tokio::time::advance(Duration::from_secs(4)).await;
     let replacement = socket.lease();
-    assert_eq!(replacement.wait_open().await.unwrap(), epoch);
+    assert_eq!(replacement.wait_open().await.unwrap(), session_id);
     assert!(matches!(
       wait_for_state(&socket, |state| matches!(state, ConnectionState::Open { .. })).await,
-      ConnectionState::Open { epoch: current } if current == epoch
+      ConnectionState::Open { session_id: current } if current == session_id
     ));
 
     drop(replacement);
     wait_for_state(&socket, |state| {
-      matches!(state, ConnectionState::KeepingAlive { epoch: current, .. } if *current == epoch)
+      matches!(state, ConnectionState::KeepingAlive { session_id: current, .. } if *current == session_id)
     })
     .await;
     tokio::time::advance(Duration::from_secs(5)).await;
@@ -1634,7 +1637,7 @@ mod tests {
   }
 
   #[tokio::test(start_paused = true)]
-  async fn reconnects_with_new_epoch_and_rejects_stale_send() {
+  async fn renews_with_new_session_id_and_rejects_stale_send() {
     let (first_transport, first_peer) = fake_transport();
     let (second_transport, _second_peer) = fake_transport();
     let connector = FakeConnector::new(vec![Ok(first_transport), Ok(second_transport)]);
@@ -1642,7 +1645,7 @@ mod tests {
       managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
-    let first_epoch = lease.wait_open().await.unwrap();
+    let first_session_id = lease.wait_open().await.unwrap();
 
     first_peer
       .incoming
@@ -1653,19 +1656,19 @@ mod tests {
     })
     .await;
     tokio::time::advance(Duration::from_secs(1)).await;
-    let second_epoch = wait_for_state(
+    let second_session_id = wait_for_state(
       &socket,
-      |state| matches!(state, ConnectionState::Open { epoch } if *epoch > first_epoch),
+      |state| matches!(state, ConnectionState::Open { session_id } if *session_id > first_session_id),
     )
     .await
-    .epoch()
+    .session_id()
     .unwrap();
 
     assert!(matches!(
       lease
-        .send(first_epoch, SocketFrame::Text("do not replay".into()))
+        .send(first_session_id, SocketFrame::Text("do not replay".into()))
         .await,
-      Err(LeaseSendError::StaleEpoch { actual: Some(actual), .. }) if actual == second_epoch
+      Err(LeaseSendError::StaleSession { actual: Some(actual), .. }) if actual == second_session_id
     ));
     assert_eq!(connector.attempts.load(Ordering::SeqCst), 2);
 
@@ -1767,12 +1770,12 @@ mod tests {
       managed_socket_with_connector("wss://example.test", cfg, connector.clone()).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
-    let first_epoch = lease.wait_open().await.unwrap();
+    let first_session_id = lease.wait_open().await.unwrap();
     drop(first_peer.incoming);
 
     wait_for_state(
       &socket,
-      |state| matches!(state, ConnectionState::Open { epoch } if *epoch > first_epoch),
+      |state| matches!(state, ConnectionState::Open { session_id } if *session_id > first_session_id),
     )
     .await;
     assert_eq!(connector.attempts.load(Ordering::SeqCst), 2);
