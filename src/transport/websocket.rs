@@ -122,7 +122,7 @@ impl ColdWebSocket {
 
 #[cfg(test)]
 mod tests {
-  use super::{ColdWebSocket, WebSocketError};
+  use super::{ColdWebSocket, WebSocketClose, WebSocketConfig, WebSocketError, classify_close};
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -136,5 +136,34 @@ mod tests {
       ));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+  }
+
+  #[test]
+  fn websocket_limits_and_close_timeout_are_validated() {
+    let config = WebSocketConfig::default();
+    assert!(config.max_message_size > 0);
+    assert!(config.max_frame_size > 0);
+    assert!(config.write_buffer_size > 0);
+    assert!(!config.close_timeout.is_zero());
+
+    let mut invalid = config;
+    invalid.max_message_size = 0;
+    assert!(invalid.validate().is_err());
+  }
+
+  #[test]
+  fn only_normal_close_completes_without_error() {
+    assert_eq!(classify_close(Some((1000, "done"))), Ok(WebSocketClose::Normal));
+    for code in [1001, 1002, 1003, 1007, 1008, 1009, 1011, 1006] {
+      assert!(matches!(
+        classify_close(Some((code, "peer reason"))),
+        Err(WebSocketError::RemoteClose { code: Some(actual), reason })
+          if actual == code && reason == "peer reason"
+      ));
+    }
+    assert!(matches!(
+      classify_close(None),
+      Err(WebSocketError::RemoteClose { code: None, .. })
+    ));
   }
 }
