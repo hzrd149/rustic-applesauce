@@ -12,6 +12,7 @@ use futures_util::{Future, Sink, SinkExt, Stream, StreamExt};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -259,6 +260,102 @@ impl BackoffConfig {
     let exponent = failed_attempt.saturating_sub(1) as i32;
     let seconds = self.initial_delay.as_secs_f64() * self.multiplier.powi(exponent);
     Duration::from_secs_f64(seconds.min(self.max_delay.as_secs_f64()))
+  }
+}
+
+/// A terminal outcome that contributes to socket-construction backoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionFailure {
+  /// Validation, DNS, TCP, TLS, or WebSocket setup failed.
+  Setup,
+  /// An established transport failed while reading or writing.
+  Transport,
+  /// The peer ended the session without a clean WebSocket close.
+  AbnormalClose,
+}
+
+#[derive(Debug)]
+struct BackoffMemory {
+  failed_attempts: u32,
+  retry_at: Option<Instant>,
+  opened_at: Option<Instant>,
+}
+
+/// Passive, cloneable gate that delays requested construction after failures.
+///
+/// The gate owns no reconnect loop: [`ConstructionBackoff::wait`] only waits
+/// while its caller remains alive, and dropping that future cancels the timer.
+#[derive(Clone, Debug)]
+pub struct ConstructionBackoff {
+  config: BackoffConfig,
+  stable_interval: Duration,
+  memory: Arc<Mutex<BackoffMemory>>,
+}
+
+impl ConstructionBackoff {
+  /// Creates an inert gate with no accumulated failure history.
+  pub fn new(config: BackoffConfig, stable_interval: Duration) -> Self {
+    Self {
+      config,
+      stable_interval,
+      memory: Arc::new(Mutex::new(BackoffMemory {
+        failed_attempts: 0,
+        retry_at: None,
+        opened_at: None,
+      })),
+    }
+  }
+
+  /// Waits until construction is allowed, rechecking authoritative state.
+  pub async fn wait(&self) {
+    loop {
+      let deadline = self.memory.lock().unwrap().retry_at;
+      match deadline {
+        Some(deadline) if deadline > Instant::now() => tokio::time::sleep_until(deadline).await,
+        _ => return,
+      }
+    }
+  }
+
+  /// Records a classified failure and advances the deterministic bounded delay.
+  pub fn record_failure(&self, _failure: ConnectionFailure) {
+    let mut memory = self.memory.lock().unwrap();
+    memory.failed_attempts = memory.failed_attempts.saturating_add(1);
+    memory.retry_at = Some(Instant::now() + self.config.delay(memory.failed_attempts));
+    memory.opened_at = None;
+  }
+
+  /// Starts stability accounting without erasing prior failure history.
+  pub fn record_open(&self) {
+    self.memory.lock().unwrap().opened_at = Some(Instant::now());
+  }
+
+  /// Applies the stable-session reset if the same open interval survived.
+  pub fn refresh_stability(&self) {
+    let mut memory = self.memory.lock().unwrap();
+    if memory
+      .opened_at
+      .is_some_and(|opened| Instant::now().duration_since(opened) >= self.stable_interval)
+    {
+      memory.failed_attempts = 0;
+      memory.retry_at = None;
+    }
+  }
+
+  /// Returns the accumulated classified failure count.
+  pub fn failed_attempts(&self) -> u32 {
+    self.memory.lock().unwrap().failed_attempts
+  }
+
+  /// Returns the time remaining before requested construction may proceed.
+  pub fn remaining_cooldown(&self) -> Duration {
+    self
+      .memory
+      .lock()
+      .unwrap()
+      .retry_at
+      .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+      .unwrap_or_default()
   }
 }
 
