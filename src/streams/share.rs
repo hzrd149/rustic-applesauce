@@ -460,4 +460,89 @@ mod tests {
     tokio::task::yield_now().await;
     assert_eq!(drops.load(Ordering::SeqCst), 1);
   }
+
+  #[tokio::test]
+  async fn terminal_reaches_current_views_before_fresh_generation() {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&opens);
+    let shared = Shared::new(
+      move || {
+        let generation = observed.fetch_add(1, Ordering::SeqCst);
+        Box::pin(stream::iter(if generation == 0 {
+          vec![Ok(1), Err("ended")]
+        } else {
+          vec![Ok(2)]
+        })) as BoxStream<_>
+      },
+      ShareConfig::new(8),
+    )
+    .unwrap();
+    let mut first = shared.events();
+    let mut second = shared.events();
+
+    assert_eq!(first.next().await, Some(Ok(1)));
+    assert_eq!(second.next().await, Some(Ok(1)));
+    assert!(matches!(first.next().await, Some(Err(_))));
+    assert!(matches!(second.next().await, Some(Err(_))));
+    let mut later = shared.events();
+    assert_eq!(later.next().await, Some(Ok(2)));
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+  }
+
+  #[tokio::test]
+  async fn terminal_policy_is_independent_from_final_drop_policy() {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&opens);
+    let shared = Shared::new(
+      move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Box::pin(stream::iter([Err::<u8, _>("ended")])) as BoxStream<_>
+      },
+      ShareConfig::new(8)
+        .with_error_reset(ResetPolicy::Delayed(std::time::Duration::from_secs(60)))
+        .with_ref_count_reset(ResetPolicy::Immediate),
+    )
+    .unwrap();
+    let mut first = shared.events();
+
+    assert!(matches!(first.next().await, Some(Err(_))));
+    drop(first);
+    let mut later = shared.events();
+    assert!(matches!(later.next().await, Some(Err(_))));
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn stale_terminal_timer_cannot_reset_replacement_generation() {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&opens);
+    let shared = Shared::new(
+      move || {
+        let generation = observed.fetch_add(1, Ordering::SeqCst);
+        if generation == 0 {
+          Box::pin(stream::iter([Err::<u8, _>("ended")])) as BoxStream<_>
+        } else {
+          Box::pin(async_stream::stream! {
+            std::future::pending::<()>().await;
+            yield Ok::<u8, &'static str>(0);
+          }) as BoxStream<_>
+        }
+      },
+      ShareConfig::new(8)
+        .with_error_reset(ResetPolicy::Delayed(std::time::Duration::from_secs(10)))
+        .with_ref_count_reset(ResetPolicy::Immediate),
+    )
+    .unwrap();
+    let mut first = shared.events();
+    assert!(matches!(first.next().await, Some(Err(_))));
+    drop(first);
+    let mut replacement = shared.events();
+    assert!(replacement.next().now_or_never().is_none());
+
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    tokio::task::yield_now().await;
+    let mut sibling = shared.events();
+    assert!(sibling.next().now_or_never().is_none());
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+  }
 }
