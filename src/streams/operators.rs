@@ -16,6 +16,73 @@ use super::{BoxStream, Driver, Multicast, Replay, StreamError};
 use async_stream::stream;
 use futures_util::{Stream, StreamExt, pin_mut, stream::iter};
 use std::pin::Pin;
+use std::task::{Context, Poll};
+
+/// Transparently observes values and terminal lifecycle without changing them.
+pub fn tap<S, N, C, X>(source: S, on_next: N, on_complete: C, on_cancel: X) -> Tap<S, N, C, X>
+where
+  S: Stream,
+  N: FnMut(&S::Item),
+  C: FnMut(),
+  X: FnMut(),
+{
+  Tap {
+    source: Box::pin(source),
+    on_next,
+    on_complete,
+    on_cancel,
+    terminated: false,
+  }
+}
+
+/// Stream returned by [`tap`].
+pub struct Tap<S: Stream, N, C, X: FnMut()> {
+  source: Pin<Box<S>>,
+  on_next: N,
+  on_complete: C,
+  on_cancel: X,
+  terminated: bool,
+}
+
+impl<S, N, C, X> Stream for Tap<S, N, C, X>
+where
+  S: Stream,
+  N: FnMut(&S::Item) + Unpin,
+  C: FnMut() + Unpin,
+  X: FnMut() + Unpin,
+{
+  type Item = S::Item;
+
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
+    match this.source.as_mut().poll_next(cx) {
+      Poll::Ready(Some(value)) => {
+        (this.on_next)(&value);
+        Poll::Ready(Some(value))
+      }
+      Poll::Ready(None) => {
+        if !this.terminated {
+          this.terminated = true;
+          (this.on_complete)();
+        }
+        Poll::Ready(None)
+      }
+      Poll::Pending => Poll::Pending,
+    }
+  }
+}
+
+impl<S, N, C, X> Drop for Tap<S, N, C, X>
+where
+  S: Stream,
+  X: FnMut(),
+{
+  fn drop(&mut self) {
+    if !self.terminated {
+      (self.on_cancel)();
+    }
+  }
+}
 
 /// Emits `value`, then everything `source` emits.
 ///
@@ -287,8 +354,8 @@ where
 mod tests {
   use super::super::Multicast;
   use super::{
-    combine_latest, distinct_until_changed, retry, share, share_replay, start_with, switch_map, tap,
-    with_latest_from,
+    combine_latest, distinct_until_changed, retry, share, share_replay, start_with, switch_map,
+    tap, with_latest_from,
   };
   use futures_util::{Stream, StreamExt, stream::iter};
   use std::sync::Arc;
@@ -432,15 +499,21 @@ mod tests {
       iter([Ok::<_, &'static str>(1), Err("boom")]),
       {
         let next = next.clone();
-        move |_| { next.fetch_add(1, Ordering::SeqCst); }
+        move |_| {
+          next.fetch_add(1, Ordering::SeqCst);
+        }
       },
       {
         let complete = complete.clone();
-        move || { complete.fetch_add(1, Ordering::SeqCst); }
+        move || {
+          complete.fetch_add(1, Ordering::SeqCst);
+        }
       },
       {
         let cancel = cancel.clone();
-        move || { cancel.fetch_add(1, Ordering::SeqCst); }
+        move || {
+          cancel.fetch_add(1, Ordering::SeqCst);
+        }
       },
     );
     assert_eq!(collect(tapped).await, vec![Ok(1), Err("boom")]);
@@ -448,16 +521,17 @@ mod tests {
     assert_eq!(complete.load(Ordering::SeqCst), 1);
     assert_eq!(cancel.load(Ordering::SeqCst), 0);
 
-    let mut cancelled = Box::pin(tap(
-      futures_util::stream::pending::<u8>(),
-      |_| {},
-      || {},
-      {
-        let cancel = cancel.clone();
-        move || { cancel.fetch_add(1, Ordering::SeqCst); }
-      },
-    ));
-    assert!(tokio::time::timeout(std::time::Duration::from_millis(1), cancelled.next()).await.is_err());
+    let mut cancelled = Box::pin(tap(futures_util::stream::pending::<u8>(), |_| {}, || {}, {
+      let cancel = cancel.clone();
+      move || {
+        cancel.fetch_add(1, Ordering::SeqCst);
+      }
+    }));
+    assert!(
+      tokio::time::timeout(std::time::Duration::from_millis(1), cancelled.next())
+        .await
+        .is_err()
+    );
     drop(cancelled);
     assert_eq!(cancel.load(Ordering::SeqCst), 1);
   }
