@@ -125,6 +125,22 @@ pub enum ConnectionState {
   Stopped,
 }
 
+/// Focused, epoch-free socket construction cooldown state.
+#[derive(Clone, Debug)]
+pub enum BackoffState {
+  /// A requested construction may proceed immediately.
+  Ready,
+  /// Requested construction waits until this bounded deadline.
+  CoolingDown {
+    /// Number of consecutive classified failures.
+    failed_attempts: u32,
+    /// Earliest time another requested construction may start.
+    retry_at: Instant,
+    /// Failure responsible for the current cooldown.
+    cause: Arc<ConnectionError>,
+  },
+}
+
 impl ConnectionState {
   /// Returns the active transport epoch for open and keep-alive states.
   pub fn epoch(&self) -> Option<ConnectionEpoch> {
@@ -552,6 +568,7 @@ struct Shared {
   commands: mpsc::Sender<Command>,
   events: Multicast<ConnectionEvent>,
   state: Latest<ConnectionState>,
+  backoff: Latest<BackoffState>,
   demand: AtomicUsize,
   handles: AtomicUsize,
   shutdown: AtomicBool,
@@ -569,6 +586,23 @@ impl Shared {
   }
 
   fn set_state(&self, state: ConnectionState) {
+    match &state {
+      ConnectionState::BackingOff {
+        attempt,
+        retry_at,
+        error,
+      } => {
+        self.backoff.set(BackoffState::CoolingDown {
+          failed_attempts: *attempt,
+          retry_at: *retry_at,
+          cause: error.clone(),
+        });
+      }
+      ConnectionState::Dormant | ConnectionState::Open { .. } | ConnectionState::Stopped => {
+        self.backoff.set(BackoffState::Ready);
+      }
+      _ => {}
+    }
     self.state.set(state);
   }
 }
@@ -619,6 +653,11 @@ impl ManagedSocket {
   /// Watches only the latest lifecycle state and does not create demand.
   pub fn state(&self) -> BoxStream<ConnectionState> {
     self.shared.state.subscribe()
+  }
+
+  /// Watches socket-construction cooldown without creating connection demand.
+  pub fn backoff_state(&self) -> BoxStream<BackoffState> {
+    self.shared.backoff.subscribe()
   }
 
   /// Returns the latest lifecycle state without creating connection demand.
@@ -860,10 +899,12 @@ pub fn managed_socket_with_connector(
     ManagedSocketSetupError::InvalidConfig(ConnectionConfigError::ZeroEventCapacity)
   })?;
   let state_tx = Latest::new(ConnectionState::Dormant);
+  let backoff_tx = Latest::new(BackoffState::Ready);
   let shared = Arc::new(Shared {
     commands: command_tx,
     events: event_tx,
     state: state_tx,
+    backoff: backoff_tx,
     demand: AtomicUsize::new(0),
     handles: AtomicUsize::new(1),
     shutdown: AtomicBool::new(false),
@@ -1302,12 +1343,17 @@ mod tests {
 
   #[tokio::test]
   async fn pending_handshake_shutdown_releases_resources_without_late_effects() {
-    let connector = Arc::new(PendingConnector { attempts: AtomicUsize::new(0) });
+    let connector = Arc::new(PendingConnector {
+      attempts: AtomicUsize::new(0),
+    });
     let (socket, driver) =
       managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
-    wait_for_state(&socket, |state| matches!(state, ConnectionState::Connecting { .. })).await;
+    wait_for_state(&socket, |state| {
+      matches!(state, ConnectionState::Connecting { .. })
+    })
+    .await;
     let mut backoff = socket.backoff_state();
     assert!(matches!(backoff.next().await, Some(BackoffState::Ready)));
     socket.shutdown();
