@@ -1,72 +1,90 @@
 ---
 phase: 02-demand-driven-websocket-lifecycle
-verified: 2026-09-02T20:00:00Z
+verified: 2026-09-02T21:07:52Z
 status: gaps_found
-score: 2/7 must-haves verified
-behavior_unverified: 0
+score: 1/7 must-haves verified
+behavior_unverified: 4
 overrides_applied: 0
+re_verification:
+  previous_status: gaps_found
+  previous_score: 2/7
+  gaps_closed:
+    - "Managed setup now rejects non-ws/wss endpoints and forwards bounded WebSocket configuration."
+    - "Managed keep-alive now defaults to 60 seconds and terminal reconstruction requires renewed demand."
+    - "ConstructionBackoff is invoked by production connection construction."
+    - "Production transport and relay APIs no longer expose lifecycle identifiers."
+  gaps_remaining:
+    - "The driver-lifetime outbound queue can carry a command across a failed session boundary."
+    - "Premature WebSocket EOF is classified as clean completion on the managed path."
+    - "The managed path does not compose the planned generic Shared primitive."
+    - "Most managed and relay tests, including three gap-plan acceptance tests, are compiled out."
+  regressions: []
 gaps:
-  - truth: "A consumer connects through one validated, bounded ws/wss managed WebSocket path."
+  - truth: "A terminal session atomically disposes its complete operation tree before replacement, so stale commands cannot cross the boundary."
     status: failed
-    reason: "ColdWebSocket validates schemes and configures tungstenite bounds, but the exported ManagedSocket path does not use ColdWebSocket and calls connect_async directly."
+    reason: "The outbound mpsc queue belongs to the whole SocketDriver. A command admitted while Open can remain queued when run_open selects a disconnect, then be consumed by a replacement transport."
     artifacts:
-      - path: "src/transport/websocket.rs"
-        issue: "Substantive but orphaned from ManagedSocket and the retained relay stack."
       - path: "src/transport/connection.rs"
-        issue: "managed_socket_with_connector checks request syntax but not ws/wss scheme; TokioWebSocketConnector bypasses WebSocketConfig bounds."
+        issue: "Shared.commands and DriverRunner.commands span every physical session; terminal paths neither close nor drain a session-local queue."
     missing:
-      - "Wire the validated ColdWebSocket/configured tungstenite adapter into the public managed connection path."
-      - "Reject every non-ws/wss endpoint before connector allocation on the actual public path."
-  - truth: "The shared public session uses the locked 60-second default keep-alive and reconstructs only through operation demand."
+      - "Bind command admission/receiving to one finite session and reject its queued commands before reconstruction."
+      - "Add an active race test proving a dying session's queued command cannot reach its replacement."
+  - truth: "Ping, pong, clean close, abnormal close, and bounded shutdown behave correctly on the actual managed path."
     status: failed
-    reason: "The reusable Shared primitive has the planned policy, but ManagedSocket is a separate implementation with a 30-second default and a persistent driver-owned reconnect loop."
+    reason: "TokioTransport returns None when the WebSocket ends without a close frame, and DriverRunner treats every None as Completed, bypassing abnormal-close reporting and backoff."
+    artifacts:
+      - path: "src/transport/connection.rs"
+        issue: "Poll::Ready(None) is normal completion without proof that code 1000 was observed."
+      - path: "src/transport/websocket.rs"
+        issue: "Its separate classifier treats missing close data as abnormal, exposing contradictory adapter semantics."
+    missing:
+      - "Classify EOF without an observed normal close as a typed abnormal error."
+      - "Add an active managed-path peer-drop test."
+  - truth: "The exported managed connection is composed from the planned generic Shared finite-session primitive."
+    status: failed
+    reason: "The manager defines an unrelated private struct named Shared and never imports or constructs crate::streams::share::Shared."
     artifacts:
       - path: "src/streams/share.rs"
-        issue: "Substantive and tested, but not consumed by ManagedSocket, Nip01Codec, Relay, or the demo."
+        issue: "Substantive and tested but not wired into the managed path."
       - path: "src/transport/connection.rs"
-        issue: "ConnectionConfig defaults idle_timeout to 30 seconds; DriverRunner autonomously reconnects while demand remains."
+        issue: "No generic Shared import or Shared::new call exists."
     missing:
-      - "Compose the public managed session from Shared with the locked 60-second transport default."
-      - "Remove driver-owned retry/reconnect and make reconstruction occur only when a retrying operation resubscribes."
-  - truth: "Retrying operation demand reconstructs failed finite sessions through the passive cancellable bounded ConstructionBackoff gate."
+      - "Wire generic Shared into the managed path, or formally revise the contract and prove equivalent finite-tree ownership."
+  - truth: "Phase requirements are protected by active managed-path and relay regression tests."
     status: failed
-    reason: "ConstructionBackoff is only exercised directly by its unit tests. Production DriverRunner never constructs or calls it and instead implements its own back_off loop."
+    reason: "Large suites are behind #[cfg(any())]. Three 02-04 acceptance tests exist in source but are absent from cargo test --lib -- --list."
     artifacts:
       - path: "src/transport/connection.rs"
-        issue: "ConstructionBackoff has no production call sites; DriverRunner::back_off owns the retry timer and reconnection decision."
-    missing:
-      - "Wire ConstructionBackoff upstream of the cold session factory."
-      - "Delete or bypass the transport-owned reconnect loop."
-  - truth: "A terminal session disposes the old operation tree before replacement, with no public downstream epoch or generation identifier."
-    status: failed
-    reason: "The public transport and relay surfaces expose SessionId and epoch/generation correlation, and the same long-lived DriverRunner survives failures and reconnects."
-    artifacts:
-      - path: "src/transport/connection.rs"
-        issue: "Public ConnectionState, ConnectionEvent, ConnectionLease, SocketEvents, and errors expose SessionId; the runner increments it across reconnects."
+        issue: "The tests module at line 1152 is always disabled."
       - path: "src/relay/protocol.rs"
-        issue: "Public ParentSignal, RawRelaySocket, RelayEvent, RelayCapabilities, TypedRelaySocket, and ReqEvent expose epoch/generation APIs and values."
+        issue: "Most historical protocol regression coverage is always disabled."
     missing:
-      - "Replace the retained long-lived connection tree with terminal finite trees reconstructed by downstream operation retry."
-      - "Remove public downstream session/epoch/generation identifiers and epoch-qualified send/event APIs."
-  - truth: "Ping, Pong, clean close, and deterministic bounded shutdown work on the actual managed WebSocket path."
-    status: failed
-    reason: "The ColdWebSocket helper classifies code 1000 normally, but ManagedSocket uses another adapter that maps every Close frame to RemoteClosed and retries it. Its close_timeout is unused and shutdown awaits transport.close() without a bound."
-    artifacts:
-      - path: "src/transport/websocket.rs"
-        issue: "close_timeout is validated but never used; tests exercise a pure classify_close helper rather than a peer handshake or teardown."
-      - path: "src/transport/connection.rs"
-        issue: "TokioTransport maps normal Close to an error, and shutdown/idle close awaits have no timeout."
-    missing:
-      - "Use one WebSocket adapter for the managed path, treat code 1000 as normal, and retain abnormal code/reason."
-      - "Drive local close until peer response or the configured timeout, then force release."
+      - "Port valid tests to the epoch-free API under #[cfg(test)] and delete obsolete tests."
+behavior_unverified_items:
+  - truth: "CONN-01: managed ws/wss validation and first-demand bounded construction."
+    test: "Activate public_managed_path_uses_validated_bounded_cold_share."
+    expected: "No allocation before demand; first demand creates one bounded transport."
+    why_human: "Production wiring is present, but the planned managed-path test is compiled out."
+  - truth: "CONN-02: final demand starts the managed 60-second keep-alive."
+    test: "Exercise final release against ManagedSocket with paused time."
+    expected: "The socket remains open until 60 seconds and then closes."
+    why_human: "The active 60-second test covers generic Shared only."
+  - truth: "CONN-03: managed demand returning during keep-alive reuses the physical socket."
+    test: "Activate last_demand_starts_keepalive_and_new_demand_cancels_it."
+    expected: "Renewed demand cancels idle closure and connector count stays one."
+    why_human: "The managed test is in the disabled suite."
+  - truth: "CONN-04: retry waits through passive cancellable backoff only while renewed demand exists."
+    test: "Activate terminal_session_requires_retry_resubscription and cancelled_cooldown_never_constructs."
+    expected: "No work occurs until newer demand; dropping it prevents construction."
+    why_human: "Both plan acceptance tests are compiled out."
 ---
 
 # Phase 2: Demand-Driven WebSocket Lifecycle Verification Report
 
 **Phase Goal:** Consumers can use a shared finite Nostr WebSocket session whose physical lifetime follows operation demand predictably across idle, failure, operation-scoped reconstruction, and shutdown states.
-**Verified:** 2026-09-02T20:00:00Z
+**Verified:** 2026-09-02T21:07:52Z
 **Status:** gaps_found
-**Re-verification:** No — initial verification
+**Re-verification:** Yes — after gap closure plans 02-04 and 02-05
 
 ## Goal Achievement
 
@@ -74,130 +92,126 @@ gaps:
 
 | # | Truth | Status | Evidence |
 |---|---|---|---|
-| 1 | CONN-01: the public managed path validates ws/wss and applies bounded WebSocket configuration | ✗ FAILED | `ColdWebSocket` validates schemes at `websocket.rs:159-177` and configures tungstenite at `websocket.rs:192-200`, but `managed_socket_with_connector` only calls `into_client_request` at `connection.rs:882-895`; its native connector calls unconfigured `connect_async` at `connection.rs:476-483`. No production `ColdWebSocket` call site exists. |
-| 2 | CONN-02: first live demand opens the socket and final demand starts the configured idle policy | ✗ FAILED | The legacy manager is demand-aware (`connection.rs:946-999`, `1078-1100`), but its public default is 30 seconds (`connection.rs:393-402`), contradicting locked D-07's 60-second transport default. The separate `Shared` 60-second tests do not wire into this path. |
-| 3 | CONN-03: demand returning during keep-alive reuses the existing socket | ✓ VERIFIED | Production `run_open` clears `idle_until` and returns to `Open` without reconnecting (`connection.rs:1087-1100`); `last_demand_starts_keepalive_and_new_demand_cancels_it` passed. |
-| 4 | CONN-04: operation-scoped retry uses a passive cancellable bounded backoff gate, with no idle work | ✗ FAILED | `ConstructionBackoff` has no production uses outside its own tests. `DriverRunner::run` decides `will_retry` and calls its driver-owned `back_off` loop (`connection.rs:1015-1041`, `1055-1076`). The passing `clean_remote_close_retries_while_demand_remains` test proves the prohibited behavior. |
-| 5 | CONN-05: terminal trees are atomically replaced and no identifiers leak downstream | ✗ FAILED | `DriverRunner` remains alive and increments `session_id` (`connection.rs:946-1027`). Public `ConnectionState`/`ConnectionEvent` expose it (`connection.rs:105-176`). Public relay APIs expose `open_generation`, `send_at_epoch`, `RelayEvent::Message.epoch`, `connection_generations`, generation-qualified sends, and `ReqEvent::Opened.epoch` (`protocol.rs:17-130`, `360-468`, `651-656`). |
-| 6 | CONN-06: current and changing connection/backoff state can be observed without demand | ✓ VERIFIED | `state()` and `backoff_state()` only subscribe to `Latest` subjects (`connection.rs:653-665`); `state_observation_is_passive_during_idle_and_cooldown` passed. |
-| 7 | CONN-07: control frames, clean close, and bounded local shutdown are correct on the managed path | ✗ FAILED | The actual `TokioTransport` filters Ping/Pong but maps every Close to `RemoteClosed` (`connection.rs:491-515`). The cold helper's `close_timeout` is never used (`websocket.rs:60-105`, `180-225`), and driver teardown awaits `transport.close()` without timeout (`connection.rs:1083-1085`, `1116-1119`). |
+| 1 | CONN-01: public managed ws/wss validation, bounded configuration, lazy construction | ⚠️ PRESENT_BEHAVIOR_UNVERIFIED | Setup validates config and `ColdWebSocket` before channel allocation (`connection.rs:860-872`); native connector forwards bounds (`connection.rs:470-489`). Its planned public-path test is disabled. |
+| 2 | CONN-02: first demand opens and final demand starts the 60-second idle policy | ⚠️ PRESENT_BEHAVIOR_UNVERIFIED | Default is 60 seconds (`connection.rs:378-388`) and construction/idle are demand-gated (`connection.rs:928-966`, `1069-1132`), but managed tests are disabled. |
+| 3 | CONN-03: returning demand during keep-alive reuses the socket | ⚠️ PRESENT_BEHAVIOR_UNVERIFIED | `run_open` clears `idle_until` without reconstructing (`connection.rs:1081-1095`); the managed test is disabled. |
+| 4 | CONN-04: operation retry uses passive cancellable bounded backoff with no idle construction | ⚠️ PRESENT_BEHAVIOR_UNVERIFIED | Production creates/waits on `ConstructionBackoff` only after newer demand (`connection.rs:893-1029`); cancellation/resubscription tests are disabled. |
+| 5 | CONN-05: terminal tree is atomic and stale work cannot cross | ✗ FAILED | Lifecycle IDs are gone, but the driver-lifetime queue (`connection.rs:580-582`, `872-900`) survives terminal exits and can be consumed after reconstruction (`connection.rs:1019-1047`, `1069-1132`). |
+| 6 | CONN-06: status is passively observable | ✓ VERIFIED | State methods subscribe only to `Latest` (`connection.rs:668-677`); active passive-observation test passes. |
+| 7 | CONN-07: control, close, and bounded shutdown behavior is correct | ✗ FAILED | Ping/Pong, close frames, and close timeout exist, but raw EOF returns `None` (`connection.rs:508-535`) and becomes clean completion (`connection.rs:1097-1106`). |
 
-**Score:** 2/7 truths verified (0 present, behavior-unverified)
+**Score:** 1/7 truths verified (4 present, behavior-unverified)
 
-## Required Artifacts
+### Required Artifacts
 
 | Artifact | Expected | Status | Details |
 |---|---|---|---|
-| `src/streams/share.rs` | Generic demand-driven share/reset ownership | ⚠️ ORPHANED | Exists, substantive, and unit-tested, but no managed transport/relay/demo production call site uses `Shared`. |
-| `src/streams/operators.rs` | Transparent tap and retry composition | ⚠️ PARTIAL | `tap` is substantive and tested, but it is not used to compose public connection state; the manager sets state directly. |
-| `src/transport/websocket.rs` | Validated bounded finite WebSocket | ⚠️ ORPHANED | Exists and contains real native I/O, but the public `managed_socket`/relay path uses the separate `TokioTransport`. Local close timeout is not implemented. |
-| `src/transport/connection.rs` | Passive gate, focused state, finite managed composition | ✗ WRONG IMPLEMENTATION | Focused state exists, but production uses the older persistent driver/reconnect/session-ID architecture. |
-| `src/transport/mod.rs` | Curated epoch-free transport exports | ✗ FAILED | Wildcard-exports public `SessionId` and all session-bearing connection types. |
-| `src/relay/protocol.rs` | Epoch-free retained relay bridge | ✗ FAILED | Public epoch/generation traits, fields, capabilities, and operations remain. |
-| `COVERAGE.md` | Complete source/decision audit | ⚠️ CONTRADICTED | Claims implementation that direct source inspection disproves, including D-02, D-10, D-21, and D-23. |
+| `src/streams/share.rs` | Generic share/reset ownership | ⚠️ ORPHANED | Substantive with eight active tests; exported manager does not construct it. |
+| `src/streams/operators.rs` | Tap/retry composition | ✓ VERIFIED | Substantive; active operator tests pass. |
+| `src/transport/websocket.rs` | Bounded finite WebSocket/close helpers | ✓ VERIFIED | Bounds and timeout are wired; duplicate adapter semantics still diverge. |
+| `src/transport/connection.rs` | Public finite managed lifecycle | ✗ PARTIAL | Most wiring exists, but command ownership crosses sessions and core tests are disabled. |
+| `src/transport/mod.rs` | Curated epoch-free exports | ✓ VERIFIED | Explicit exports contain no lifecycle identifiers. |
+| `src/relay/protocol.rs` | Epoch-free relay boundary | ⚠️ PARTIAL | Production is identifier-free; most regression tests are disabled. |
+| `src/demos/relay_websocket.rs` | Retained consumer composition | ✓ VERIFIED | Builds managed socket/driver and composes codec, multiplex, and Relay. |
+| `COVERAGE.md` | Coverage rationale | ✓ VERIFIED | Exists and is substantive. |
 
-## Key Link Verification
+### Key Link Verification
 
 | From | To | Via | Status | Details |
 |---|---|---|---|---|
-| `src/transport/websocket.rs` | `src/streams/share.rs` | cold session factory under sharing | ✗ NOT_WIRED | No cross-reference or composition call exists. The automated pattern probe was a false positive because it searched broad words in either file. |
-| `src/streams/share.rs` | bounded multicast behavior | broadcast-based bounded generation | ✓ WIRED | `Shared` constructs a bounded broadcast channel and owns source/reset tasks. |
-| `src/transport/connection.rs` | `src/transport/websocket.rs` | bounded cold factory behind passive gate | ✗ NOT_WIRED | `connection.rs` neither imports nor invokes `ColdWebSocket`, `WebSocketConfig`, or its session factory. |
-| `src/transport/connection.rs` | passive state subjects | state/backoff observation | ✓ WIRED | `Latest<ConnectionState>` and `Latest<BackoffState>` are updated and exposed without a demand lease. |
-| `src/relay/protocol.rs` | `src/transport/connection.rs` | epoch-free typed duplex | ✗ PARTIAL | The relay consumes `ManagedSocket`, but specifically translates `SessionId` into generation/epoch APIs rather than removing them. |
-| `src/transport/websocket.rs` | tokio-tungstenite | bounded control/close adapter | ⚠️ PARTIAL | Bounds and incoming control filtering are wired inside the orphaned cold session. The close deadline is not used and the live managed path uses a different adapter. |
+| `connection.rs` | `websocket.rs` | validation, bounded configuration, close timeout | ✓ WIRED | Imports/uses `ColdWebSocket`, `WebSocketConfig`, and `bounded_close`. |
+| `connection.rs` | generic `streams::Shared` | demand-owned public session | ✗ NOT_WIRED | No generic Shared import or constructor; the private manager struct is unrelated. |
+| `connection.rs` | `ConstructionBackoff` | retry construction gate | ✓ WIRED | Created at setup; wait/record/refresh are used by the runner. |
+| `relay/protocol.rs` | `ManagedSocket` | unqualified events/sends | ✓ WIRED | `RawRelaySocket` maps frame events and uses identifier-free sends. |
+| `relay_websocket.rs` | `Relay` | managed composition | ✓ WIRED | Demo composes the public managed stack and drives its driver. |
 
-## Data-Flow Trace (Level 4)
-
-This is an infrastructure phase rather than a rendered-data phase. The relevant runtime flow is connector/session composition:
+### Data-Flow Trace (Level 4)
 
 | Artifact | Runtime value | Source | Produces real behavior | Status |
 |---|---|---|---|---|
-| `ColdWebSocket` | bounded WebSocket frames | `connect_async_with_config` | Yes, if polled directly | ⚠️ DISCONNECTED from public managed stack |
-| `ManagedSocket` | connection frames/status | `DriverRunner` → unconfigured `TokioWebSocketConnector` | Yes | ✗ FLOWS THROUGH WRONG LIFECYCLE |
-| `ConstructionBackoff` | passive cooldown | direct caller-owned future | Only unit tests call it | ✗ DISCONNECTED |
-| `Shared` | finite generation values | supplied cold factory | Only isolated tests use the intended WebSocket-shaped lifecycle | ✗ DISCONNECTED |
+| `ManagedSocket` | demand/outbound frames | Relay operation or lease | Yes | ⚠️ FLOWING, but queue ownership crosses session boundary |
+| `TokioWebSocketConnector` | bounded frames | `connect_async_with_config` | Yes | ✓ FLOWING |
+| connection/backoff state | passive latest state | Driver transitions | Yes | ✓ FLOWING |
+| generic `streams::Shared` | reset-controlled source values | cold factory | Isolated only | ✗ DISCONNECTED from manager |
 
-## Behavioral Spot-Checks
+### Behavioral Spot-Checks
 
 | Behavior | Command | Result | Status |
 |---|---|---|---|
-| Workspace behavior | `cargo test --all-targets` | 84 passed, 0 failed | ✓ PASS (compilation/regression only) |
+| Workspace tests | `cargo test --all-targets` | 54 passed, 0 failed | ✓ PASS, disabled modules excluded |
+| Documentation tests | `cargo test --doc` | 2 passed | ✓ PASS |
 | Formatting | `cargo fmt --all -- --check` | exit 0 | ✓ PASS |
 | Warnings | `cargo clippy --all-targets -- -D warnings` | exit 0 | ✓ PASS |
-| Documentation tests | `cargo test --doc` | 2 passed | ✓ PASS |
-| No downstream epoch/generation API | `rg -n 'epoch|generation|SessionId|session_id' src/transport src/relay/protocol.rs` | Extensive public matches | ✗ FAIL |
-| Passive backoff is production-wired | production call-site search for `ConstructionBackoff::{wait,record_*}` | Calls occur only in `connection.rs` unit tests | ✗ FAIL |
+| Managed tracer enumerates | planned exact test lookup | absent | ✗ FAIL |
+| Retry/cancellation tests enumerate | two planned exact test lookups | both absent | ✗ FAIL |
 
-## Probe Execution
+### Probe Execution
 
-No Phase 02 probe script is declared or present. Step 7c: SKIPPED (no probe contract).
+No Phase 02 probe is declared or present. Step 7c: SKIPPED.
 
-## Requirements Coverage
+### Requirements Coverage
 
 | Requirement | Source Plans | Status | Evidence |
 |---|---|---|---|
-| CONN-01 | 02-01, 02-03 | ✗ BLOCKED | Validated/bounded cold implementation is not the exported managed relay path. |
-| CONN-02 | 02-01, 02-02 | ✗ BLOCKED | Demand transitions exist, but locked 60-second default is not on the consumer path. |
-| CONN-03 | 02-01, 02-02 | ✓ SATISFIED | Production keep-alive reuse test passes and code preserves the open transport. |
-| CONN-04 | 02-02, 02-03 | ✗ BLOCKED | Retry remains transport/driver-owned; passive gate is unwired. |
-| CONN-05 | 02-01, 02-02, 02-03 | ✗ BLOCKED | Long-lived tree and downstream identifiers remain public. |
-| CONN-06 | 02-02, 02-03 | ✓ SATISFIED | Latest-value status/backoff observation does not lease demand. |
-| CONN-07 | 02-03 | ✗ BLOCKED | Actual managed path mishandles normal close and lacks bounded close teardown. |
+| CONN-01 | 01, 03, 04 | ? NEEDS BEHAVIORAL EVIDENCE | Wiring present; public-path test disabled. |
+| CONN-02 | 01, 02, 04 | ? NEEDS BEHAVIORAL EVIDENCE | State machine present; managed tests disabled. |
+| CONN-03 | 01, 02 | ? NEEDS BEHAVIORAL EVIDENCE | Code present; active test covers only generic Share. |
+| CONN-04 | 02, 03, 04, 05 | ? NEEDS BEHAVIORAL EVIDENCE | Gate wired; cancellation/retry tests disabled. |
+| CONN-05 | 01, 02, 03, 05 | ✗ BLOCKED | Driver-global command queue can cross sessions. |
+| CONN-06 | 02, 03 | ✓ SATISFIED | Active passive-observation test passes. |
+| CONN-07 | 03, 04 | ✗ BLOCKED | Unframed EOF silently completes. |
 
-No Phase 02 requirements are orphaned from the three plan frontmatters.
+All seven Phase 02 requirements appear in PLAN frontmatter; none is orphaned. REQUIREMENTS.md still marks CONN-03 and CONN-06 pending; CONN-06 now has direct active evidence.
 
-## Test Quality Audit
+### Test Quality Audit
 
-| Test File | Linked Req | Active | Skipped | Circular | Assertion Level | Verdict |
-|---|---|---:|---:|---|---|---|
-| `src/streams/share.rs` | CONN-02/03/05 | 8 | 0 | No | Behavioral | Strong for isolated `Shared`; insufficient for public-stack wiring. |
-| `src/transport/connection.rs` | CONN-02/03/04/05/06 | 17 | 0 | No | Behavioral | Several tests prove the legacy reconnect/session-ID design, contradicting locked Phase 02 semantics. |
-| `src/transport/websocket.rs` | CONN-01/07 | 3 | 0 | No | Value/helper | No fake-peer Ping/Pong test or bounded local-close test exists; `close_timeout` is only checked for nonzero. |
-| `src/relay/protocol.rs` | CONN-05 | 19 | 0 | No | Weak source substring | `retained_wire_protocol_is_epoch_free` checks only three narrowly constructed forbidden spellings while the same file publicly exposes many epoch/generation identifiers. BLOCKER. |
+| Test File | Linked Req | Active | Disabled | Assertion Level | Verdict |
+|---|---|---:|---:|---|---|
+| `src/streams/share.rs` | 02/03/05 | 8 | 0 | Behavioral | Strong in isolation; not managed wiring. |
+| `src/transport/connection.rs` | 01-07 | 2 | large module | Passive observation only | 🛑 BLOCKER: gap-plan acceptance tests excluded. |
+| `src/transport/websocket.rs` | 01/07 | 5 | 0 | Value + behavioral helper | No managed premature-EOF coverage. |
+| `src/relay/protocol.rs` | 05 | 2 | large module | Behavioral + source assertion | ⚠️ Most request/publish coverage excluded. |
 
-**Disabled tests on requirements:** 0  
-**Circular patterns detected:** 0  
-**Insufficient or misleading assertions:** 2 — blocker because they are the claimed enforcement for CONN-05/07 prohibitions.
+No disabled test is reported by the harness because `#[cfg(any())]` removes both modules before test discovery. No circular expected-value generation was found.
 
-## Prohibition Verification
+### Prohibition Verification
 
-All PLAN prohibitions are test-tier. They therefore fail closed when enforcement is absent or misleading:
+- No public lifecycle identifiers: verified by active production-region enforcement.
+- Passive observation creates no demand: verified by an active managed test.
+- No autonomous reconnect: source requires a newer demand sequence, but behavioral enforcement is disabled.
+- No stale tree work: violated by driver-global command ownership.
+- Control frames stay internal and buffers are bounded: verified; premature EOF remains incorrect.
 
-- **No detached/reconnect ownership after reset:** unverified/violated — the public `SocketDriver` owns reconnection and survives session failure.
-- **No public connection epoch/generation identifier:** unverified/violated — public session IDs and relay epoch/generation APIs remain.
-- **No transport-owned reconnect loop:** unverified/violated — `DriverRunner::run` and `back_off` implement it directly.
-- **Observation must not create demand:** verified by active behavior test.
-- **Control frames must not reach applications:** partially demonstrated in two adapters, but the plan-promised fake-peer control test is absent.
-- **No unbounded WebSocket buffers:** unverified on the actual managed path because it calls `connect_async` without `WebSocketConfig`.
-
-## Anti-Patterns Found
+### Anti-Patterns Found
 
 | File | Line | Pattern | Severity | Impact |
 |---|---:|---|---|---|
-| `src/transport/connection.rs` | 946 | Parallel legacy lifecycle implementation | 🛑 Blocker | Bypasses the newly added cold/share/passive-gate architecture. |
-| `src/relay/protocol.rs` | 945 | Misleading source-search test | 🛑 Blocker | Test named epoch-free passes while public epoch/generation APIs remain in the same file. |
-| `src/transport/websocket.rs` | 60 | Configuration field with no behavioral use (`close_timeout`) | 🛑 Blocker | Local close can wait without the promised bound. |
+| `connection.rs` | 580-582 | Driver-lifetime command queue | 🛑 Blocker | Stale command can execute on replacement. |
+| `connection.rs` | 531-535 | Premature EOF is normal completion | 🛑 Blocker | Abnormal loss evades error/backoff. |
+| `connection.rs` | 1152 | `#[cfg(any())]` disables requirement tests | 🛑 Blocker | Acceptance commands cannot run. |
+| `protocol.rs` | 696 | `#[cfg(any())]` disables broad relay tests | ⚠️ Warning | Migration regression coverage is lost. |
+| `connection.rs` | 431-434 | WebSocket validation errors map to `ZeroEventCapacity` | ⚠️ Warning | Typed diagnostics misidentify invalid bounds/timeouts. |
+| connection/websocket adapters | — | Duplicate native terminal adaptation | ⚠️ Warning | EOF semantics already diverged. |
 
-No `TBD`, `FIXME`, `XXX`, ignored tests, or placeholder markers were found in phase-owned source files.
+No `TBD`, `FIXME`, `XXX`, ignored tests, or placeholders were found in phase-owned production source.
 
-## Decision Coverage
+### Decision Coverage
 
-The automated decision-coverage heuristic reported 24/24 CONTEXT decisions honored. This is non-blocking and text-based. Direct behavioral verification contradicts several of those textual matches: D-02, D-07, D-10, D-12, D-21, and D-23 are not true on the public managed relay path.
+The advisory text heuristic reports 24/24 CONTEXT decisions honored. Code-level stale-command and generic-Shared discrepancies remain authoritative.
 
-## Human Verification Required
+### Human Verification Required
 
-None. This is a foundation/infrastructure phase, and the blocking discrepancies are deterministically observable in source and tests.
+Not separately requested because `gaps_found` takes precedence. Four behavior-unverified invariants remain in frontmatter. This foundation phase has no visual/user-facing flow.
 
-## Deferred-Item Filter
+### Deferred-Item Filter
 
-Phase 3 owns NIP-01 operation policy and typed operations, but it does not explicitly promise to replace Phase 2's transport-owned reconnect loop, wire the cold/bounded adapter, implement bounded local close, or remove public generation identifiers. Moreover, those are explicit Phase 2 success criteria and locked decisions. No blocker is deferred.
+Phase 3 owns typed operation semantics, but Phase 2 explicitly owns finite-tree disposal and WebSocket close behavior. No blocker is explicitly deferred by a later phase.
 
-## Gaps Summary
+### Gaps Summary
 
-The phase created several useful primitives, but did not replace the consumer-facing lifecycle with them. `Shared`, `ColdWebSocket`, and `ConstructionBackoff` pass isolated tests while the exported `ManagedSocket` and retained relay continue using the prior persistent reconnect/session-ID architecture. The actual managed adapter bypasses WebSocket bounds, treats normal close as failure, and has no bounded close handshake. These are goal-level blockers, not documentation discrepancies.
+Gap plans repaired most original wiring: public bounds, 60-second keep-alive, renewed-demand backoff, timed close, and identifier removal. The phase goal remains blocked because command ownership is not finite-session scoped, premature EOF is misclassified, the promised generic sharing link is absent, and managed acceptance coverage is compiled out.
 
 ---
 
-_Verified: 2026-09-02T20:00:00Z_  
+_Verified: 2026-09-02T21:07:52Z_
 _Verifier: the agent (gsd-verifier)_
