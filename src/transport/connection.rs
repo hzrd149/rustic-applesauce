@@ -12,6 +12,7 @@ use futures_util::{Future, Sink, SinkExt, Stream, StreamExt};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -122,6 +123,22 @@ pub enum ConnectionState {
   },
   ShuttingDown,
   Stopped,
+}
+
+/// Focused, epoch-free socket construction cooldown state.
+#[derive(Clone, Debug)]
+pub enum BackoffState {
+  /// A requested construction may proceed immediately.
+  Ready,
+  /// Requested construction waits until this bounded deadline.
+  CoolingDown {
+    /// Number of consecutive classified failures.
+    failed_attempts: u32,
+    /// Earliest time another requested construction may start.
+    retry_at: Instant,
+    /// Failure responsible for the current cooldown.
+    cause: Arc<ConnectionError>,
+  },
 }
 
 impl ConnectionState {
@@ -259,6 +276,102 @@ impl BackoffConfig {
     let exponent = failed_attempt.saturating_sub(1) as i32;
     let seconds = self.initial_delay.as_secs_f64() * self.multiplier.powi(exponent);
     Duration::from_secs_f64(seconds.min(self.max_delay.as_secs_f64()))
+  }
+}
+
+/// A terminal outcome that contributes to socket-construction backoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionFailure {
+  /// Validation, DNS, TCP, TLS, or WebSocket setup failed.
+  Setup,
+  /// An established transport failed while reading or writing.
+  Transport,
+  /// The peer ended the session without a clean WebSocket close.
+  AbnormalClose,
+}
+
+#[derive(Debug)]
+struct BackoffMemory {
+  failed_attempts: u32,
+  retry_at: Option<Instant>,
+  opened_at: Option<Instant>,
+}
+
+/// Passive, cloneable gate that delays requested construction after failures.
+///
+/// The gate owns no reconnect loop: [`ConstructionBackoff::wait`] only waits
+/// while its caller remains alive, and dropping that future cancels the timer.
+#[derive(Clone, Debug)]
+pub struct ConstructionBackoff {
+  config: BackoffConfig,
+  stable_interval: Duration,
+  memory: Arc<Mutex<BackoffMemory>>,
+}
+
+impl ConstructionBackoff {
+  /// Creates an inert gate with no accumulated failure history.
+  pub fn new(config: BackoffConfig, stable_interval: Duration) -> Self {
+    Self {
+      config,
+      stable_interval,
+      memory: Arc::new(Mutex::new(BackoffMemory {
+        failed_attempts: 0,
+        retry_at: None,
+        opened_at: None,
+      })),
+    }
+  }
+
+  /// Waits until construction is allowed, rechecking authoritative state.
+  pub async fn wait(&self) {
+    loop {
+      let deadline = self.memory.lock().unwrap().retry_at;
+      match deadline {
+        Some(deadline) if deadline > Instant::now() => tokio::time::sleep_until(deadline).await,
+        _ => return,
+      }
+    }
+  }
+
+  /// Records a classified failure and advances the deterministic bounded delay.
+  pub fn record_failure(&self, _failure: ConnectionFailure) {
+    let mut memory = self.memory.lock().unwrap();
+    memory.failed_attempts = memory.failed_attempts.saturating_add(1);
+    memory.retry_at = Some(Instant::now() + self.config.delay(memory.failed_attempts));
+    memory.opened_at = None;
+  }
+
+  /// Starts stability accounting without erasing prior failure history.
+  pub fn record_open(&self) {
+    self.memory.lock().unwrap().opened_at = Some(Instant::now());
+  }
+
+  /// Applies the stable-session reset if the same open interval survived.
+  pub fn refresh_stability(&self) {
+    let mut memory = self.memory.lock().unwrap();
+    if memory
+      .opened_at
+      .is_some_and(|opened| Instant::now().duration_since(opened) >= self.stable_interval)
+    {
+      memory.failed_attempts = 0;
+      memory.retry_at = None;
+    }
+  }
+
+  /// Returns the accumulated classified failure count.
+  pub fn failed_attempts(&self) -> u32 {
+    self.memory.lock().unwrap().failed_attempts
+  }
+
+  /// Returns the time remaining before requested construction may proceed.
+  pub fn remaining_cooldown(&self) -> Duration {
+    self
+      .memory
+      .lock()
+      .unwrap()
+      .retry_at
+      .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+      .unwrap_or_default()
   }
 }
 
@@ -455,6 +568,7 @@ struct Shared {
   commands: mpsc::Sender<Command>,
   events: Multicast<ConnectionEvent>,
   state: Latest<ConnectionState>,
+  backoff: Latest<BackoffState>,
   demand: AtomicUsize,
   handles: AtomicUsize,
   shutdown: AtomicBool,
@@ -472,6 +586,23 @@ impl Shared {
   }
 
   fn set_state(&self, state: ConnectionState) {
+    match &state {
+      ConnectionState::BackingOff {
+        attempt,
+        retry_at,
+        error,
+      } => {
+        self.backoff.set(BackoffState::CoolingDown {
+          failed_attempts: *attempt,
+          retry_at: *retry_at,
+          cause: error.clone(),
+        });
+      }
+      ConnectionState::Dormant | ConnectionState::Open { .. } | ConnectionState::Stopped => {
+        self.backoff.set(BackoffState::Ready);
+      }
+      _ => {}
+    }
     self.state.set(state);
   }
 }
@@ -522,6 +653,11 @@ impl ManagedSocket {
   /// Watches only the latest lifecycle state and does not create demand.
   pub fn state(&self) -> BoxStream<ConnectionState> {
     self.shared.state.subscribe()
+  }
+
+  /// Watches socket-construction cooldown without creating connection demand.
+  pub fn backoff_state(&self) -> BoxStream<BackoffState> {
+    self.shared.backoff.subscribe()
   }
 
   /// Returns the latest lifecycle state without creating connection demand.
@@ -763,10 +899,12 @@ pub fn managed_socket_with_connector(
     ManagedSocketSetupError::InvalidConfig(ConnectionConfigError::ZeroEventCapacity)
   })?;
   let state_tx = Latest::new(ConnectionState::Dormant);
+  let backoff_tx = Latest::new(BackoffState::Ready);
   let shared = Arc::new(Shared {
     commands: command_tx,
     events: event_tx,
     state: state_tx,
+    backoff: backoff_tx,
     demand: AtomicUsize::new(0),
     handles: AtomicUsize::new(1),
     shutdown: AtomicBool::new(false),
@@ -1138,6 +1276,91 @@ mod tests {
         max_delay: Duration::from_secs(10),
       },
     }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cooldown_wait_is_cancelled_when_all_demand_drops() {
+    let gate = ConstructionBackoff::new(BackoffConfig::default(), Duration::from_secs(60));
+    gate.record_failure(ConnectionFailure::Setup);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let waiter = {
+      let gate = gate.clone();
+      let calls = calls.clone();
+      tokio::spawn(async move {
+        gate.wait().await;
+        calls.fetch_add(1, Ordering::SeqCst);
+      })
+    };
+    tokio::task::yield_now().await;
+    waiter.abort();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gate.failed_attempts(), 1);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn stable_session_resets_bounded_backoff() {
+    let gate = ConstructionBackoff::new(
+      BackoffConfig {
+        initial_delay: Duration::from_secs(1),
+        multiplier: 2.0,
+        max_delay: Duration::from_secs(3),
+      },
+      Duration::from_secs(60),
+    );
+    gate.record_failure(ConnectionFailure::Transport);
+    gate.record_failure(ConnectionFailure::AbnormalClose);
+    assert_eq!(gate.remaining_cooldown(), Duration::from_secs(2));
+    gate.record_open();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    gate.refresh_stability();
+    assert_eq!(gate.failed_attempts(), 2);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    gate.refresh_stability();
+    assert_eq!(gate.failed_attempts(), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn state_observation_is_passive_during_idle_and_cooldown() {
+    let connector = Arc::new(PendingConnector {
+      attempts: AtomicUsize::new(0),
+    });
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+    let task = tokio::spawn(driver);
+    let mut first = socket.state();
+    let mut second = socket.state();
+    assert!(matches!(first.next().await, Some(ConnectionState::Dormant)));
+    assert!(matches!(
+      second.next().await,
+      Some(ConnectionState::Dormant)
+    ));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 0);
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn pending_handshake_shutdown_releases_resources_without_late_effects() {
+    let connector = Arc::new(PendingConnector {
+      attempts: AtomicUsize::new(0),
+    });
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+    let task = tokio::spawn(driver);
+    let lease = socket.lease();
+    wait_for_state(&socket, |state| {
+      matches!(state, ConnectionState::Connecting { .. })
+    })
+    .await;
+    let mut backoff = socket.backoff_state();
+    assert!(matches!(backoff.next().await, Some(BackoffState::Ready)));
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+    drop(lease);
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+    assert!(matches!(socket.current_state(), ConnectionState::Stopped));
   }
 
   #[test]
