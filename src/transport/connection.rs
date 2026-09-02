@@ -7,7 +7,7 @@
 use crate::streams::{
   BoxStream, DriverError, Duplex, Latest, Multicast, SendError, Sender, Source,
 };
-use crate::transport::websocket::{ColdWebSocket, WebSocketConfig};
+use crate::transport::websocket::{ColdWebSocket, WebSocketConfig, bounded_close};
 use futures_util::future::BoxFuture;
 use futures_util::{Future, Sink, SinkExt, Stream, StreamExt};
 use std::collections::HashSet;
@@ -45,6 +45,11 @@ pub enum ConnectionError {
   Read(String),
   Write(String),
   RemoteClosed(Option<String>),
+  /// Peer close retaining the received RFC 6455 code and reason.
+  RemoteClose {
+    code: u16,
+    reason: String,
+  },
 }
 
 impl fmt::Display for ConnectionError {
@@ -56,6 +61,9 @@ impl fmt::Display for ConnectionError {
       Self::Write(error) => write!(f, "socket write failed: {error}"),
       Self::RemoteClosed(Some(reason)) => write!(f, "remote closed the socket: {reason}"),
       Self::RemoteClosed(None) => f.write_str("remote closed the socket"),
+      Self::RemoteClose { code, reason } => {
+        write!(f, "remote closed the socket ({code}): {reason}")
+      }
     }
   }
 }
@@ -536,14 +544,14 @@ impl Stream for TokioTransport {
           return Poll::Ready(Some(Ok(SocketFrame::Binary(bytes.to_vec()))));
         }
         Poll::Ready(Some(Ok(Message::Close(frame)))) => {
-          let reason = frame.map(|frame| {
-            if frame.reason.is_empty() {
-              frame.code.to_string()
-            } else {
-              format!("{}: {}", frame.code, frame.reason)
-            }
-          });
-          return Poll::Ready(Some(Err(ConnectionError::RemoteClosed(reason))));
+          return match frame {
+            Some(frame) if u16::from(frame.code) == 1000 => Poll::Ready(None),
+            Some(frame) => Poll::Ready(Some(Err(ConnectionError::RemoteClose {
+              code: u16::from(frame.code),
+              reason: frame.reason.to_string(),
+            }))),
+            None => Poll::Ready(Some(Err(ConnectionError::RemoteClosed(None)))),
+          };
         }
         Poll::Ready(Some(Ok(Message::Ping(_)))) | Poll::Ready(Some(Ok(Message::Pong(_)))) => {
           let _ = Pin::new(&mut self.socket).poll_flush(cx);
@@ -1148,7 +1156,7 @@ impl DriverRunner {
       let changed = self.shared.changed.notified();
       tokio::pin!(changed);
       if self.shared.should_stop() {
-        let _ = transport.close().await;
+        let _ = bounded_close(self.config.websocket.close_timeout, transport.close()).await;
         return OpenExit::Stop;
       }
       let has_demand = self.shared.has_demand();
@@ -1182,7 +1190,7 @@ impl DriverRunner {
         }
         command = self.commands.recv() => {
           let Some(command) = command else {
-            let _ = transport.close().await;
+            let _ = bounded_close(self.config.websocket.close_timeout, transport.close()).await;
             return OpenExit::Stop;
           };
           match command {
@@ -1206,7 +1214,7 @@ impl DriverRunner {
         }
         _ = &mut changed => {}
         _ = wait_for_idle(idle_until) => {
-          let _ = transport.close().await;
+          let _ = bounded_close(self.config.websocket.close_timeout, transport.close()).await;
           return OpenExit::Idle;
         }
       }

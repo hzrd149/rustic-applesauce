@@ -4,6 +4,7 @@ use crate::streams::BoxStream;
 use futures_util::SinkExt;
 use futures_util::StreamExt;
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_tungstenite::connect_async_with_config;
@@ -124,6 +125,15 @@ fn classify_close(close: Option<(u16, &str)>) -> Result<WebSocketClose, WebSocke
       reason: "transport ended before a normal close frame".into(),
     }),
   }
+}
+
+/// Drives a local close future until the peer completes it or the configured
+/// deadline forces the transport to be released.
+pub(crate) async fn bounded_close<F, T>(close_timeout: Duration, close: F) -> bool
+where
+  F: Future<Output = T>,
+{
+  tokio::time::timeout(close_timeout, close).await.is_ok()
 }
 
 #[derive(Clone)]
@@ -308,7 +318,7 @@ mod tests {
   async fn silent_peer_is_released_at_close_timeout() {
     let close = tokio::spawn(bounded_close(
       Duration::from_secs(5),
-      std::future::pending(),
+      std::future::pending::<()>(),
     ));
     tokio::time::advance(Duration::from_secs(4)).await;
     assert!(!close.is_finished());
