@@ -240,9 +240,12 @@ impl ColdWebSocket {
 
 #[cfg(test)]
 mod tests {
-  use super::{ColdWebSocket, WebSocketClose, WebSocketConfig, WebSocketError, classify_close};
+  use super::{
+    ColdWebSocket, WebSocketClose, WebSocketConfig, WebSocketError, bounded_close, classify_close,
+  };
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
 
   #[test]
   fn invalid_endpoints_fail_before_connector_or_transport_allocation() {
@@ -286,5 +289,30 @@ mod tests {
       classify_close(None),
       Err(WebSocketError::RemoteClose { code: None, .. })
     ));
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn managed_peer_control_and_close_handshake() {
+    assert_eq!(
+      classify_close(Some((1000, "done"))),
+      Ok(WebSocketClose::Normal)
+    );
+    assert!(matches!(
+      classify_close(Some((1008, "policy"))),
+      Err(WebSocketError::RemoteClose { code: Some(1008), reason }) if reason == "policy"
+    ));
+    assert!(bounded_close(Duration::from_secs(5), async { true }).await);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn silent_peer_is_released_at_close_timeout() {
+    let close = tokio::spawn(bounded_close(
+      Duration::from_secs(5),
+      std::future::pending(),
+    ));
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(!close.is_finished());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!close.await.unwrap());
   }
 }
