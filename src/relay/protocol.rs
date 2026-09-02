@@ -1919,22 +1919,27 @@ mod tests {
 
   #[test]
   fn production_public_surface_has_no_lifecycle_correlation_identifiers() {
-    let source = include_str!("protocol.rs");
-    let production = source.split("#[cfg(any())]").next().unwrap();
-    for forbidden in [
-      "SessionId",
-      "session_id",
-      "epoch",
-      "generation",
-      "send_at_",
-      "send_req_for_",
-      "send_event_for_",
-      "events_with_open_",
+    for (name, source) in [
+      ("relay", include_str!("protocol.rs")),
+      ("transport", include_str!("../transport/connection.rs")),
+      ("exports", include_str!("../transport/mod.rs")),
     ] {
-      assert!(
-        !production.contains(forbidden),
-        "legacy lifecycle API remains: {forbidden}"
-      );
+      let production = source.split("#[cfg(any())]").next().unwrap();
+      for forbidden in [
+        "SessionId",
+        "session_id",
+        "epoch",
+        "generation",
+        "send_at_",
+        "send_req_for_",
+        "send_event_for_",
+        "events_with_open_",
+      ] {
+        assert!(
+          !production.contains(forbidden),
+          "legacy lifecycle API remains in {name}: {forbidden}"
+        );
+      }
     }
   }
 }

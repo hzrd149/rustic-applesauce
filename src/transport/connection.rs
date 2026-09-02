@@ -129,7 +129,7 @@ pub enum ConnectionState {
   Stopped,
 }
 
-/// Focused, session_id-free socket construction cooldown state.
+/// Focused socket construction cooldown state.
 #[derive(Clone, Debug)]
 pub enum BackoffState {
   /// A requested construction may proceed immediately.
