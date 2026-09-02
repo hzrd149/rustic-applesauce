@@ -17,13 +17,13 @@ Requirements for the first publishable release. Each requirement maps to exactly
 
 ### Managed Connection
 
-- [x] **CONN-01**: A consumer can connect to a validated `ws://` or `wss://` Nostr relay endpoint through a managed WebSocket connection
-- [x] **CONN-02**: The first live demand opens the WebSocket, while dropping the final demand starts a configurable idle keep-alive period before closing it
+- [ ] **CONN-01**: A consumer can connect to a validated `ws://` or `wss://` Nostr relay endpoint through a managed WebSocket connection
+- [ ] **CONN-02**: The first live demand opens the WebSocket, while dropping the final demand starts a configurable idle keep-alive period before closing it
 - [ ] **CONN-03**: New demand arriving during keep-alive reuses the existing WebSocket without reconnecting
-- [x] **CONN-04**: Operation-scoped retry may reconstruct a failed demanded session through a passive cancellable bounded backoff gate, while idle state never initiates connection work
-- [x] **CONN-05**: A terminal session atomically disposes its operation tree before resubscription, so stale commands and emissions cannot cross into the replacement tree
+- [ ] **CONN-04**: Operation-scoped retry may reconstruct a failed demanded session through a passive cancellable bounded backoff gate, while idle state never initiates connection work
+- [ ] **CONN-05**: A terminal session atomically disposes its operation tree before resubscription, so stale commands and emissions cannot cross into the replacement tree
 - [ ] **CONN-06**: A consumer can observe current and changing connection status without that observation itself creating relay demand
-- [x] **CONN-07**: The transport handles WebSocket ping, pong, and clean-close behavior correctly
+- [ ] **CONN-07**: The transport handles WebSocket ping, pong, and clean-close behavior correctly
 
 ### NIP-01 Operations
 
@@ -99,13 +99,13 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 | STRM-03 | Phase 1 | Complete |
 | STRM-04 | Phase 1 | Complete |
 | STRM-05 | Phase 1 | Complete |
-| CONN-01 | Phase 2 | Complete |
-| CONN-02 | Phase 2 | Complete |
+| CONN-01 | Phase 2 | Gaps Found |
+| CONN-02 | Phase 2 | Gaps Found |
 | CONN-03 | Phase 2 | Pending |
-| CONN-04 | Phase 2 | Complete |
-| CONN-05 | Phase 2 | Complete |
+| CONN-04 | Phase 2 | Gaps Found |
+| CONN-05 | Phase 2 | Gaps Found |
 | CONN-06 | Phase 2 | Pending |
-| CONN-07 | Phase 2 | Complete |
+| CONN-07 | Phase 2 | Gaps Found |
 | NIP1-01 | Phase 3 | Pending |
 | NIP1-02 | Phase 3 | Pending |
 | NIP1-03 | Phase 3 | Pending |
