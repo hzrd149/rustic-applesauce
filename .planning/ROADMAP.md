@@ -103,7 +103,7 @@ Plans:
   4. A consumer can observe current and changing connection status without creating demand.
   5. Ping, pong, clean close, and deterministic shutdown behave correctly in connecting, backoff, idle, and active states.
 
-**Plans**: 5/5 plans executed
+**Plans**: 7 plans (5 executed, 2 gap-closure pending)
 
 Plans:
 **Wave 1**
@@ -125,6 +125,14 @@ Plans:
 **Wave 5** *(gap closure; blocked on Wave 4 completion)*
 
 - [x] 02-05-PLAN.md — Remove downstream lifecycle identifiers and migrate the retained relay/demo to finite session ownership.
+
+**Wave 6** *(gap closure; blocked on Wave 5 completion)*
+
+- [ ] 02-06-PLAN.md — Bind commands to generic-Shared finite sessions and unify native WebSocket terminal semantics.
+
+**Wave 7** *(gap closure; blocked on Wave 6 completion)*
+
+- [ ] 02-07-PLAN.md — Restore active managed and relay regression coverage for the epoch-free finite-session contract.
 
 ### Phase 3: Typed Single-Relay Operations
 
