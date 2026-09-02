@@ -106,8 +106,16 @@ Plans:
 **Plans**: 3 plans
 
 Plans:
+**Wave 1**
+
 - [ ] 02-01-PLAN.md — Trace cold WebSocket demand through configurable sharing and keep-alive reset.
+
+**Wave 2** *(blocked on Wave 1 completion)*
+
 - [ ] 02-02-PLAN.md — Compose passive construction backoff, focused state, and epoch-free managed lifecycle.
+
+**Wave 3** *(blocked on Wave 2 completion)*
+
 - [ ] 02-03-PLAN.md — Complete WebSocket control/teardown semantics and reconcile retained consumers and planning artifacts.
 
 ### Phase 3: Typed Single-Relay Operations
