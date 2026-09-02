@@ -1000,6 +1000,7 @@ struct DriverRunner {
 
 enum OpenExit {
   Idle,
+  Completed,
   Disconnected(ConnectionError),
   Stop,
 }
@@ -1105,6 +1106,11 @@ impl DriverRunner {
             .send(ConnectionEvent::Opened { session_id });
           match self.run_open(transport, session_id).await {
             OpenExit::Idle => continue,
+            OpenExit::Completed => {
+              retry_after = Some(self.shared.demand_epoch.load(Ordering::Acquire));
+              self.shared.set_state(ConnectionState::Dormant);
+              continue;
+            }
             OpenExit::Stop => break,
             OpenExit::Disconnected(error) => {
               self.backoff.record_failure(ConnectionFailure::Transport);
@@ -1152,6 +1158,8 @@ impl DriverRunner {
 
   async fn run_open(&mut self, mut transport: BoxTransport, session_id: SessionId) -> OpenExit {
     let mut idle_until = None;
+    let stable_at = Instant::now() + self.config.stable_interval;
+    let mut stability_recorded = false;
     loop {
       let changed = self.shared.changed.notified();
       tokio::pin!(changed);
@@ -1185,7 +1193,7 @@ impl DriverRunner {
               });
             }
             Some(Err(error)) => return OpenExit::Disconnected(error),
-            None => return OpenExit::Disconnected(ConnectionError::RemoteClosed(None)),
+            None => return OpenExit::Completed,
           }
         }
         command = self.commands.recv() => {
@@ -1216,6 +1224,10 @@ impl DriverRunner {
         _ = wait_for_idle(idle_until) => {
           let _ = bounded_close(self.config.websocket.close_timeout, transport.close()).await;
           return OpenExit::Idle;
+        }
+        _ = tokio::time::sleep_until(stable_at), if !stability_recorded => {
+          self.backoff.refresh_stability();
+          stability_recorded = true;
         }
       }
     }
