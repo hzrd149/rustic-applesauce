@@ -1,11 +1,406 @@
 //! Demand-driven sharing for cold, finite streams.
 
+use super::{BoxStream, Capacity, CapacityError};
+use futures_util::{Stream, StreamExt};
+use std::fmt;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+
+/// Selects when a terminated or unobserved shared generation is discarded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetPolicy {
+  /// Discard the generation as part of the triggering state transition.
+  Immediate,
+  /// Retain the generation until another reset condition discards it.
+  Never,
+  /// Retain the generation for the supplied interval.
+  Delayed(Duration),
+}
+
+/// Independent lifecycle policies for a [`Shared`] cold source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShareConfig {
+  capacity: Capacity,
+  reset_on_error: ResetPolicy,
+  reset_on_complete: ResetPolicy,
+  reset_on_ref_count_zero: ResetPolicy,
+}
+
+impl ShareConfig {
+  /// Creates a bounded share configuration with immediate terminal resets and
+  /// the transport-facing default 60-second zero-demand keep-alive.
+  pub fn try_new(capacity: usize) -> Result<Self, CapacityError> {
+    Ok(Self {
+      capacity: Capacity::new(capacity)?,
+      reset_on_error: ResetPolicy::Immediate,
+      reset_on_complete: ResetPolicy::Immediate,
+      reset_on_ref_count_zero: ResetPolicy::Delayed(Duration::from_secs(60)),
+    })
+  }
+
+  /// Creates a bounded share configuration.
+  ///
+  /// # Panics
+  ///
+  /// Panics when `capacity` is zero. Use [`try_new`](Self::try_new) for
+  /// untrusted configuration.
+  pub fn new(capacity: usize) -> Self {
+    Self::try_new(capacity).expect("share capacity must be non-zero")
+  }
+
+  /// Sets the policy applied after a source error.
+  pub fn with_error_reset(mut self, policy: ResetPolicy) -> Self {
+    self.reset_on_error = policy;
+    self
+  }
+
+  /// Sets the policy applied after source completion.
+  pub fn with_complete_reset(mut self, policy: ResetPolicy) -> Self {
+    self.reset_on_complete = policy;
+    self
+  }
+
+  /// Sets the policy applied when the final live view is dropped.
+  pub fn with_ref_count_reset(mut self, policy: ResetPolicy) -> Self {
+    self.reset_on_ref_count_zero = policy;
+    self
+  }
+}
+
+#[derive(Clone)]
+enum Fanout<T, E> {
+  Item(T),
+  Error(E),
+  Complete,
+}
+
+#[derive(Clone)]
+enum Terminal<E> {
+  Error(E),
+  Complete,
+}
+
+/// Error observed by a shared view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShareError<E> {
+  /// The cold source terminated with an error.
+  Source(E),
+  /// This bounded view fell behind the shared source.
+  Lagged { missed: u64 },
+}
+
+impl<E: fmt::Display> fmt::Display for ShareError<E> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Source(error) => error.fmt(f),
+      Self::Lagged { missed } => write!(f, "shared view lagged and missed {missed} values"),
+    }
+  }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for ShareError<E> {}
+
+type Factory<T, E> = dyn Fn() -> BoxStream<Result<T, E>> + Send + Sync + 'static;
+
+struct Generation<T, E> {
+  id: u64,
+  reset_token: u64,
+  refs: usize,
+  sender: broadcast::Sender<Fanout<T, E>>,
+  terminal: Option<Terminal<E>>,
+  source_task: Option<JoinHandle<()>>,
+  reset_task: Option<JoinHandle<()>>,
+}
+
+struct State<T, E> {
+  next_id: u64,
+  generation: Option<Generation<T, E>>,
+}
+
+struct Inner<T, E> {
+  factory: Arc<Factory<T, E>>,
+  config: ShareConfig,
+  state: Mutex<State<T, E>>,
+}
+
+/// A cloneable, inert specification that shares one cold source generation.
+pub struct Shared<T, E> {
+  inner: Arc<Inner<T, E>>,
+}
+
+impl<T, E> Clone for Shared<T, E> {
+  fn clone(&self) -> Self {
+    Self {
+      inner: Arc::clone(&self.inner),
+    }
+  }
+}
+
+impl<T, E> Shared<T, E>
+where
+  T: Clone + Send + 'static,
+  E: Clone + Send + 'static,
+{
+  /// Creates an inert shared cold-source specification.
+  pub fn new<F>(factory: F, config: ShareConfig) -> Result<Self, CapacityError>
+  where
+    F: Fn() -> BoxStream<Result<T, E>> + Send + Sync + 'static,
+  {
+    Ok(Self {
+      inner: Arc::new(Inner {
+        factory: Arc::new(factory),
+        config,
+        state: Mutex::new(State {
+          next_id: 0,
+          generation: None,
+        }),
+      }),
+    })
+  }
+
+  /// Returns a view which acquires demand only on its first poll.
+  pub fn events(&self) -> SharedView<T, E> {
+    SharedView {
+      inner: Arc::clone(&self.inner),
+      state: ViewState::Cold,
+    }
+  }
+}
+
+enum ViewState<T, E> {
+  Cold,
+  Live {
+    generation: u64,
+    receiver: BroadcastStream<Fanout<T, E>>,
+    initial_terminal: Option<Terminal<E>>,
+  },
+  Done,
+}
+
+/// One independently polled view of a [`Shared`] source.
+pub struct SharedView<T: Clone + Send + 'static, E: Clone + Send + 'static> {
+  inner: Arc<Inner<T, E>>,
+  state: ViewState<T, E>,
+}
+
+impl<T, E> SharedView<T, E>
+where
+  T: Clone + Send + 'static,
+  E: Clone + Send + 'static,
+{
+  fn attach(&mut self) {
+    let mut state = self.inner.state.lock().expect("share state poisoned");
+    if let Some(generation) = state.generation.as_mut() {
+      generation.refs += 1;
+      generation.reset_token = generation.reset_token.wrapping_add(1);
+      if let Some(task) = generation.reset_task.take() {
+        task.abort();
+      }
+      self.state = ViewState::Live {
+        generation: generation.id,
+        receiver: BroadcastStream::new(generation.sender.subscribe()),
+        initial_terminal: generation.terminal.clone(),
+      };
+      return;
+    }
+
+    state.next_id = state.next_id.wrapping_add(1);
+    let id = state.next_id;
+    let (sender, _) = broadcast::channel(self.inner.config.capacity.get());
+    let receiver = sender.subscribe();
+    let source = (self.inner.factory)();
+    let inner = Arc::clone(&self.inner);
+    let source_sender = sender.clone();
+    let task = tokio::spawn(async move {
+      let mut source = source;
+      while let Some(item) = source.next().await {
+        match item {
+          Ok(value) => {
+            let _ = source_sender.send(Fanout::Item(value));
+          }
+          Err(error) => {
+            let _ = source_sender.send(Fanout::Error(error.clone()));
+            Inner::terminal(&inner, id, Terminal::Error(error));
+            return;
+          }
+        }
+      }
+      let _ = source_sender.send(Fanout::Complete);
+      Inner::terminal(&inner, id, Terminal::Complete);
+    });
+    state.generation = Some(Generation {
+      id,
+      reset_token: 0,
+      refs: 1,
+      sender,
+      terminal: None,
+      source_task: Some(task),
+      reset_task: None,
+    });
+    self.state = ViewState::Live {
+      generation: id,
+      receiver: BroadcastStream::new(receiver),
+      initial_terminal: None,
+    };
+  }
+}
+
+impl<T, E> Stream for SharedView<T, E>
+where
+  T: Clone + Send + 'static,
+  E: Clone + Send + 'static,
+{
+  type Item = Result<T, ShareError<E>>;
+
+  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = unsafe { self.as_mut().get_unchecked_mut() };
+    if matches!(this.state, ViewState::Cold) {
+      this.attach();
+    }
+    let ViewState::Live {
+      receiver,
+      initial_terminal,
+      ..
+    } = &mut this.state
+    else {
+      return Poll::Ready(None);
+    };
+    if let Some(terminal) = initial_terminal.take() {
+      this.state = ViewState::Done;
+      return match terminal {
+        Terminal::Error(error) => Poll::Ready(Some(Err(ShareError::Source(error)))),
+        Terminal::Complete => Poll::Ready(None),
+      };
+    }
+    match Pin::new(receiver).poll_next(cx) {
+      Poll::Ready(Some(Ok(Fanout::Item(value)))) => Poll::Ready(Some(Ok(value))),
+      Poll::Ready(Some(Ok(Fanout::Error(error)))) => {
+        this.state = ViewState::Done;
+        Poll::Ready(Some(Err(ShareError::Source(error))))
+      }
+      Poll::Ready(Some(Ok(Fanout::Complete))) | Poll::Ready(None) => {
+        this.state = ViewState::Done;
+        Poll::Ready(None)
+      }
+      Poll::Ready(Some(Err(BroadcastStreamRecvError::Lagged(missed)))) => {
+        Poll::Ready(Some(Err(ShareError::Lagged { missed })))
+      }
+      Poll::Pending => Poll::Pending,
+    }
+  }
+}
+
+impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Drop for SharedView<T, E> {
+  fn drop(&mut self) {
+    if let ViewState::Live { generation, .. } = self.state {
+      Inner::release(&self.inner, generation);
+    }
+  }
+}
+
+impl<T, E> Inner<T, E>
+where
+  T: Clone + Send + 'static,
+  E: Clone + Send + 'static,
+{
+  fn terminal(inner: &Arc<Self>, id: u64, terminal: Terminal<E>) {
+    let policy = {
+      let mut state = inner.state.lock().expect("share state poisoned");
+      let Some(generation) = state.generation.as_mut().filter(|value| value.id == id) else {
+        return;
+      };
+      generation.terminal = Some(terminal.clone());
+      match terminal {
+        Terminal::Error(_) => inner.config.reset_on_error,
+        Terminal::Complete => inner.config.reset_on_complete,
+      }
+    };
+    Self::schedule_reset(inner, id, policy);
+  }
+
+  fn release(inner: &Arc<Self>, id: u64) {
+    let should_reset = {
+      let mut state = inner.state.lock().expect("share state poisoned");
+      let Some(generation) = state.generation.as_mut().filter(|value| value.id == id) else {
+        return;
+      };
+      generation.refs = generation.refs.saturating_sub(1);
+      generation.refs == 0
+    };
+    if should_reset {
+      Self::schedule_reset(inner, id, inner.config.reset_on_ref_count_zero);
+    }
+  }
+
+  fn schedule_reset(inner: &Arc<Self>, id: u64, policy: ResetPolicy) {
+    match policy {
+      ResetPolicy::Never => {}
+      ResetPolicy::Immediate => Self::reset(inner, id, None),
+      ResetPolicy::Delayed(delay) if delay.is_zero() => Self::reset(inner, id, None),
+      ResetPolicy::Delayed(delay) => {
+        let (token, old_task) = {
+          let mut state = inner.state.lock().expect("share state poisoned");
+          let Some(generation) = state.generation.as_mut().filter(|value| value.id == id) else {
+            return;
+          };
+          generation.reset_token = generation.reset_token.wrapping_add(1);
+          (generation.reset_token, generation.reset_task.take())
+        };
+        if let Some(task) = old_task {
+          task.abort();
+        }
+        let owned = Arc::clone(inner);
+        let task = tokio::spawn(async move {
+          tokio::time::sleep(delay).await;
+          Self::reset(&owned, id, Some(token));
+        });
+        let mut state = inner.state.lock().expect("share state poisoned");
+        if let Some(generation) = state
+          .generation
+          .as_mut()
+          .filter(|value| value.id == id && value.reset_token == token)
+        {
+          generation.reset_task = Some(task);
+        } else {
+          task.abort();
+        }
+      }
+    }
+  }
+
+  fn reset(inner: &Arc<Self>, id: u64, token: Option<u64>) {
+    let removed = {
+      let mut state = inner.state.lock().expect("share state poisoned");
+      let matches = state.generation.as_ref().is_some_and(|generation| {
+        generation.id == id
+          && token.is_none_or(|token| generation.reset_token == token)
+          && (generation.refs == 0 || generation.terminal.is_some())
+      });
+      matches.then(|| state.generation.take()).flatten()
+    };
+    if let Some(mut generation) = removed {
+      if let Some(task) = generation.source_task.take() {
+        task.abort();
+      }
+      if let Some(task) = generation.reset_task.take() {
+        task.abort();
+      }
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::{ResetPolicy, ShareConfig, Shared};
   use crate::streams::BoxStream;
-  use futures_util::StreamExt;
   use futures_util::stream;
+  use futures_util::{FutureExt, StreamExt};
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -56,8 +451,8 @@ mod tests {
     .unwrap();
     let mut first = shared.events();
     let mut second = shared.events();
-    futures_util::poll!(&mut first.next());
-    futures_util::poll!(&mut second.next());
+    assert!(first.next().now_or_never().is_none());
+    assert!(second.next().now_or_never().is_none());
 
     drop(first);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
