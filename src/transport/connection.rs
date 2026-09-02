@@ -10,6 +10,7 @@ use crate::streams::{
 use crate::transport::websocket::{ColdWebSocket, WebSocketConfig};
 use futures_util::future::BoxFuture;
 use futures_util::{Future, Sink, SinkExt, Stream, StreamExt};
+use std::collections::HashSet;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -605,6 +606,7 @@ struct Shared {
   backoff: Latest<BackoffState>,
   demand: AtomicUsize,
   demand_epoch: AtomicU64,
+  active_demands: Mutex<HashSet<u64>>,
   handles: AtomicUsize,
   shutdown: AtomicBool,
   changed: Notify,
@@ -801,14 +803,16 @@ fn map_send_error(error: LeaseSendError) -> SendError {
 /// RAII demand token used by higher-level operations.
 pub struct ConnectionLease {
   shared: Arc<Shared>,
+  id: u64,
 }
 
 impl ConnectionLease {
   fn new(shared: Arc<Shared>) -> Self {
-    shared.demand_epoch.fetch_add(1, Ordering::AcqRel);
+    let id = shared.demand_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    shared.active_demands.lock().unwrap().insert(id);
     shared.demand.fetch_add(1, Ordering::AcqRel);
     shared.changed.notify_one();
-    Self { shared }
+    Self { shared, id }
   }
 
   /// Waits until the driver has an open transport and returns its session_id.
@@ -858,6 +862,7 @@ impl ConnectionLease {
 
 impl Drop for ConnectionLease {
   fn drop(&mut self) {
+    self.shared.active_demands.lock().unwrap().remove(&self.id);
     self.shared.demand.fetch_sub(1, Ordering::AcqRel);
     self.shared.changed.notify_one();
   }
@@ -941,6 +946,7 @@ pub fn managed_socket_with_connector(
     backoff: backoff_tx,
     demand: AtomicUsize::new(0),
     demand_epoch: AtomicU64::new(0),
+    active_demands: Mutex::new(HashSet::new()),
     handles: AtomicUsize::new(1),
     shutdown: AtomicBool::new(false),
     changed: Notify::new(),
@@ -1510,6 +1516,58 @@ mod tests {
       managed_socket_with_connector("https://example.test", config(), rejected.clone()).is_err()
     );
     assert_eq!(rejected.attempts.load(Ordering::SeqCst), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn terminal_session_requires_retry_resubscription() {
+    let (first, first_peer) = fake_transport();
+    let (second, _second_peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(first), Ok(second)]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+    let task = tokio::spawn(driver);
+    let demand = socket.lease();
+    demand.wait_open().await.unwrap();
+    first_peer
+      .incoming
+      .send(Err(ConnectionError::Read("reset".into())))
+      .unwrap();
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
+    tokio::time::advance(Duration::from_secs(20)).await;
+    yield_driver().await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+
+    let retry = socket.lease();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    retry.wait_open().await.unwrap();
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 2);
+    drop((retry, demand));
+    socket.shutdown();
+    task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cancelled_cooldown_never_constructs() {
+    let connector = FakeConnector::new(vec![
+      Err(ConnectionError::Connect("offline".into())),
+      Err(ConnectionError::Connect("must not run".into())),
+    ]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+    let task = tokio::spawn(driver);
+    let initial = socket.lease();
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
+    let retry = socket.lease();
+    assert!(socket.shared.has_demand_after(1));
+    yield_driver().await;
+    drop(retry);
+    assert!(!socket.shared.has_demand_after(1));
+    tokio::time::advance(Duration::from_secs(20)).await;
+    yield_driver().await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+    drop(initial);
+    socket.shutdown();
+    task.await.unwrap().unwrap();
   }
 
   async fn wait_for_state(
