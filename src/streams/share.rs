@@ -547,4 +547,88 @@ mod tests {
     assert!(sibling.next().now_or_never().is_none());
     assert_eq!(opens.load(Ordering::SeqCst), 2);
   }
+
+  fn pending_session(
+    opens: Arc<AtomicUsize>,
+    drops: Arc<AtomicUsize>,
+  ) -> impl Fn() -> BoxStream<Result<u8, &'static str>> + Send + Sync + 'static {
+    move || {
+      struct Session(Arc<AtomicUsize>);
+      impl Drop for Session {
+        fn drop(&mut self) {
+          self.0.fetch_add(1, Ordering::SeqCst);
+        }
+      }
+      opens.fetch_add(1, Ordering::SeqCst);
+      let session = Session(Arc::clone(&drops));
+      Box::pin(async_stream::stream! {
+        let _session = session;
+        std::future::pending::<()>().await;
+        yield Ok(0);
+      })
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn default_keep_alive_closes_after_sixty_seconds() {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let shared = Shared::new(
+      pending_session(Arc::clone(&opens), Arc::clone(&drops)),
+      ShareConfig::default(),
+    )
+    .unwrap();
+    let mut view = shared.events();
+    assert!(view.next().now_or_never().is_none());
+    drop(view);
+
+    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn demand_before_keep_alive_deadline_reuses_session() {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let shared = Shared::new(
+      pending_session(Arc::clone(&opens), Arc::clone(&drops)),
+      ShareConfig::new(8),
+    )
+    .unwrap();
+    let mut first = shared.events();
+    assert!(first.next().now_or_never().is_none());
+    drop(first);
+    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+
+    let mut renewed = shared.events();
+    assert!(renewed.next().now_or_never().is_none());
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+  }
+
+  #[tokio::test]
+  async fn zero_keep_alive_resets_immediately() {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let shared = Shared::new(
+      pending_session(Arc::clone(&opens), Arc::clone(&drops)),
+      ShareConfig::new(8).with_ref_count_reset(ResetPolicy::Delayed(std::time::Duration::ZERO)),
+    )
+    .unwrap();
+    let mut first = shared.events();
+    assert!(first.next().now_or_never().is_none());
+    drop(first);
+    tokio::task::yield_now().await;
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    let mut replacement = shared.events();
+    assert!(replacement.next().now_or_never().is_none());
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+  }
 }
