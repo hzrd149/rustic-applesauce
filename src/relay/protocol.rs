@@ -938,6 +938,14 @@ mod tests {
   use crate::streams::StreamError;
   use crate::transport::connection::{ConnectionConfig, managed_socket};
   use futures_util::{SinkExt, StreamExt};
+
+  #[test]
+  fn retained_wire_protocol_is_epoch_free() {
+    let source = include_str!("protocol.rs");
+    assert!(!source.contains("connection_epochs"));
+    assert!(!source.contains("send_req_at_epoch"));
+    assert!(!source.contains("send_event_at_epoch"));
+  }
   use std::sync::atomic::AtomicUsize;
   use std::sync::{Arc, Mutex};
   use tokio::net::TcpListener;
