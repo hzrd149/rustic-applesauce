@@ -285,14 +285,14 @@ where
 
 #[cfg(test)]
 mod tests {
+  use super::super::Multicast;
   use super::{
     combine_latest, distinct_until_changed, retry, share, share_replay, start_with, switch_map,
     with_latest_from,
   };
-  use super::super::Multicast;
   use futures_util::{Stream, StreamExt, stream::iter};
-  use std::sync::atomic::{AtomicUsize, Ordering};
   use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
   use tokio::sync::mpsc;
   use tokio_stream::wrappers::ReceiverStream;
 
