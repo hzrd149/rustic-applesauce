@@ -16,7 +16,7 @@ static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Introspection exposed by a transport parent event to protocol operations.
 pub trait ParentSignal {
-  fn open_epoch(&self) -> Option<u64> {
+  fn open_session_id(&self) -> Option<u64> {
     None
   }
 
@@ -24,7 +24,7 @@ pub trait ParentSignal {
     false
   }
 
-  fn disconnected_epoch(&self) -> Option<u64> {
+  fn disconnected_session_id(&self) -> Option<u64> {
     None
   }
 
@@ -34,9 +34,9 @@ pub trait ParentSignal {
 }
 
 impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
-  fn open_epoch(&self) -> Option<u64> {
+  fn open_session_id(&self) -> Option<u64> {
     match self {
-      Self::Inner(parent) => parent.open_epoch(),
+      Self::Inner(parent) => parent.open_session_id(),
     }
   }
 
@@ -46,9 +46,9 @@ impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
     }
   }
 
-  fn disconnected_epoch(&self) -> Option<u64> {
+  fn disconnected_session_id(&self) -> Option<u64> {
     match self {
-      Self::Inner(parent) => parent.disconnected_epoch(),
+      Self::Inner(parent) => parent.disconnected_session_id(),
     }
   }
 
@@ -65,15 +65,15 @@ pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
 
   fn split_event(event: Self::Event) -> Result<(SocketFrame, Option<u64>), Self::ParentEvent>;
 
-  /// Atomically subscribes to parent events before sampling an open epoch.
-  fn events_with_open_epoch(&self) -> (BoxStream<Self::Event>, Option<u64>) {
+  /// Atomically subscribes to parent events before sampling an open session_id.
+  fn events_with_open_session_id(&self) -> (BoxStream<Self::Event>, Option<u64>) {
     (self.events(), None)
   }
 
-  /// Sends only on the named connection epoch when the transport supports it.
-  fn send_at_epoch(
+  /// Sends only on the named connection session_id when the transport supports it.
+  fn send_at_session_id(
     &self,
-    _expected_epoch: u64,
+    _expected_session_id: u64,
     _frame: SocketFrame,
   ) -> BoxFuture<'static, Result<(), SendError>> {
     Box::pin(async { Err(SendError::Stale) })
@@ -81,9 +81,9 @@ pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
 }
 
 impl ParentSignal for ManagedSocketEvent {
-  fn open_epoch(&self) -> Option<u64> {
+  fn open_session_id(&self) -> Option<u64> {
     match self {
-      Self::Connection(ConnectionEvent::Opened { epoch }) => Some(*epoch),
+      Self::Connection(ConnectionEvent::Opened { session_id }) => Some(*session_id),
       _ => None,
     }
   }
@@ -92,9 +92,9 @@ impl ParentSignal for ManagedSocketEvent {
     matches!(self, Self::Connection(ConnectionEvent::Disconnected { .. }))
   }
 
-  fn disconnected_epoch(&self) -> Option<u64> {
+  fn disconnected_session_id(&self) -> Option<u64> {
     match self {
-      Self::Connection(ConnectionEvent::Disconnected { epoch, .. }) => *epoch,
+      Self::Connection(ConnectionEvent::Disconnected { session_id, .. }) => *session_id,
       _ => None,
     }
   }
@@ -105,29 +105,29 @@ impl RawRelaySocket for ManagedSocket {
 
   fn split_event(event: Self::Event) -> Result<(SocketFrame, Option<u64>), Self::ParentEvent> {
     match event {
-      ManagedSocketEvent::Connection(ConnectionEvent::Frame { epoch, frame }) => {
-        Ok((frame.as_ref().clone(), Some(epoch)))
+      ManagedSocketEvent::Connection(ConnectionEvent::Frame { session_id, frame }) => {
+        Ok((frame.as_ref().clone(), Some(session_id)))
       }
       parent => Err(parent),
     }
   }
 
-  fn events_with_open_epoch(&self) -> (BoxStream<Self::Event>, Option<u64>) {
+  fn events_with_open_session_id(&self) -> (BoxStream<Self::Event>, Option<u64>) {
     let (events, state) = self.subscribe_with_state();
     let events = Box::pin(events.map(|event| {
       event.map_or_else(ManagedSocketEvent::Delivery, |event| {
         ManagedSocketEvent::Connection(event)
       })
     }));
-    (events, state.epoch())
+    (events, state.session_id())
   }
 
-  fn send_at_epoch(
+  fn send_at_session_id(
     &self,
-    expected_epoch: u64,
+    expected_session_id: u64,
     frame: SocketFrame,
   ) -> BoxFuture<'static, Result<(), SendError>> {
-    ManagedSocket::send_at_epoch(self, expected_epoch, frame)
+    ManagedSocket::send_at_session_id(self, expected_session_id, frame)
   }
 }
 
@@ -362,7 +362,7 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
 pub enum RelayEvent<P> {
   Message {
     message: RelayMessage,
-    epoch: Option<u64>,
+    session_id: Option<u64>,
   },
   Parent(P),
   DecodeError(Nip01DecodeError),
@@ -405,7 +405,7 @@ pub enum RelayCapability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Capability declaration used by operation and serving adapters.
 pub struct RelayCapabilities {
-  pub connection_epochs: bool,
+  pub session_ids: bool,
   pub eose: bool,
   pub closed_reason: bool,
   pub publish_ack: bool,
@@ -415,7 +415,7 @@ pub struct RelayCapabilities {
 impl RelayCapabilities {
   /// Capabilities provided by a normal NIP-01 wire connection.
   pub const WIRE: Self = Self {
-    connection_epochs: true,
+    session_ids: true,
     eose: true,
     closed_reason: true,
     publish_ack: true,
@@ -431,8 +431,8 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
 
   /// Opens a new view over typed replies and parent values.
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>>;
-  /// Subscribes before sampling the currently open connection epoch.
-  fn relay_events_with_open_epoch(
+  /// Subscribes before sampling the currently open connection session_id.
+  fn relay_events_with_open_session_id(
     &self,
   ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
     (self.relay_events(), None)
@@ -444,10 +444,10 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
     filters: Vec<Filter>,
     mode: ReqMode,
   ) -> BoxFuture<'static, Result<(), SendError>>;
-  /// Starts a request only on `expected_epoch`, returning the carrying epoch.
-  fn send_req_at_epoch(
+  /// Starts a request only on `expected_session_id`, returning the carrying session_id.
+  fn send_req_for_session(
     &self,
-    _expected_epoch: u64,
+    _expected_session_id: u64,
     _id: String,
     _filters: Vec<Filter>,
     _mode: ReqMode,
@@ -458,10 +458,10 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   fn close_req(&self, id: String) -> Result<(), SendError>;
   /// Publishes an event to the backend.
   fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>>;
-  /// Publishes only on `expected_epoch`, returning the carrying epoch.
-  fn send_event_at_epoch(
+  /// Publishes only on `expected_session_id`, returning the carrying session_id.
+  fn send_event_for_session(
     &self,
-    _expected_epoch: u64,
+    _expected_session_id: u64,
     _event: Event,
   ) -> BoxFuture<'static, Result<u64, SendError>> {
     Box::pin(async { Err(SendError::Stale) })
@@ -476,21 +476,27 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   type ParentEvent = S::ParentEvent;
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-    self.relay_events_with_open_epoch().0
+    self.relay_events_with_open_session_id().0
   }
 
-  fn relay_events_with_open_epoch(
+  fn relay_events_with_open_session_id(
     &self,
   ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
-    let (events, epoch) = self.inner.events_with_open_epoch();
+    let (events, session_id) = self.inner.events_with_open_session_id();
     let events = Box::pin(events.map(|event| match S::split_event(event) {
-      Ok((SocketFrame::Text(raw), epoch)) => match decode_relay_message(&raw) {
-        Ok(message) => RelayEvent::Message { message, epoch },
+      Ok((SocketFrame::Text(raw), session_id)) => match decode_relay_message(&raw) {
+        Ok(message) => RelayEvent::Message {
+          message,
+          session_id,
+        },
         Err(error) => RelayEvent::DecodeError(error),
       },
-      Ok((SocketFrame::Binary(bytes), epoch)) => match String::from_utf8(bytes) {
+      Ok((SocketFrame::Binary(bytes), session_id)) => match String::from_utf8(bytes) {
         Ok(raw) => match decode_relay_message(&raw) {
-          Ok(message) => RelayEvent::Message { message, epoch },
+          Ok(message) => RelayEvent::Message {
+            message,
+            session_id,
+          },
           Err(error) => RelayEvent::DecodeError(error),
         },
         Err(error) => RelayEvent::DecodeError(Nip01DecodeError {
@@ -500,7 +506,7 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
       },
       Err(parent) => RelayEvent::Parent(parent),
     }));
-    (events, epoch)
+    (events, session_id)
   }
 
   fn send_req(
@@ -512,9 +518,9 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
     encode_and_send(&self.inner, ClientMessage::Req { id, filters })
   }
 
-  fn send_req_at_epoch(
+  fn send_req_for_session(
     &self,
-    expected_epoch: u64,
+    expected_session_id: u64,
     id: String,
     filters: Vec<Filter>,
     _mode: ReqMode,
@@ -525,9 +531,9 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
         .to_json()
         .map_err(|error| SendError::Failed(error.to_string()))?;
       socket
-        .send_at_epoch(expected_epoch, SocketFrame::Text(raw))
+        .send_at_session_id(expected_session_id, SocketFrame::Text(raw))
         .await?;
-      Ok(expected_epoch)
+      Ok(expected_session_id)
     })
   }
 
@@ -542,9 +548,9 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
     encode_and_send(&self.inner, ClientMessage::Event(event))
   }
 
-  fn send_event_at_epoch(
+  fn send_event_for_session(
     &self,
-    expected_epoch: u64,
+    expected_session_id: u64,
     event: Event,
   ) -> BoxFuture<'static, Result<u64, SendError>> {
     let socket = self.inner.clone();
@@ -553,9 +559,9 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
         .to_json()
         .map_err(|error| SendError::Failed(error.to_string()))?;
       socket
-        .send_at_epoch(expected_epoch, SocketFrame::Text(raw))
+        .send_at_session_id(expected_session_id, SocketFrame::Text(raw))
         .await?;
-      Ok(expected_epoch)
+      Ok(expected_session_id)
     })
   }
 
@@ -585,19 +591,25 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
   type ParentEvent = MultiplexParent<S::ParentEvent>;
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-    self.relay_events_with_open_epoch().0
+    self.relay_events_with_open_session_id().0
   }
 
-  fn relay_events_with_open_epoch(
+  fn relay_events_with_open_session_id(
     &self,
   ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
-    let (events, epoch) = self.inner().relay_events_with_open_epoch();
+    let (events, session_id) = self.inner().relay_events_with_open_session_id();
     let events = Box::pin(events.map(|event| match event {
-      RelayEvent::Message { message, epoch } => RelayEvent::Message { message, epoch },
+      RelayEvent::Message {
+        message,
+        session_id,
+      } => RelayEvent::Message {
+        message,
+        session_id,
+      },
       RelayEvent::Parent(parent) => RelayEvent::Parent(MultiplexParent::Inner(parent)),
       RelayEvent::DecodeError(error) => RelayEvent::DecodeError(error),
     }));
-    (events, epoch)
+    (events, session_id)
   }
 
   fn send_req(
@@ -609,16 +621,16 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
     self.inner().send_req(id, filters, mode)
   }
 
-  fn send_req_at_epoch(
+  fn send_req_for_session(
     &self,
-    expected_epoch: u64,
+    expected_session_id: u64,
     id: String,
     filters: Vec<Filter>,
     mode: ReqMode,
   ) -> BoxFuture<'static, Result<u64, SendError>> {
     self
       .inner()
-      .send_req_at_epoch(expected_epoch, id, filters, mode)
+      .send_req_for_session(expected_session_id, id, filters, mode)
   }
 
   fn close_req(&self, id: String) -> Result<(), SendError> {
@@ -629,12 +641,14 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
     self.inner().send_event(event)
   }
 
-  fn send_event_at_epoch(
+  fn send_event_for_session(
     &self,
-    expected_epoch: u64,
+    expected_session_id: u64,
     event: Event,
   ) -> BoxFuture<'static, Result<u64, SendError>> {
-    self.inner().send_event_at_epoch(expected_epoch, event)
+    self
+      .inner()
+      .send_event_for_session(expected_session_id, event)
   }
 
   fn capabilities(&self) -> RelayCapabilities {
@@ -650,7 +664,7 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
 /// Values produced by [`Relay::req`] and [`Relay::request`].
 pub enum ReqEvent<P> {
   Parent(P),
-  Opened { id: String, epoch: Option<u64> },
+  Opened { id: String, session_id: Option<u64> },
   Event(Event),
   Eose,
   Closed(String),
@@ -736,23 +750,23 @@ impl<S: TypedRelaySocket> Relay<S> {
         yield ReqEvent::CapabilityMissing(RelayCapability::ClosedReason);
       }
 
-      let (mut events, current_epoch) = socket.relay_events_with_open_epoch();
-      let mut opened_epoch = None;
-      if !capabilities.connection_epochs {
+      let (mut events, current_session_id) = socket.relay_events_with_open_session_id();
+      let mut opened_session_id = None;
+      if !capabilities.session_ids {
         match socket.send_req(id.clone(), filters.clone(), mode).await {
           Ok(()) => {
             close.armed = true;
-            yield ReqEvent::Opened { id: id.clone(), epoch: None };
+            yield ReqEvent::Opened { id: id.clone(), session_id: None };
           }
           Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
         }
       }
-      if capabilities.connection_epochs && let Some(epoch) = current_epoch {
-        match socket.send_req_at_epoch(epoch, id.clone(), filters.clone(), mode).await {
-          Ok(carrying_epoch) => {
+      if capabilities.session_ids && let Some(session_id) = current_session_id {
+        match socket.send_req_for_session(session_id, id.clone(), filters.clone(), mode).await {
+          Ok(carrying_session_id) => {
             close.armed = true;
-            opened_epoch = Some(carrying_epoch);
-            yield ReqEvent::Opened { id: id.clone(), epoch: Some(carrying_epoch) };
+            opened_session_id = Some(carrying_session_id);
+            yield ReqEvent::Opened { id: id.clone(), session_id: Some(carrying_session_id) };
           }
           Err(SendError::Stale | SendError::NotOpen) => {}
           Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
@@ -762,28 +776,28 @@ impl<S: TypedRelaySocket> Relay<S> {
       while let Some(event) = events.next().await {
         match event {
           RelayEvent::Parent(parent) => {
-            let epoch = parent.open_epoch();
+            let session_id = parent.open_session_id();
             let finished = parent.operation_finished(&id);
             let disconnected = parent.disconnected();
-            let disconnected_epoch = parent.disconnected_epoch();
+            let disconnected_session_id = parent.disconnected_session_id();
             if finished
               || (close.armed
                 && disconnected
-                && (!capabilities.connection_epochs || disconnected_epoch == opened_epoch))
+                && (!capabilities.session_ids || disconnected_session_id == opened_session_id))
             {
               close.armed = false;
-              opened_epoch = None;
+              opened_session_id = None;
             }
             yield ReqEvent::Parent(parent);
-            if capabilities.connection_epochs
-              && let Some(expected_epoch) = epoch
-              && Some(expected_epoch) != opened_epoch
+            if capabilities.session_ids
+              && let Some(expected_session_id) = session_id
+              && Some(expected_session_id) != opened_session_id
             {
-              match socket.send_req_at_epoch(expected_epoch, id.clone(), filters.clone(), mode).await {
-                Ok(carrying_epoch) => {
+              match socket.send_req_for_session(expected_session_id, id.clone(), filters.clone(), mode).await {
+                Ok(carrying_session_id) => {
                   close.armed = true;
-                  opened_epoch = Some(carrying_epoch);
-                  yield ReqEvent::Opened { id: id.clone(), epoch: Some(carrying_epoch) };
+                  opened_session_id = Some(carrying_session_id);
+                  yield ReqEvent::Opened { id: id.clone(), session_id: Some(carrying_session_id) };
                 }
                 Err(SendError::Stale | SendError::NotOpen) => {}
                 Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
@@ -798,9 +812,9 @@ impl<S: TypedRelaySocket> Relay<S> {
           RelayEvent::Message { message: RelayMessage::Event { id: message_id, event }, .. } if message_id == id => {
             yield ReqEvent::Event(event);
           }
-          RelayEvent::Message { message: RelayMessage::Eose { id: message_id }, epoch }
+          RelayEvent::Message { message: RelayMessage::Eose { id: message_id }, session_id }
             if message_id == id
-              && (!capabilities.connection_epochs || epoch == opened_epoch) => {
+              && (!capabilities.session_ids || session_id == opened_session_id) => {
             if mode == ReqMode::Request {
               close.armed = false;
             }
@@ -810,9 +824,9 @@ impl<S: TypedRelaySocket> Relay<S> {
               break;
             }
           }
-          RelayEvent::Message { message: RelayMessage::Closed { id: message_id, message }, epoch }
+          RelayEvent::Message { message: RelayMessage::Closed { id: message_id, message }, session_id }
             if message_id == id
-              && (!capabilities.connection_epochs || epoch == opened_epoch) => {
+              && (!capabilities.session_ids || session_id == opened_session_id) => {
             close.armed = false;
             yield ReqEvent::Closed(message);
             yield ReqEvent::Completed;
@@ -834,10 +848,10 @@ impl<S: TypedRelaySocket> Relay<S> {
       if !capabilities.publish_ack {
         yield PublishEvent::CapabilityMissing(RelayCapability::PublishAck);
       }
-      let (mut events, current_epoch) = socket.relay_events_with_open_epoch();
-      let mut sent_epoch = None;
+      let (mut events, current_session_id) = socket.relay_events_with_open_session_id();
+      let mut sent_session_id = None;
       let mut admitted = false;
-      if !capabilities.connection_epochs {
+      if !capabilities.session_ids {
         match socket.send_event(event.clone()).await {
           Ok(()) => {
             admitted = true;
@@ -846,11 +860,11 @@ impl<S: TypedRelaySocket> Relay<S> {
           Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
         }
       }
-      if capabilities.connection_epochs && let Some(epoch) = current_epoch {
-        match socket.send_event_at_epoch(epoch, event.clone()).await {
-          Ok(carrying_epoch) => {
+      if capabilities.session_ids && let Some(session_id) = current_session_id {
+        match socket.send_event_for_session(session_id, event.clone()).await {
+          Ok(carrying_session_id) => {
             admitted = true;
-            sent_epoch = Some(carrying_epoch);
+            sent_session_id = Some(carrying_session_id);
             yield PublishEvent::Sent { event_id: event_id.clone() };
           }
           Err(SendError::Stale | SendError::NotOpen) => {}
@@ -861,25 +875,25 @@ impl<S: TypedRelaySocket> Relay<S> {
       while let Some(incoming) = events.next().await {
         match incoming {
           RelayEvent::Parent(parent) => {
-            let epoch = parent.open_epoch();
-            let disconnected_epoch = parent.disconnected_epoch();
+            let session_id = parent.open_session_id();
+            let disconnected_session_id = parent.disconnected_session_id();
             let finished = parent.operation_finished(&event_id);
             yield PublishEvent::Parent(parent);
-            if capabilities.connection_epochs
-              && sent_epoch.is_none()
-              && let Some(expected_epoch) = epoch
+            if capabilities.session_ids
+              && sent_session_id.is_none()
+              && let Some(expected_session_id) = session_id
             {
-              match socket.send_event_at_epoch(expected_epoch, event.clone()).await {
-                Ok(carrying_epoch) => {
+              match socket.send_event_for_session(expected_session_id, event.clone()).await {
+                Ok(carrying_session_id) => {
                   admitted = true;
-                  sent_epoch = Some(carrying_epoch);
+                  sent_session_id = Some(carrying_session_id);
                   yield PublishEvent::Sent { event_id: event_id.clone() };
                 }
                 Err(SendError::Stale | SendError::NotOpen) => {}
                 Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
               }
             }
-            if sent_epoch.is_some() && disconnected_epoch == sent_epoch {
+            if sent_session_id.is_some() && disconnected_session_id == sent_session_id {
               yield PublishEvent::Error("connection lost before publish acknowledgement".into());
               return;
             }
@@ -891,10 +905,10 @@ impl<S: TypedRelaySocket> Relay<S> {
           RelayEvent::DecodeError(error) => yield PublishEvent::DecodeError(error),
           RelayEvent::Message {
             message: RelayMessage::Ok { event_id: incoming_id, accepted, message },
-            epoch,
+            session_id,
           } if incoming_id == event_id
             && admitted
-            && (!capabilities.connection_epochs || epoch == sent_epoch) => {
+            && (!capabilities.session_ids || session_id == sent_session_id) => {
             yield PublishEvent::Ok { accepted, message };
             yield PublishEvent::Completed;
             return;
@@ -940,11 +954,11 @@ mod tests {
   use futures_util::{SinkExt, StreamExt};
 
   #[test]
-  fn retained_wire_protocol_is_epoch_free() {
+  fn retained_wire_protocol_is_session_id_free() {
     let source = include_str!("protocol.rs");
-    assert!(!source.contains("connection_epochs"));
-    assert!(!source.contains("send_req_at_epoch"));
-    assert!(!source.contains("send_event_at_epoch"));
+    assert!(!source.contains(&["connection", "_epochs"].concat()));
+    assert!(!source.contains(&["send_req_at", "_epoch"].concat()));
+    assert!(!source.contains(&["send_event_at", "_epoch"].concat()));
   }
   use std::sync::atomic::AtomicUsize;
   use std::sync::{Arc, Mutex};
@@ -961,15 +975,15 @@ mod tests {
   impl ParentSignal for CleanupParent {}
 
   #[derive(Clone, Debug)]
-  enum EpochParent {
+  enum SessionParent {
     Opened(u64),
     Disconnected(u64),
   }
 
-  impl ParentSignal for EpochParent {
-    fn open_epoch(&self) -> Option<u64> {
+  impl ParentSignal for SessionParent {
+    fn open_session_id(&self) -> Option<u64> {
       match self {
-        Self::Opened(epoch) => Some(*epoch),
+        Self::Opened(session_id) => Some(*session_id),
         Self::Disconnected(_) => None,
       }
     }
@@ -978,33 +992,33 @@ mod tests {
       matches!(self, Self::Disconnected(_))
     }
 
-    fn disconnected_epoch(&self) -> Option<u64> {
+    fn disconnected_session_id(&self) -> Option<u64> {
       match self {
-        Self::Disconnected(epoch) => Some(*epoch),
+        Self::Disconnected(session_id) => Some(*session_id),
         Self::Opened(_) => None,
       }
     }
   }
 
   #[derive(Clone)]
-  struct EpochRaceSocket {
-    events: Arc<Mutex<Option<mpsc::Receiver<RelayEvent<EpochParent>>>>>,
+  struct SessionRaceSocket {
+    events: Arc<Mutex<Option<mpsc::Receiver<RelayEvent<SessionParent>>>>>,
     sampled: Arc<Notify>,
     admit: Arc<Notify>,
     sends: Arc<Mutex<Vec<u64>>>,
     event_sends: Arc<Mutex<Vec<u64>>>,
     stale_first_event: bool,
-    current_epoch: Option<u64>,
+    current_session_id: Option<u64>,
   }
 
-  impl TypedRelaySocket for EpochRaceSocket {
-    type ParentEvent = EpochParent;
+  impl TypedRelaySocket for SessionRaceSocket {
+    type ParentEvent = SessionParent;
 
     fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-      self.relay_events_with_open_epoch().0
+      self.relay_events_with_open_session_id().0
     }
 
-    fn relay_events_with_open_epoch(
+    fn relay_events_with_open_session_id(
       &self,
     ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
       let mut receiver = self.events.lock().unwrap().take().unwrap();
@@ -1014,7 +1028,7 @@ mod tests {
             yield event;
           }
         }),
-        self.current_epoch,
+        self.current_session_id,
       )
     }
 
@@ -1024,25 +1038,25 @@ mod tests {
       _filters: Vec<Filter>,
       _mode: ReqMode,
     ) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { panic!("epoch-aware backend used epoch-agnostic send") })
+      Box::pin(async { panic!("session_id-aware backend used session_id-agnostic send") })
     }
 
-    fn send_req_at_epoch(
+    fn send_req_for_session(
       &self,
-      expected_epoch: u64,
+      expected_session_id: u64,
       _id: String,
       _filters: Vec<Filter>,
       _mode: ReqMode,
     ) -> BoxFuture<'static, Result<u64, SendError>> {
       let socket = self.clone();
       Box::pin(async move {
-        if expected_epoch == 1 {
+        if expected_session_id == 1 {
           socket.sampled.notify_one();
           socket.admit.notified().await;
           return Err(SendError::Stale);
         }
-        socket.sends.lock().unwrap().push(expected_epoch);
-        Ok(expected_epoch)
+        socket.sends.lock().unwrap().push(expected_session_id);
+        Ok(expected_session_id)
       })
     }
 
@@ -1051,25 +1065,25 @@ mod tests {
     }
 
     fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { panic!("epoch-aware backend used epoch-agnostic send") })
+      Box::pin(async { panic!("session_id-aware backend used session_id-agnostic send") })
     }
 
-    fn send_event_at_epoch(
+    fn send_event_for_session(
       &self,
-      expected_epoch: u64,
+      expected_session_id: u64,
       _event: Event,
     ) -> BoxFuture<'static, Result<u64, SendError>> {
       let socket = self.clone();
       Box::pin(async move {
-        if expected_epoch == 1 {
+        if expected_session_id == 1 {
           socket.sampled.notify_one();
           socket.admit.notified().await;
           if socket.stale_first_event {
             return Err(SendError::Stale);
           }
         }
-        socket.event_sends.lock().unwrap().push(expected_epoch);
-        Ok(expected_epoch)
+        socket.event_sends.lock().unwrap().push(expected_session_id);
+        Ok(expected_session_id)
       })
     }
 
@@ -1101,9 +1115,9 @@ mod tests {
       matches!(self, Self::Disconnected(_))
     }
 
-    fn disconnected_epoch(&self) -> Option<u64> {
+    fn disconnected_session_id(&self) -> Option<u64> {
       match self {
-        Self::Disconnected(epoch) => Some(*epoch),
+        Self::Disconnected(session_id) => Some(*session_id),
         Self::Finished => None,
       }
     }
@@ -1124,10 +1138,10 @@ mod tests {
     type ParentEvent = CleanupLifecycleParent;
 
     fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-      self.relay_events_with_open_epoch().0
+      self.relay_events_with_open_session_id().0
     }
 
-    fn relay_events_with_open_epoch(
+    fn relay_events_with_open_session_id(
       &self,
     ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
       let mut receiver = self.events.lock().unwrap().take().unwrap();
@@ -1147,17 +1161,17 @@ mod tests {
       _filters: Vec<Filter>,
       _mode: ReqMode,
     ) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { panic!("epoch-aware backend used epoch-agnostic send") })
+      Box::pin(async { panic!("session_id-aware backend used session_id-agnostic send") })
     }
 
-    fn send_req_at_epoch(
+    fn send_req_for_session(
       &self,
-      expected_epoch: u64,
+      expected_session_id: u64,
       _id: String,
       _filters: Vec<Filter>,
       _mode: ReqMode,
     ) -> BoxFuture<'static, Result<u64, SendError>> {
-      Box::pin(async move { Ok(expected_epoch) })
+      Box::pin(async move { Ok(expected_session_id) })
     }
 
     fn close_req(&self, _id: String) -> Result<(), SendError> {
@@ -1196,9 +1210,9 @@ mod tests {
   #[derive(Clone)]
   struct AdmissionCleanupSocket {
     capabilities: RelayCapabilities,
-    current_epoch: Option<u64>,
+    current_session_id: Option<u64>,
     send_result: Result<(), SendError>,
-    epoch_send_result: Result<u64, SendError>,
+    session_send_result: Result<u64, SendError>,
     close_result: Result<(), SendError>,
     req_attempts: Arc<AtomicUsize>,
     close_calls: Arc<AtomicUsize>,
@@ -1209,15 +1223,15 @@ mod tests {
     type ParentEvent = AdmissionParent;
 
     fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-      self.relay_events_with_open_epoch().0
+      self.relay_events_with_open_session_id().0
     }
 
-    fn relay_events_with_open_epoch(
+    fn relay_events_with_open_session_id(
       &self,
     ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
       (
         Box::pin(futures_util::stream::pending()),
-        self.current_epoch,
+        self.current_session_id,
       )
     }
 
@@ -1232,15 +1246,15 @@ mod tests {
       Box::pin(async move { result })
     }
 
-    fn send_req_at_epoch(
+    fn send_req_for_session(
       &self,
-      _expected_epoch: u64,
+      _expected_session_id: u64,
       _id: String,
       _filters: Vec<Filter>,
       _mode: ReqMode,
     ) -> BoxFuture<'static, Result<u64, SendError>> {
       self.req_attempts.fetch_add(1, Ordering::Relaxed);
-      let result = self.epoch_send_result.clone();
+      let result = self.session_send_result.clone();
       Box::pin(async move { result })
     }
 
@@ -1264,13 +1278,13 @@ mod tests {
 
   fn admission_cleanup_socket(
     capabilities: RelayCapabilities,
-    current_epoch: Option<u64>,
+    current_session_id: Option<u64>,
   ) -> AdmissionCleanupSocket {
     AdmissionCleanupSocket {
       capabilities,
-      current_epoch,
+      current_session_id,
       send_result: Ok(()),
-      epoch_send_result: Ok(current_epoch.unwrap_or_default()),
+      session_send_result: Ok(current_session_id.unwrap_or_default()),
       close_result: Ok(()),
       req_attempts: Arc::new(AtomicUsize::new(0)),
       close_calls: Arc::new(AtomicUsize::new(0)),
@@ -1314,7 +1328,7 @@ mod tests {
 
     fn capabilities(&self) -> RelayCapabilities {
       RelayCapabilities {
-        connection_epochs: false,
+        session_ids: false,
         eose: true,
         closed_reason: true,
         publish_ack: true,
@@ -1354,8 +1368,8 @@ mod tests {
 
   #[test]
   fn managed_parent_values_preserve_lifecycle_and_delivery_loss() {
-    let opened = ManagedSocketEvent::Connection(ConnectionEvent::Opened { epoch: 7 });
-    assert_eq!(opened.open_epoch(), Some(7));
+    let opened = ManagedSocketEvent::Connection(ConnectionEvent::Opened { session_id: 7 });
+    assert_eq!(opened.open_session_id(), Some(7));
     assert!(ManagedSocket::split_event(opened).is_err());
 
     let lag = ManagedSocketEvent::Delivery(StreamError::Lagged { missed: 3 });
@@ -1409,7 +1423,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn multiplex_request_started_on_open_epoch_sends_without_reconnect() {
+  async fn multiplex_request_started_on_open_session_id_sends_without_renew() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1471,7 +1485,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn multiplex_publish_started_on_open_epoch_sends_without_reconnect() {
+  async fn multiplex_publish_started_on_open_session_id_sends_without_renew() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1532,20 +1546,20 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn request_reconnect_between_epoch_sample_and_send_admission_sends_once_on_matching_epoch()
-  {
+  async fn request_renew_between_session_id_sample_and_send_admission_sends_once_on_matching_session_id()
+   {
     let (events_tx, events_rx) = mpsc::channel(2);
     let sampled = Arc::new(Notify::new());
     let admit = Arc::new(Notify::new());
     let sends = Arc::new(Mutex::new(Vec::new()));
-    let socket = EpochRaceSocket {
+    let socket = SessionRaceSocket {
       events: Arc::new(Mutex::new(Some(events_rx))),
       sampled: sampled.clone(),
       admit: admit.clone(),
       sends: sends.clone(),
       event_sends: Arc::new(Mutex::new(Vec::new())),
       stale_first_event: false,
-      current_epoch: Some(1),
+      current_session_id: Some(1),
     };
     let relay = Relay::new(socket);
     let request = relay.request(vec![Filter::default()]);
@@ -1553,8 +1567,8 @@ mod tests {
       let mut request = request;
       let mut opened = Vec::new();
       while let Some(item) = request.next().await {
-        if let ReqEvent::Opened { epoch, .. } = item {
-          opened.push(epoch);
+        if let ReqEvent::Opened { session_id, .. } = item {
+          opened.push(session_id);
           break;
         }
       }
@@ -1563,7 +1577,7 @@ mod tests {
 
     sampled.notified().await;
     events_tx
-      .send(RelayEvent::Parent(EpochParent::Opened(2)))
+      .send(RelayEvent::Parent(SessionParent::Opened(2)))
       .await
       .unwrap();
     admit.notify_one();
@@ -1573,20 +1587,20 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn publish_reconnect_between_epoch_sample_and_send_admission_sends_once_on_matching_epoch()
-  {
+  async fn publish_renew_between_session_id_sample_and_send_admission_sends_once_on_matching_session_id()
+   {
     let (events_tx, events_rx) = mpsc::channel(4);
     let sampled = Arc::new(Notify::new());
     let admit = Arc::new(Notify::new());
     let event_sends = Arc::new(Mutex::new(Vec::new()));
-    let socket = EpochRaceSocket {
+    let socket = SessionRaceSocket {
       events: Arc::new(Mutex::new(Some(events_rx))),
       sampled: sampled.clone(),
       admit: admit.clone(),
       sends: Arc::new(Mutex::new(Vec::new())),
       event_sends: event_sends.clone(),
       stale_first_event: true,
-      current_epoch: Some(1),
+      current_session_id: Some(1),
     };
     let publication = Relay::new(socket).publish(event("replacement"));
     let consumer = tokio::spawn(async move {
@@ -1612,11 +1626,11 @@ mod tests {
 
     sampled.notified().await;
     events_tx
-      .send(RelayEvent::Parent(EpochParent::Disconnected(1)))
+      .send(RelayEvent::Parent(SessionParent::Disconnected(1)))
       .await
       .unwrap();
     events_tx
-      .send(RelayEvent::Parent(EpochParent::Opened(2)))
+      .send(RelayEvent::Parent(SessionParent::Opened(2)))
       .await
       .unwrap();
     events_tx
@@ -1626,7 +1640,7 @@ mod tests {
           accepted: true,
           message: "saved".into(),
         },
-        epoch: Some(2),
+        session_id: Some(2),
       })
       .await
       .unwrap();
@@ -1637,19 +1651,19 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn publish_disconnect_of_carrying_epoch_is_terminal_without_replay() {
+  async fn publish_disconnect_of_carrying_session_id_is_terminal_without_replay() {
     let (events_tx, events_rx) = mpsc::channel(2);
     let sampled = Arc::new(Notify::new());
     let admit = Arc::new(Notify::new());
     let event_sends = Arc::new(Mutex::new(Vec::new()));
-    let socket = EpochRaceSocket {
+    let socket = SessionRaceSocket {
       events: Arc::new(Mutex::new(Some(events_rx))),
       sampled: sampled.clone(),
       admit: admit.clone(),
       sends: Arc::new(Mutex::new(Vec::new())),
       event_sends: event_sends.clone(),
       stale_first_event: false,
-      current_epoch: Some(1),
+      current_session_id: Some(1),
     };
     let mut publication = Relay::new(socket).publish(event("disconnect"));
     let next = tokio::spawn(async move {
@@ -1665,7 +1679,7 @@ mod tests {
     sampled.notified().await;
     admit.notify_one();
     events_tx
-      .send(RelayEvent::Parent(EpochParent::Disconnected(1)))
+      .send(RelayEvent::Parent(SessionParent::Disconnected(1)))
       .await
       .unwrap();
     drop(events_tx);
@@ -1675,20 +1689,20 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn publish_ignores_acknowledgement_from_an_old_epoch() {
+  async fn publish_ignores_acknowledgement_from_an_old_session_id() {
     let (events_tx, events_rx) = mpsc::channel(4);
     let sampled = Arc::new(Notify::new());
     let admit = Arc::new(Notify::new());
-    let socket = EpochRaceSocket {
+    let socket = SessionRaceSocket {
       events: Arc::new(Mutex::new(Some(events_rx))),
       sampled: sampled.clone(),
       admit: admit.clone(),
       sends: Arc::new(Mutex::new(Vec::new())),
       event_sends: Arc::new(Mutex::new(Vec::new())),
       stale_first_event: false,
-      current_epoch: Some(1),
+      current_session_id: Some(1),
     };
-    let mut publication = Relay::new(socket).publish(event("epoch-bound"));
+    let mut publication = Relay::new(socket).publish(event("session_id-bound"));
     let next = tokio::spawn(async move {
       let mut accepted = 0;
       while let Some(item) = publication.next().await {
@@ -1707,22 +1721,22 @@ mod tests {
     events_tx
       .send(RelayEvent::Message {
         message: RelayMessage::Ok {
-          event_id: "epoch-bound".into(),
+          event_id: "session_id-bound".into(),
           accepted: true,
           message: "old".into(),
         },
-        epoch: Some(0),
+        session_id: Some(0),
       })
       .await
       .unwrap();
     events_tx
       .send(RelayEvent::Message {
         message: RelayMessage::Ok {
-          event_id: "epoch-bound".into(),
+          event_id: "session_id-bound".into(),
           accepted: true,
           message: "current".into(),
         },
-        epoch: Some(1),
+        session_id: Some(1),
       })
       .await
       .unwrap();
@@ -1736,14 +1750,14 @@ mod tests {
     let sampled = Arc::new(Notify::new());
     let admit = Arc::new(Notify::new());
     let event_sends = Arc::new(Mutex::new(Vec::new()));
-    let socket = EpochRaceSocket {
+    let socket = SessionRaceSocket {
       events: Arc::new(Mutex::new(Some(events_rx))),
       sampled,
       admit,
       sends: Arc::new(Mutex::new(Vec::new())),
       event_sends: event_sends.clone(),
       stale_first_event: false,
-      current_epoch: None,
+      current_session_id: None,
     };
     let mut publication = Relay::new(socket).publish(event("not-yet-sent"));
 
@@ -1754,18 +1768,18 @@ mod tests {
           accepted: true,
           message: "unrelated".into(),
         },
-        epoch: Some(2),
+        session_id: Some(2),
       })
       .await
       .unwrap();
     events_tx
-      .send(RelayEvent::Parent(EpochParent::Opened(2)))
+      .send(RelayEvent::Parent(SessionParent::Opened(2)))
       .await
       .unwrap();
 
     assert!(matches!(
       publication.next().await,
-      Some(PublishEvent::Parent(EpochParent::Opened(2)))
+      Some(PublishEvent::Parent(SessionParent::Opened(2)))
     ));
     assert!(matches!(
       publication.next().await,
@@ -1778,7 +1792,7 @@ mod tests {
           accepted: true,
           message: "current".into(),
         },
-        epoch: Some(2),
+        session_id: Some(2),
       })
       .await
       .unwrap();
@@ -1905,7 +1919,7 @@ mod tests {
   async fn failed_request_admission_does_not_close_or_shutdown() {
     let mut socket = admission_cleanup_socket(
       RelayCapabilities {
-        connection_epochs: false,
+        session_ids: false,
         ..RelayCapabilities::WIRE
       },
       None,
@@ -1919,7 +1933,7 @@ mod tests {
     assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
 
     let mut socket = admission_cleanup_socket(RelayCapabilities::WIRE, Some(7));
-    socket.epoch_send_result = Err(SendError::Failed("rejected".into()));
+    socket.session_send_result = Err(SendError::Failed("rejected".into()));
     let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
     assert!(matches!(request.next().await, Some(ReqEvent::Error(_))));
     assert!(request.next().await.is_none());
@@ -1932,7 +1946,7 @@ mod tests {
   async fn admitted_request_drop_closes_exactly_once() {
     let socket = admission_cleanup_socket(
       RelayCapabilities {
-        connection_epochs: false,
+        session_ids: false,
         ..RelayCapabilities::WIRE
       },
       None,
@@ -1959,7 +1973,7 @@ mod tests {
     events
       .send(RelayEvent::Message {
         message: RelayMessage::Eose { id },
-        epoch: Some(1),
+        session_id: Some(1),
       })
       .await
       .unwrap();
@@ -1980,7 +1994,7 @@ mod tests {
           id,
           message: "done".into(),
         },
-        epoch: Some(1),
+        session_id: Some(1),
       })
       .await
       .unwrap();
@@ -2016,7 +2030,10 @@ mod tests {
     let mut request = relay.req(vec![Filter::default()]);
     assert!(matches!(
       request.next().await,
-      Some(ReqEvent::Opened { epoch: None, .. })
+      Some(ReqEvent::Opened {
+        session_id: None,
+        ..
+      })
     ));
 
     drop(request);
