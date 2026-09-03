@@ -1,16 +1,21 @@
 //! Cold, finite WebSocket session specifications.
 
 use crate::streams::BoxStream;
-use futures_util::SinkExt;
-use futures_util::StreamExt;
+use crate::transport::connection::{BoxTransport, ConnectionError, SocketFrame};
+use futures_util::{Sink, Stream, StreamExt};
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig as TungsteniteConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// Application data emitted by one cold WebSocket session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +29,16 @@ pub enum WebSocketFrame {
 /// Validation, handshake, or I/O failure from one WebSocket session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebSocketError {
+  /// The complete-message bound is zero.
+  ZeroMaxMessageSize,
+  /// The individual-frame bound is zero.
+  ZeroMaxFrameSize,
+  /// The write buffer is zero.
+  ZeroWriteBufferSize,
+  /// The maximum write buffer is smaller than the write buffer.
+  MaxWriteBufferBelowWriteBuffer,
+  /// The bounded local close deadline is zero.
+  ZeroCloseTimeout,
   /// The endpoint is malformed or does not use `ws`/`wss`.
   InvalidEndpoint(String),
   /// The WebSocket handshake failed.
@@ -42,6 +57,13 @@ pub enum WebSocketError {
 impl fmt::Display for WebSocketError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      Self::ZeroMaxMessageSize => f.write_str("maximum WebSocket message size must be non-zero"),
+      Self::ZeroMaxFrameSize => f.write_str("maximum WebSocket frame size must be non-zero"),
+      Self::ZeroWriteBufferSize => f.write_str("WebSocket write buffer size must be non-zero"),
+      Self::MaxWriteBufferBelowWriteBuffer => {
+        f.write_str("maximum WebSocket write buffer must not be below the write buffer")
+      }
+      Self::ZeroCloseTimeout => f.write_str("WebSocket close timeout must be non-zero"),
       Self::InvalidEndpoint(error) => write!(f, "invalid WebSocket endpoint: {error}"),
       Self::Connect(error) => write!(f, "WebSocket connection failed: {error}"),
       Self::Transport(error) => write!(f, "WebSocket transport failed: {error}"),
@@ -84,15 +106,20 @@ impl Default for WebSocketConfig {
 impl WebSocketConfig {
   /// Rejects zero and internally inconsistent resource limits.
   pub fn validate(&self) -> Result<(), WebSocketError> {
-    if self.max_message_size == 0
-      || self.max_frame_size == 0
-      || self.write_buffer_size == 0
-      || self.max_write_buffer_size < self.write_buffer_size
-      || self.close_timeout.is_zero()
-    {
-      return Err(WebSocketError::InvalidEndpoint(
-        "WebSocket sizes and close timeout must be non-zero and write bounds ordered".into(),
-      ));
+    if self.max_message_size == 0 {
+      return Err(WebSocketError::ZeroMaxMessageSize);
+    }
+    if self.max_frame_size == 0 {
+      return Err(WebSocketError::ZeroMaxFrameSize);
+    }
+    if self.write_buffer_size == 0 {
+      return Err(WebSocketError::ZeroWriteBufferSize);
+    }
+    if self.max_write_buffer_size < self.write_buffer_size {
+      return Err(WebSocketError::MaxWriteBufferBelowWriteBuffer);
+    }
+    if self.close_timeout.is_zero() {
+      return Err(WebSocketError::ZeroCloseTimeout);
     }
     Ok(())
   }
@@ -134,6 +161,119 @@ where
   F: Future<Output = T>,
 {
   tokio::time::timeout(close_timeout, close).await.is_ok()
+}
+
+/// Adapts the native tungstenite socket at the sole frame/control/terminal
+/// boundary used by both cold and managed construction.
+pub(crate) fn adapt_native(socket: WebSocketStream<MaybeTlsStream<TcpStream>>) -> BoxTransport {
+  adapt_stream(socket)
+}
+
+pub(crate) fn adapt_stream<S>(socket: WebSocketStream<S>) -> BoxTransport
+where
+  S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+  Box::pin(NativeTransport {
+    socket,
+    observed_normal_close: false,
+  })
+}
+
+struct NativeTransport<S> {
+  socket: WebSocketStream<S>,
+  observed_normal_close: bool,
+}
+
+impl<S> Stream for NativeTransport<S>
+where
+  S: AsyncRead + AsyncWrite + Unpin,
+{
+  type Item = Result<SocketFrame, ConnectionError>;
+
+  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    loop {
+      match Pin::new(&mut self.socket).poll_next(cx) {
+        Poll::Ready(Some(Ok(Message::Text(text)))) => {
+          return Poll::Ready(Some(Ok(SocketFrame::Text(text.to_string()))));
+        }
+        Poll::Ready(Some(Ok(Message::Binary(bytes)))) => {
+          return Poll::Ready(Some(Ok(SocketFrame::Binary(bytes.to_vec()))));
+        }
+        Poll::Ready(Some(Ok(Message::Close(Some(frame))))) => {
+          match classify_close(Some((u16::from(frame.code), frame.reason.as_ref()))) {
+            Ok(WebSocketClose::Normal) => {
+              self.observed_normal_close = true;
+              return Poll::Ready(None);
+            }
+            Err(WebSocketError::RemoteClose {
+              code: Some(code),
+              reason,
+            }) => {
+              return Poll::Ready(Some(Err(ConnectionError::RemoteClose { code, reason })));
+            }
+            _ => unreachable!("close classifier only returns close outcomes"),
+          }
+        }
+        Poll::Ready(Some(Ok(Message::Close(None)))) => {
+          let Err(WebSocketError::RemoteClose { reason, .. }) = classify_close(None) else {
+            unreachable!("missing close data is abnormal")
+          };
+          return Poll::Ready(Some(Err(ConnectionError::RemoteClosed(Some(reason)))));
+        }
+        Poll::Ready(Some(Ok(Message::Ping(_)))) | Poll::Ready(Some(Ok(Message::Pong(_)))) => {
+          if let Poll::Ready(Err(error)) = Pin::new(&mut self.socket).poll_flush(cx) {
+            return Poll::Ready(Some(Err(ConnectionError::Write(error.to_string()))));
+          }
+        }
+        Poll::Ready(Some(Ok(Message::Frame(_)))) => {}
+        Poll::Ready(Some(Err(error))) => {
+          return Poll::Ready(Some(Err(ConnectionError::Read(error.to_string()))));
+        }
+        Poll::Ready(None) if self.observed_normal_close => return Poll::Ready(None),
+        Poll::Ready(None) => {
+          return Poll::Ready(Some(Err(ConnectionError::RemoteClosed(Some(
+            "transport ended before a normal close frame".into(),
+          )))));
+        }
+        Poll::Pending => return Poll::Pending,
+      }
+    }
+  }
+}
+
+impl<S> Sink<SocketFrame> for NativeTransport<S>
+where
+  S: AsyncRead + AsyncWrite + Unpin,
+{
+  type Error = ConnectionError;
+
+  fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    Pin::new(&mut self.socket)
+      .poll_ready(cx)
+      .map_err(|error| ConnectionError::Write(error.to_string()))
+  }
+
+  fn start_send(mut self: Pin<&mut Self>, item: SocketFrame) -> Result<(), Self::Error> {
+    let message = match item {
+      SocketFrame::Text(text) => Message::Text(text.into()),
+      SocketFrame::Binary(bytes) => Message::Binary(bytes.into()),
+    };
+    Pin::new(&mut self.socket)
+      .start_send(message)
+      .map_err(|error| ConnectionError::Write(error.to_string()))
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    Pin::new(&mut self.socket)
+      .poll_flush(cx)
+      .map_err(|error| ConnectionError::Write(error.to_string()))
+  }
+
+  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    Pin::new(&mut self.socket)
+      .poll_close(cx)
+      .map_err(|error| ConnectionError::Write(error.to_string()))
+  }
 }
 
 #[derive(Clone)]
@@ -201,36 +341,35 @@ impl ColdWebSocket {
       }
       if matches!(connector, Connector::Native) {
         let request = endpoint.as_ref().into_client_request().expect("endpoint was validated");
-        let (mut socket, _) = match connect_async_with_config(request, Some(config.tungstenite()), false).await {
+        let (socket, _) = match connect_async_with_config(request, Some(config.tungstenite()), false).await {
           Ok(value) => value,
           Err(error) => {
             yield Err(WebSocketError::Connect(error.to_string()));
             return;
           }
         };
-        while let Some(message) = socket.next().await {
-          match message {
-            Ok(Message::Text(text)) => yield Ok(WebSocketFrame::Text(text.to_string())),
-            Ok(Message::Binary(bytes)) => yield Ok(WebSocketFrame::Binary(bytes.to_vec())),
-            Ok(Message::Close(frame)) => {
-              let result = classify_close(frame.as_ref().map(|frame| (u16::from(frame.code), frame.reason.as_ref())));
-              if let Err(error) = result { yield Err(error); }
+        let mut transport = adapt_native(socket);
+        while let Some(frame) = transport.next().await {
+          match frame {
+            Ok(SocketFrame::Text(text)) => yield Ok(WebSocketFrame::Text(text)),
+            Ok(SocketFrame::Binary(bytes)) => yield Ok(WebSocketFrame::Binary(bytes)),
+            Err(ConnectionError::RemoteClose { code, reason }) => {
+              yield Err(WebSocketError::RemoteClose { code: Some(code), reason });
               return;
             }
-            Ok(Message::Ping(_) | Message::Pong(_)) => {
-              if let Err(error) = socket.flush().await {
-                yield Err(WebSocketError::Transport(error.to_string()));
-                return;
-              }
+            Err(ConnectionError::RemoteClosed(reason)) => {
+              yield Err(WebSocketError::RemoteClose {
+                code: None,
+                reason: reason.unwrap_or_else(|| "peer omitted close details".into()),
+              });
+              return;
             }
-            Ok(Message::Frame(_)) => {}
             Err(error) => {
               yield Err(WebSocketError::Transport(error.to_string()));
               return;
             }
           }
         }
-        yield Err(classify_close(None).unwrap_err());
       }
     })
   }

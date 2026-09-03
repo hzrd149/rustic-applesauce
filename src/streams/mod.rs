@@ -54,7 +54,7 @@ mod multicast;
 mod operation;
 mod operators;
 mod read;
-mod share;
+pub mod share;
 mod transform;
 mod write;
 

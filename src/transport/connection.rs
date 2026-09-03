@@ -4,10 +4,13 @@
 //! explicit [`SocketDriver`]. The driver owns the full-duplex transport but
 //! does not run until the caller spawns or awaits it.
 
+use crate::streams::share::{ShareConfig, Shared as StreamShared, SharedView};
 use crate::streams::{
   BoxStream, DriverError, Duplex, Latest, Multicast, SendError, Sender, Source,
 };
-use crate::transport::websocket::{ColdWebSocket, WebSocketConfig, bounded_close};
+use crate::transport::websocket::{
+  ColdWebSocket, WebSocketConfig, WebSocketError, adapt_native, bounded_close,
+};
 use futures_util::future::BoxFuture;
 use futures_util::{Future, Sink, SinkExt, Stream, StreamExt};
 use std::collections::HashSet;
@@ -18,12 +21,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, timeout};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 pub use crate::streams::StreamError;
 
@@ -75,21 +76,35 @@ pub enum ConnectionConfigError {
   ZeroConnectTimeout,
   InvalidBackoffMultiplier,
   MaxBackoffBelowInitial,
+  /// Invalid native WebSocket resource or teardown configuration.
+  InvalidWebSocketConfig(WebSocketError),
 }
 
 impl fmt::Display for ConnectionConfigError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(match self {
-      Self::ZeroCommandCapacity => "command capacity must be non-zero",
-      Self::ZeroEventCapacity => "event capacity must be non-zero",
-      Self::ZeroConnectTimeout => "connect timeout must be non-zero",
-      Self::InvalidBackoffMultiplier => "backoff multiplier must be finite and at least 1.0",
-      Self::MaxBackoffBelowInitial => "maximum backoff must not be below initial backoff",
-    })
+    match self {
+      Self::ZeroCommandCapacity => f.write_str("command capacity must be non-zero"),
+      Self::ZeroEventCapacity => f.write_str("event capacity must be non-zero"),
+      Self::ZeroConnectTimeout => f.write_str("connect timeout must be non-zero"),
+      Self::InvalidBackoffMultiplier => {
+        f.write_str("backoff multiplier must be finite and at least 1.0")
+      }
+      Self::MaxBackoffBelowInitial => {
+        f.write_str("maximum backoff must not be below initial backoff")
+      }
+      Self::InvalidWebSocketConfig(error) => write!(f, "invalid WebSocket configuration: {error}"),
+    }
   }
 }
 
-impl std::error::Error for ConnectionConfigError {}
+impl std::error::Error for ConnectionConfigError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::InvalidWebSocketConfig(error) => Some(error),
+      _ => None,
+    }
+  }
+}
 
 /// Failure to construct a managed socket from public setup input.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,7 +122,14 @@ impl fmt::Display for ManagedSocketSetupError {
   }
 }
 
-impl std::error::Error for ManagedSocketSetupError {}
+impl std::error::Error for ManagedSocketSetupError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::InvalidConfig(error) => Some(error),
+      Self::InvalidUrl(_) => None,
+    }
+  }
+}
 
 /// Latest lifecycle state. This is delivered through a `watch` channel.
 #[derive(Clone, Debug)]
@@ -431,7 +453,7 @@ impl ConnectionConfig {
     self
       .websocket
       .validate()
-      .map_err(|_| ConnectionConfigError::ZeroEventCapacity)?;
+      .map_err(ConnectionConfigError::InvalidWebSocketConfig)?;
     Ok(())
   }
 }
@@ -493,80 +515,8 @@ impl TransportConnector for TokioWebSocketConnector {
       let (socket, _) = connect_async_with_config(request, Some(config.tungstenite()), false)
         .await
         .map_err(|error| ConnectionError::Connect(error.to_string()))?;
-      Ok(Box::pin(TokioTransport { socket }) as BoxTransport)
+      Ok(adapt_native(socket))
     })
-  }
-}
-
-struct TokioTransport {
-  socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
-}
-
-impl Stream for TokioTransport {
-  type Item = Result<SocketFrame, ConnectionError>;
-
-  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    loop {
-      match Pin::new(&mut self.socket).poll_next(cx) {
-        Poll::Ready(Some(Ok(Message::Text(text)))) => {
-          return Poll::Ready(Some(Ok(SocketFrame::Text(text.to_string()))));
-        }
-        Poll::Ready(Some(Ok(Message::Binary(bytes)))) => {
-          return Poll::Ready(Some(Ok(SocketFrame::Binary(bytes.to_vec()))));
-        }
-        Poll::Ready(Some(Ok(Message::Close(frame)))) => {
-          return match frame {
-            Some(frame) if u16::from(frame.code) == 1000 => Poll::Ready(None),
-            Some(frame) => Poll::Ready(Some(Err(ConnectionError::RemoteClose {
-              code: u16::from(frame.code),
-              reason: frame.reason.to_string(),
-            }))),
-            None => Poll::Ready(Some(Err(ConnectionError::RemoteClosed(None)))),
-          };
-        }
-        Poll::Ready(Some(Ok(Message::Ping(_)))) | Poll::Ready(Some(Ok(Message::Pong(_)))) => {
-          let _ = Pin::new(&mut self.socket).poll_flush(cx);
-        }
-        Poll::Ready(Some(Ok(Message::Frame(_)))) => {}
-        Poll::Ready(Some(Err(error))) => {
-          return Poll::Ready(Some(Err(ConnectionError::Read(error.to_string()))));
-        }
-        Poll::Ready(None) => return Poll::Ready(None),
-        Poll::Pending => return Poll::Pending,
-      }
-    }
-  }
-}
-
-impl Sink<SocketFrame> for TokioTransport {
-  type Error = ConnectionError;
-
-  fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-    Pin::new(&mut self.socket)
-      .poll_ready(cx)
-      .map_err(|error| ConnectionError::Write(error.to_string()))
-  }
-
-  fn start_send(mut self: Pin<&mut Self>, item: SocketFrame) -> Result<(), Self::Error> {
-    let message = match item {
-      SocketFrame::Text(text) => Message::Text(text.into()),
-      SocketFrame::Binary(bytes) => Message::Binary(bytes.into()),
-    };
-    Pin::new(&mut self.socket)
-      .start_send(message)
-      .map_err(|error| ConnectionError::Write(error.to_string()))
-  }
-
-  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-    Pin::new(&mut self.socket)
-      .poll_flush(cx)
-      .map_err(|error| ConnectionError::Write(error.to_string()))
-  }
-
-  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-    Pin::new(&mut self.socket)
-      .poll_close(cx)
-      .map_err(|error| ConnectionError::Write(error.to_string()))
   }
 }
 
@@ -577,8 +527,26 @@ enum Command {
   },
 }
 
-struct Shared {
+#[derive(Clone)]
+struct SessionSender {
   commands: mpsc::Sender<Command>,
+  terminal: Arc<Mutex<Option<LeaseSendError>>>,
+}
+
+impl SessionSender {
+  fn terminal_error(&self) -> LeaseSendError {
+    self
+      .terminal
+      .lock()
+      .unwrap()
+      .clone()
+      .unwrap_or(LeaseSendError::DriverStopped)
+  }
+}
+
+struct ManagerState {
+  commands: Mutex<Option<SessionSender>>,
+  finite_sessions: StreamShared<(), ConnectionError>,
   events: Multicast<ConnectionEvent>,
   state: Latest<ConnectionState>,
   backoff: Latest<BackoffState>,
@@ -590,7 +558,7 @@ struct Shared {
   changed: Notify,
 }
 
-impl Shared {
+impl ManagerState {
   fn has_demand(&self) -> bool {
     self.demand.load(Ordering::Acquire) > 0
   }
@@ -622,7 +590,7 @@ impl Shared {
           cause: error.clone(),
         });
       }
-      ConnectionState::Dormant | ConnectionState::Open | ConnectionState::Stopped => {
+      ConnectionState::Open | ConnectionState::Stopped => {
         self.backoff.set(BackoffState::Ready);
       }
       _ => {}
@@ -633,7 +601,7 @@ impl Shared {
 
 /// Cloneable command and observation handle. Cloning never opens a socket.
 pub struct ManagedSocket {
-  shared: Arc<Shared>,
+  shared: Arc<ManagerState>,
 }
 
 impl Clone for ManagedSocket {
@@ -689,13 +657,19 @@ impl ManagedSocket {
       return Err(LeaseSendError::NotOpen);
     }
     let (result, _response) = oneshot::channel();
-    self
+    let commands = self
       .shared
+      .commands
+      .lock()
+      .unwrap()
+      .clone()
+      .ok_or(LeaseSendError::NotOpen)?;
+    commands
       .commands
       .try_send(Command::Send { frame, result })
       .map_err(|error| match error {
         mpsc::error::TrySendError::Full(_) => LeaseSendError::Saturated,
-        mpsc::error::TrySendError::Closed(_) => LeaseSendError::DriverStopped,
+        mpsc::error::TrySendError::Closed(_) => commands.terminal_error(),
       })
   }
 
@@ -757,30 +731,46 @@ fn map_send_error(error: LeaseSendError) -> SendError {
 
 /// RAII demand token used by higher-level operations.
 pub struct ConnectionLease {
-  shared: Arc<Shared>,
+  shared: Arc<ManagerState>,
   id: u64,
+  finite_session: Mutex<SharedView<(), ConnectionError>>,
+  commands: Mutex<Option<SessionSender>>,
 }
 
 impl ConnectionLease {
-  fn new(shared: Arc<Shared>) -> Self {
+  fn new(shared: Arc<ManagerState>) -> Self {
     let id = shared.demand_sequence.fetch_add(1, Ordering::AcqRel) + 1;
     shared.active_demands.lock().unwrap().insert(id);
     shared.demand.fetch_add(1, Ordering::AcqRel);
     shared.changed.notify_one();
-    Self { shared, id }
+    let finite_session = shared.finite_sessions.events();
+    Self {
+      shared,
+      id,
+      finite_session: Mutex::new(finite_session),
+      commands: Mutex::new(None),
+    }
+  }
+
+  fn activate(&self) {
+    self.finite_session.lock().unwrap().activate();
   }
 
   /// Waits until the driver has an open transport.
   pub async fn wait_open(&self) -> Result<(), LeaseSendError> {
+    self.activate();
     let settled = self
       .shared
       .state
       .wait_for(|state| state.is_open() || matches!(state, ConnectionState::Stopped))
       .await;
-    settled
-      .is_open()
-      .then_some(())
-      .ok_or(LeaseSendError::DriverStopped)
+    if settled.is_open() {
+      let commands = self.shared.commands.lock().unwrap().clone();
+      *self.commands.lock().unwrap() = commands;
+      Ok(())
+    } else {
+      Err(LeaseSendError::DriverStopped)
+    }
   }
 
   /// Writes through this lease's finite connection tree.
@@ -790,13 +780,18 @@ impl ConnectionLease {
     }
 
     let (result, response) = oneshot::channel();
-    self
-      .shared
+    let commands = self
+      .commands
+      .lock()
+      .unwrap()
+      .clone()
+      .ok_or(LeaseSendError::NotOpen)?;
+    commands
       .commands
       .send(Command::Send { frame, result })
       .await
-      .map_err(|_| LeaseSendError::DriverStopped)?;
-    response.await.map_err(|_| LeaseSendError::DriverStopped)?
+      .map_err(|_| commands.terminal_error())?;
+    response.await.map_err(|_| commands.terminal_error())?
   }
 }
 
@@ -830,6 +825,7 @@ impl Stream for SocketEvents {
   type Item = Result<ConnectionEvent, StreamError>;
 
   fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    self.lease.activate();
     self.inner.as_mut().poll_next(cx)
   }
 }
@@ -869,14 +865,26 @@ pub fn managed_socket_with_connector(
   ColdWebSocket::with_config(url.clone(), config.websocket.clone())
     .map_err(|error| ManagedSocketSetupError::InvalidUrl(error.to_string()))?;
 
-  let (command_tx, command_rx) = mpsc::channel(config.command_capacity);
   let event_tx = Multicast::try_new(config.event_capacity).map_err(|_| {
     ManagedSocketSetupError::InvalidConfig(ConnectionConfigError::ZeroEventCapacity)
   })?;
   let state_tx = Latest::new(ConnectionState::Dormant);
   let backoff_tx = Latest::new(BackoffState::Ready);
-  let shared = Arc::new(Shared {
-    commands: command_tx,
+  let finite_sessions = StreamShared::new(
+    || Box::pin(futures_util::stream::pending()),
+    ShareConfig::new(config.event_capacity)
+      .with_error_reset(crate::streams::share::ResetPolicy::Immediate)
+      .with_complete_reset(crate::streams::share::ResetPolicy::Immediate)
+      .with_ref_count_reset(if config.idle_timeout.is_zero() {
+        crate::streams::share::ResetPolicy::Immediate
+      } else {
+        crate::streams::share::ResetPolicy::Delayed(config.idle_timeout)
+      }),
+  )
+  .map_err(|_| ManagedSocketSetupError::InvalidConfig(ConnectionConfigError::ZeroEventCapacity))?;
+  let shared = Arc::new(ManagerState {
+    commands: Mutex::new(None),
+    finite_sessions,
     events: event_tx,
     state: state_tx,
     backoff: backoff_tx,
@@ -897,7 +905,6 @@ pub fn managed_socket_with_connector(
     config,
     connector,
     shared,
-    commands: command_rx,
     backoff: construction_backoff,
   };
   let driver = SocketDriver {
@@ -910,8 +917,7 @@ struct DriverRunner {
   url: Arc<str>,
   config: ConnectionConfig,
   connector: Arc<dyn TransportConnector>,
-  shared: Arc<Shared>,
-  commands: mpsc::Receiver<Command>,
+  shared: Arc<ManagerState>,
   backoff: ConstructionBackoff,
 }
 
@@ -939,7 +945,7 @@ impl DriverRunner {
         }
         tokio::select! {
           _ = &mut changed => continue,
-          command = self.commands.recv() => Self::reject_command(command, LeaseSendError::NotOpen),
+          _ = std::future::pending::<()>() => {}
         }
         continue;
       }
@@ -995,9 +1001,6 @@ impl DriverRunner {
               break None;
             }
           }
-          command = self.commands.recv() => {
-            Self::reject_command(command, LeaseSendError::NotOpen);
-          }
           result = &mut connection => {
             break Some(match result {
               Ok(result) => result,
@@ -1012,11 +1015,26 @@ impl DriverRunner {
 
       match connected {
         Ok(transport) => {
+          let (command_tx, mut command_rx) = mpsc::channel(self.config.command_capacity);
+          let terminal = Arc::new(Mutex::new(None));
+          *self.shared.commands.lock().unwrap() = Some(SessionSender {
+            commands: command_tx,
+            terminal: terminal.clone(),
+          });
           self.backoff.record_open();
           attempt = 0;
           self.shared.set_state(ConnectionState::Open);
           self.shared.events.send(ConnectionEvent::Opened);
-          match self.run_open(transport).await {
+          let exit = self.run_open(transport, &mut command_rx).await;
+          let terminal_error = match &exit {
+            OpenExit::Disconnected(error) => LeaseSendError::Write(error.clone()),
+            OpenExit::Stop => LeaseSendError::DriverStopped,
+            OpenExit::Idle | OpenExit::Completed => LeaseSendError::NotOpen,
+          };
+          *terminal.lock().unwrap() = Some(terminal_error.clone());
+          Self::drain_commands(&mut command_rx, terminal_error);
+          *self.shared.commands.lock().unwrap() = None;
+          match exit {
             OpenExit::Idle => continue,
             OpenExit::Completed => {
               retry_after = Some(self.shared.demand_sequence.load(Ordering::Acquire));
@@ -1032,6 +1050,11 @@ impl DriverRunner {
               self.shared.events.send(ConnectionEvent::Disconnected {
                 cause: error.clone(),
                 will_retry,
+              });
+              self.shared.set_state(ConnectionState::BackingOff {
+                attempt: self.backoff.failed_attempts(),
+                retry_at: Instant::now() + self.backoff.remaining_cooldown(),
+                error: error.clone(),
               });
               self.shared.set_state(ConnectionState::Dormant);
               retry_after = Some(failed_sequence);
@@ -1049,6 +1072,11 @@ impl DriverRunner {
             cause: error.clone(),
             will_retry,
           });
+          self.shared.set_state(ConnectionState::BackingOff {
+            attempt: self.backoff.failed_attempts(),
+            retry_at: Instant::now() + self.backoff.remaining_cooldown(),
+            error: error.clone(),
+          });
           self.shared.set_state(ConnectionState::Dormant);
           retry_after = Some(failed_sequence);
           attempt = 0;
@@ -1058,15 +1086,17 @@ impl DriverRunner {
     }
 
     self.shared.set_state(ConnectionState::ShuttingDown);
-    while let Ok(command) = self.commands.try_recv() {
-      Self::reject_command(Some(command), LeaseSendError::DriverStopped);
-    }
+    *self.shared.commands.lock().unwrap() = None;
     self.shared.events.send(ConnectionEvent::Cancelled);
     self.shared.set_state(ConnectionState::Stopped);
     Ok(())
   }
 
-  async fn run_open(&mut self, mut transport: BoxTransport) -> OpenExit {
+  async fn run_open(
+    &mut self,
+    mut transport: BoxTransport,
+    commands: &mut mpsc::Receiver<Command>,
+  ) -> OpenExit {
     let mut idle_until = None;
     let stable_at = Instant::now() + self.config.stable_interval;
     let mut stability_recorded = false;
@@ -1105,7 +1135,7 @@ impl DriverRunner {
             None => return OpenExit::Completed,
           }
         }
-        command = self.commands.recv() => {
+        command = commands.recv() => {
           let Some(command) = command else {
             let _ = bounded_close(self.config.websocket.close_timeout, transport.close()).await;
             return OpenExit::Stop;
@@ -1140,6 +1170,13 @@ impl DriverRunner {
       let _ = result.send(Err(error));
     }
   }
+
+  fn drain_commands(commands: &mut mpsc::Receiver<Command>, error: LeaseSendError) {
+    commands.close();
+    while let Ok(command) = commands.try_recv() {
+      Self::reject_command(Some(command), error.clone());
+    }
+  }
 }
 
 async fn wait_for_idle(deadline: Option<Instant>) {
@@ -1149,8 +1186,230 @@ async fn wait_for_idle(deadline: Option<Instant>) {
   }
 }
 
-#[cfg(any())]
+#[cfg(test)]
 mod tests {
+  use super::*;
+  use std::collections::VecDeque;
+  use std::sync::atomic::AtomicUsize;
+
+  struct FakeTransport {
+    incoming: mpsc::UnboundedReceiver<Result<SocketFrame, ConnectionError>>,
+    outgoing: mpsc::UnboundedSender<SocketFrame>,
+  }
+
+  struct FakePeer {
+    incoming: mpsc::UnboundedSender<Result<SocketFrame, ConnectionError>>,
+    outgoing: mpsc::UnboundedReceiver<SocketFrame>,
+  }
+
+  fn fake_transport() -> (BoxTransport, FakePeer) {
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
+    (
+      Box::pin(FakeTransport {
+        incoming: incoming_rx,
+        outgoing: outgoing_tx,
+      }),
+      FakePeer {
+        incoming: incoming_tx,
+        outgoing: outgoing_rx,
+      },
+    )
+  }
+
+  impl Stream for FakeTransport {
+    type Item = Result<SocketFrame, ConnectionError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+      self.incoming.poll_recv(cx)
+    }
+  }
+
+  impl Sink<SocketFrame> for FakeTransport {
+    type Error = ConnectionError;
+
+    fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn start_send(self: Pin<&mut Self>, frame: SocketFrame) -> Result<(), Self::Error> {
+      self
+        .outgoing
+        .send(frame)
+        .map_err(|_| ConnectionError::Write("fake peer closed".into()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  #[derive(Clone)]
+  struct FakeConnector {
+    attempts: Arc<AtomicUsize>,
+    transports: Arc<Mutex<VecDeque<BoxTransport>>>,
+  }
+
+  impl FakeConnector {
+    fn new(transports: Vec<BoxTransport>) -> Self {
+      Self {
+        attempts: Arc::new(AtomicUsize::new(0)),
+        transports: Arc::new(Mutex::new(transports.into())),
+      }
+    }
+  }
+
+  impl TransportConnector for FakeConnector {
+    fn connect(&self, _: Arc<str>) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
+      self.attempts.fetch_add(1, Ordering::SeqCst);
+      let result = self
+        .transports
+        .lock()
+        .unwrap()
+        .pop_front()
+        .ok_or_else(|| ConnectionError::Connect("no fake transport".into()));
+      Box::pin(async move { result })
+    }
+  }
+
+  async fn wait_for_state(
+    socket: &ManagedSocket,
+    predicate: impl Fn(&ConnectionState) -> bool,
+  ) -> ConnectionState {
+    socket.shared.state.wait_for(predicate).await
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn dying_session_command_cannot_cross_into_replacement() {
+    let (first, first_peer) = fake_transport();
+    let (second, mut second_peer) = fake_transport();
+    let connector = Arc::new(FakeConnector::new(vec![first, second]));
+    let mut config = ConnectionConfig::default();
+    config.backoff.initial_delay = Duration::ZERO;
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config, connector).unwrap();
+    let driver = tokio::spawn(driver);
+    let old = socket.lease();
+    old.wait_open().await.unwrap();
+
+    first_peer
+      .incoming
+      .send(Err(ConnectionError::Read("terminal".into())))
+      .unwrap();
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
+    let fresh = socket.lease();
+    fresh.wait_open().await.unwrap();
+
+    assert!(matches!(
+      old.send(SocketFrame::Text("stale".into())).await,
+      Err(LeaseSendError::Write(ConnectionError::Read(error))) if error == "terminal"
+    ));
+    assert!(second_peer.outgoing.try_recv().is_err());
+    fresh.send(SocketFrame::Text("fresh".into())).await.unwrap();
+    assert_eq!(
+      second_peer.outgoing.recv().await,
+      Some(SocketFrame::Text("fresh".into()))
+    );
+
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn managed_peer_drop_without_close_is_abnormal() {
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let (client_io, server_io) = tokio::io::duplex(1024);
+    let client =
+      tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let server =
+      tokio_tungstenite::WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+    let connector = Arc::new(FakeConnector::new(vec![
+      crate::transport::websocket::adapt_stream(client),
+    ]));
+    let mut config = ConnectionConfig::default();
+    config.backoff.initial_delay = Duration::from_millis(1);
+    let (socket, driver) =
+      managed_socket_with_connector("ws://example.test", config, connector).unwrap();
+    let driver = tokio::spawn(driver);
+    let mut events = socket.subscribe();
+    events.wait_open().await.unwrap();
+    drop(server);
+
+    let cause = loop {
+      if let Some(Ok(ConnectionEvent::Disconnected { cause, .. })) = events.next().await {
+        break cause;
+      }
+    };
+    assert!(matches!(
+      cause.as_ref(),
+      ConnectionError::RemoteClosed(Some(_)) | ConnectionError::Read(_)
+    ));
+    assert!(matches!(
+      socket.backoff_state().next().await,
+      Some(BackoffState::CoolingDown {
+        failed_attempts: 1,
+        ..
+      })
+    ));
+
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+
+  #[test]
+  fn websocket_validation_preserves_causal_error() {
+    type InvalidCase = (fn(&mut WebSocketConfig), WebSocketError);
+    let cases: [InvalidCase; 5] = [
+      (
+        |config: &mut WebSocketConfig| config.max_message_size = 0,
+        WebSocketError::ZeroMaxMessageSize,
+      ),
+      (
+        |config: &mut WebSocketConfig| config.max_frame_size = 0,
+        WebSocketError::ZeroMaxFrameSize,
+      ),
+      (
+        |config: &mut WebSocketConfig| config.write_buffer_size = 0,
+        WebSocketError::ZeroWriteBufferSize,
+      ),
+      (
+        |config: &mut WebSocketConfig| config.max_write_buffer_size = 1,
+        WebSocketError::MaxWriteBufferBelowWriteBuffer,
+      ),
+      (
+        |config: &mut WebSocketConfig| config.close_timeout = Duration::ZERO,
+        WebSocketError::ZeroCloseTimeout,
+      ),
+    ];
+
+    for (invalidate, expected) in cases {
+      let mut config = ConnectionConfig::default();
+      invalidate(&mut config.websocket);
+      assert_eq!(
+        config.validate(),
+        Err(ConnectionConfigError::InvalidWebSocketConfig(
+          expected.clone()
+        ))
+      );
+      let connector = Arc::new(FakeConnector::new(Vec::new()));
+      assert!(matches!(
+        managed_socket_with_connector("wss://example.test", config, connector.clone()),
+        Err(ManagedSocketSetupError::InvalidConfig(
+          ConnectionConfigError::InvalidWebSocketConfig(actual)
+        )) if actual == expected
+      ));
+      assert_eq!(connector.attempts.load(Ordering::SeqCst), 0);
+    }
+  }
+}
+
+#[cfg(any())]
+mod historical_tests {
   use super::*;
   use std::collections::VecDeque;
   use std::sync::Mutex;
