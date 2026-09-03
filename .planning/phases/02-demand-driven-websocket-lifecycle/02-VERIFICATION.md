@@ -1,54 +1,27 @@
 ---
 phase: 02-demand-driven-websocket-lifecycle
-verified: 2026-09-03T16:30:00Z
-status: gaps_found
-score: 7/9 must-haves verified
-behavior_unverified: 1
+verified: 2026-09-03T17:16:53Z
+status: passed
+score: 9/9 must-haves verified
+behavior_unverified: 0
 overrides_applied: 0
 re_verification:
   previous_status: gaps_found
-  previous_score: 1/7
+  previous_score: 7/9
   gaps_closed:
-    - "Session-local command queues and an active race test prevent stale commands reaching replacements."
-    - "Premature WebSocket EOF is abnormal and advances passive backoff."
-    - "Managed and relay tests are active under cfg(test)."
-  gaps_remaining:
-    - "Generic Shared does not own or construct the finite WebSocket session."
-    - "Promised relay cleanup/saturation behavior and tests remain incomplete."
+    - "Generic Shared now constructs, owns, drives, and disposes each finite WebSocket session."
+    - "Finite relay requests now send one operation-scoped CLOSE at EOSE or admitted drop without global shutdown on saturation."
+    - "A deterministic five-class schedule backstop now exercises stale-work isolation across replacement boundaries."
+  gaps_remaining: []
   regressions: []
-gaps:
-  - truth: "The exported managed path constructs generic Shared as owner of each cold finite WebSocket session."
-    status: failed
-    reason: "StreamShared's factory returns a permanently pending stream; DriverRunner separately creates and owns the real transport and command channel."
-    artifacts:
-      - path: "src/transport/connection.rs"
-        issue: "StreamShared::new at 873-884 is hollow; actual session creation/disposal is at 1018-1036."
-      - path: "src/streams/share.rs"
-        issue: "Substantive primitive is not connected to the managed session resource."
-    missing:
-      - "Make Shared's cold factory own the transport, events, and session-local command endpoints, or formally revise the contract."
-  - truth: "Every still-valid relay cleanup/saturation regression is active and cleanup remains operation-scoped."
-    status: failed
-    reason: "No saturation test exists; finite EOSE omits CLOSE, while failed drop cleanup invokes backend-wide shutdown."
-    artifacts:
-      - path: "src/relay/protocol.rs"
-        issue: "EOSE disarms CloseReqOnDrop at 604-611; cleanup failure shuts down the socket at 682-692."
-    missing:
-      - "Send CLOSE after finite request EOSE."
-      - "Keep saturated cleanup operation-scoped and add EOSE/saturation regressions."
-behavior_unverified_items:
-  - truth: "All concurrent terminal, send, demand-drop, and shutdown schedules leave no old resource reachable by replacement."
-    test: "Run a held-out schedule/property test permuting terminal, queued send, demand drop, shutdown, and renewed demand."
-    expected: "Old commands resolve with old terminal outcomes and no old receiver/transport is reachable."
-    why_human: "This plan truth is verification: backstop; one deterministic race test does not cover the stated concurrency space."
 ---
 
 # Phase 2: Demand-Driven WebSocket Lifecycle Verification Report
 
 **Phase Goal:** Consumers can use a shared finite Nostr WebSocket session whose physical lifetime follows operation demand predictably across idle, failure, operation-scoped reconstruction, and shutdown states.
-**Verified:** 2026-09-03T16:30:00Z
-**Status:** gaps_found
-**Re-verification:** Yes — after gap-closure plans 02-06 and 02-07
+**Verified:** 2026-09-03T17:16:53Z
+**Status:** passed
+**Re-verification:** Yes — after gap-closure plans 02-08 and 02-09
 
 ## Goal Achievement
 
@@ -56,56 +29,65 @@ behavior_unverified_items:
 
 | # | Truth | Status | Evidence |
 |---|---|---|---|
-| 1 | CONN-01: validation, inert construction, first-demand open | ✓ VERIFIED | Public-path validation/first-demand test passes; invalid endpoint causes zero connector calls. |
-| 2 | CONN-02: final demand starts configurable 60-second keep-alive | ✓ VERIFIED | Active paused-time default and zero-duration tests pass. |
-| 3 | CONN-03: returning demand reuses the socket | ✓ VERIFIED | Active reuse test asserts one connector attempt. |
-| 4 | CONN-04: retry is passive, bounded, cancellable, demand-scoped | ✓ VERIFIED | Active cooldown/drop/resubscription tests pass. |
-| 5 | CONN-05: stale work cannot cross replacement | ✓ VERIFIED | Session-local queue is drained before replacement; active stale-command race passes. |
-| 6 | CONN-06: status observation is passive | ✓ VERIFIED | Active tests observe state with zero connector calls. |
-| 7 | CONN-07: control, close, abnormal EOF, shutdown | ✓ VERIFIED | Single adapter and managed EOF/control/timeout tests pass. |
-| 8 | Plan 07 relay cleanup/saturation contract | ✗ FAILED | No saturation test; EOSE omits CLOSE; saturated cleanup globally shuts down. |
-| 9 | Exhaustive concurrent ownership backstop | ⚠️ PRESENT_BEHAVIOR_UNVERIFIED | Deterministic race exists, but no held-out/property evidence. |
+| 1 | CONN-01: validation, inert construction, and first-demand open | ✓ VERIFIED | `exported_managed_shared_factory_owns_finite_session` proves zero connector attempts at construction, one attempt on first lease, and pre-connector rejection of invalid URLs. |
+| 2 | CONN-02: final demand starts configurable keep-alive before closure | ✓ VERIFIED | Paused-time tests retain the resource through 59 seconds and reach `Dormant` at the default 60-second boundary; zero-duration reset also passes. |
+| 3 | CONN-03: returning demand during keep-alive reuses the physical socket | ✓ VERIFIED | Active reuse tests assert one connector attempt after renewed demand. |
+| 4 | CONN-04: retry is passive, bounded, cancellable, and demand-scoped | ✓ VERIFIED | Active tests cover idle dormancy, cooldown cancellation, resubscription after terminal failure, and stable-session backoff reset. |
+| 5 | CONN-05: terminal session disposal prevents stale work crossing replacement | ✓ VERIFIED | Production drains the session-local command queue with its old terminal result before clearing the atomic snapshot; the five-class schedule backstop proves stale sends never reach replacement. |
+| 6 | CONN-06: status observation is passive | ✓ VERIFIED | Both passive-observation tests pass without creating connector work. |
+| 7 | CONN-07: WebSocket controls, clean close, abnormal EOF, and shutdown behave correctly | ✓ VERIFIED | Adapter tests cover ping/pong, normal close, premature EOF, and timeout; connection tests cover shutdown from connecting, backoff, idle, and active states. |
+| 8 | Finite request cleanup is exactly once and operation-scoped at EOSE, drop, saturation, and driver stop | ✓ VERIFIED | `CloseReqOnDrop::attempt` disarms before one bounded `close_req`; EOSE calls it before completion; cleanup regressions pass with zero global shutdown calls. |
+| 9 | All requested concurrent terminal/send/drop/shutdown/renewal schedules isolate old resources | ✓ VERIFIED | The exact-name deterministic backstop enumerates and passes terminal-before-send, send-before-terminal, shutdown-during-send, demand-drop-during-connect, and renewed-demand-after-terminal. |
 
-**Score:** 7/9 truths verified (1 present, behavior-unverified)
+**Score:** 9/9 truths verified (0 present, behavior-unverified)
 
 ### Required Artifacts
 
 | Artifact | Expected | Status | Details |
 |---|---|---|---|
-| `src/streams/share.rs` | Managed finite-generation owner | ⚠️ HOLLOW | Strong isolated implementation/tests; managed instance wraps only `pending()`. |
-| `src/transport/websocket.rs` | Sole bounded native adapter | ✓ VERIFIED | Control, terminal, validation, and close-timeout tests pass. |
-| `src/transport/connection.rs` | Managed lifecycle | ⚠️ PARTIAL | Behaviors pass; Shared is not resource owner and `wait_open` has a state/sender snapshot warning. |
-| `src/relay/protocol.rs` | Epoch-free boundary and regressions | ✗ PARTIAL | Active tests, but cleanup/saturation contract incomplete. |
-| `src/demos/relay_websocket.rs` | Public composition | ✓ VERIFIED | Uses managed socket and explicit driver. |
+| `src/streams/share.rs` | Cold finite-generation owner | ✓ VERIFIED | 706 substantive lines; first attachment creates one cold source generation and reference loss drives reset; eight active tests cover reuse and terminal/timer isolation. |
+| `src/transport/connection.rs` | Managed lifecycle and stale-work isolation | ✓ VERIFIED | 2,454 lines; `StreamShared::new_with_lifecycle` calls real `managed_session_stream`; state and commands share one snapshot; ownership/race/schedule tests pass. |
+| `src/transport/websocket.rs` | Sole bounded native adapter | ✓ VERIFIED | 467 lines; validation, automatic controls, abnormal EOF, and bounded close are implemented and tested. |
+| `src/relay/protocol.rs` | Operation-scoped request cleanup | ✓ VERIFIED | 1,112 lines; EOSE/drop share one idempotent cleanup helper, and cleanup failure never invokes shared shutdown. |
+| `src/demos/relay_websocket.rs` | Public composition | ✓ VERIFIED | Constructs the managed socket, explicitly spawns its driver, consumes operations, and shuts down through the public API. |
+
+**Artifacts:** 5/5 verified
 
 ### Key Link Verification
 
 | From | To | Via | Status | Details |
 |---|---|---|---|---|
-| `connection.rs` | `share.rs` | `StreamShared::new` | ⚠️ HOLLOW | Constructor exists but factory never creates a session. |
-| `connection.rs` | `websocket.rs` | cold config/native adapter | ✓ WIRED | Validation and native adaptation are centralized. |
-| `ConnectionLease` | session queue | captured `SessionSender` | ✓ WIRED | Old sender retains typed terminal result. |
-| `protocol.rs` | managed socket | epoch-free events/sends | ✓ WIRED | Structural test finds no public lifecycle IDs. |
+| managed constructor | generic `Shared` | real cold session factory | ✓ WIRED | `new_with_lifecycle` invokes `managed_session_stream`; the old permanent-pending factory is absent. |
+| `SharedView` demand | connector/native transport | first attach and cooperative reset | ✓ WIRED | The source performs passive backoff, connector invocation, I/O, bounded close, and session clearing. |
+| `ConnectionLease::wait_open` | matching command queue | atomic `SessionSnapshot` | ✓ WIRED | Open state and sender publish/capture under one mutex; terminal-race regression passes. |
+| terminal session | replacement generation | queue drain, close, clear, reset | ✓ WIRED | Old queued commands receive the old terminal result before replacement demand constructs a new source. |
+| finite EOSE/drop | `TypedRelaySocket::close_req` | `CloseReqOnDrop::attempt` | ✓ WIRED | Admission arms cleanup; finite EOSE and Drop use the same disarming helper. |
+| cleanup failure | unrelated operations | local best-effort handling | ✓ WIRED | Failed `close_req` is not escalated to `shutdown`; saturation and stopped-driver regressions prove isolation. |
+
+**Wiring:** 6/6 verified manually. Automated key-link checking also confirms its file-path link; component-label rows require manual code tracing.
 
 ### Data-Flow Trace (Level 4)
 
-| Artifact | Value | Source | Real Data | Status |
+| Artifact | Data/Resource | Source | Produces Real Data | Status |
 |---|---|---|---|---|
-| `ManagedSocket` | demand/frames/state | leases and connector | Yes | ✓ FLOWING |
-| `NativeTransport` | frames/terminal outcomes | tungstenite | Yes | ✓ FLOWING |
-| `StreamShared<(), ConnectionError>` | unit events | permanent pending factory | No | ⚠️ HOLLOW |
-| relay cleanup | CLOSE/shutdown | drop or EOSE | Incorrect | ✗ PARTIAL |
+| `Shared<(), ConnectionError>` | finite session | cold `managed_session_stream` | Yes — real connector/transport | ✓ FLOWING |
+| `ManagedSocket` | frames, state, commands | demanded session and bounded channels | Yes | ✓ FLOWING |
+| `NativeTransport` | frames and terminal outcomes | tokio-tungstenite adapter | Yes | ✓ FLOWING |
+| finite relay cleanup | matching NIP-01 CLOSE | admitted request ID via `close_req` | Yes | ✓ FLOWING |
 
 ### Behavioral Spot-Checks
 
 | Behavior | Command | Result | Status |
 |---|---|---|---|
-| Workspace | `cargo test --all-targets` | 79 passed, 0 failed/ignored | ✓ PASS |
+| Shared-owned exported session | exact `exported_managed_shared_factory_owns_finite_session` test | 1 passed | ✓ PASS |
+| Coherent open/sender snapshot | exact `wait_open_captures_sender_from_same_live_session` test | 1 passed | ✓ PASS |
+| Five-class stale-work isolation | exact `finite_session_schedule_backstop_never_reaches_replacement` test | 1 passed | ✓ PASS |
+| EOSE CLOSE before completion | exact `finite_request_eose_sends_close_before_completion` test | 1 passed | ✓ PASS |
+| Saturated cleanup remains local | exact `saturated_request_cleanup_never_shuts_down_shared_socket` test | 1 passed | ✓ PASS |
+| Workspace | `cargo test --all-targets` | 87 passed, 0 failed/ignored | ✓ PASS |
 | Docs | `cargo test --doc` | 2 passed | ✓ PASS |
 | Format | `cargo fmt --all -- --check` | exit 0 | ✓ PASS |
 | Lints | `cargo clippy --all-targets -- -D warnings` | exit 0 | ✓ PASS |
-| Named lifecycle tests | `cargo test --lib -- --list` | all six relevant names enumerate | ✓ PASS |
-| Relay cleanup/saturation | enumeration/source trace | no EOSE-close or saturation test | ✗ FAIL |
 
 ### Probe Execution
 
@@ -113,55 +95,54 @@ No Phase 02 probe is declared or present. SKIPPED.
 
 ### Requirements Coverage
 
-| Requirement | Status | Evidence |
-|---|---|---|
-| CONN-01 | ✓ SATISFIED | Validation, inertness, first demand tested. |
-| CONN-02 | ✓ SATISFIED | Keep-alive tests pass. |
-| CONN-03 | ✓ SATISFIED | Reuse test passes. |
-| CONN-04 | ✓ SATISFIED | Passive/cancellable backoff tests pass. |
-| CONN-05 | ✓ SATISFIED | Session-local stale-command test passes. |
-| CONN-06 | ✓ SATISFIED | Passive observation tests pass. |
-| CONN-07 | ✓ SATISFIED | Native adapter behavior tests pass. |
+| Requirement | Description | Status | Evidence |
+|---|---|---|---|
+| CONN-01 | Validated managed `ws://`/`wss://` connection | ✓ SATISFIED | Constructor validation and exported first-demand test pass. |
+| CONN-02 | First demand opens; final demand starts configured keep-alive | ✓ SATISFIED | Real Shared-owned source and paused-time keep-alive tests pass. |
+| CONN-03 | Returning demand reuses socket | ✓ SATISFIED | Reuse tests assert a single connector attempt. |
+| CONN-04 | Demand-scoped passive cancellable bounded retry | ✓ SATISFIED | Cooldown, cancellation, stable reset, and terminal resubscription tests pass. |
+| CONN-05 | Atomic old-tree disposal and stale-work exclusion | ✓ SATISFIED | Atomic snapshot, queue drain, schedule backstop, and local request-cleanup tests pass. |
+| CONN-06 | Passive connection-status observation | ✓ SATISFIED | Observation tests pass without connector attempts. |
+| CONN-07 | Ping, pong, and clean-close handling | ✓ SATISFIED | Control, close/timeout, abnormal EOF, and shutdown tests pass. |
 
-All seven requirements appear in plan frontmatter; none is orphaned. REQUIREMENTS.md is administratively stale. Plan-specific architectural and cleanup truths still block completion.
+**Coverage:** 7/7 requirements satisfied. REQUIREMENTS.md maps every ID to Phase 2; no additional Phase 2 requirement is orphaned.
 
 ### Test Quality Audit
 
-| Test File | Linked Req | Active | Skipped | Circular | Assertion | Verdict |
+| Test File | Linked Req | Active | Skipped | Circular | Assertion Level | Verdict |
 |---|---|---:|---:|---|---|---|
-| `src/streams/share.rs` | 02/03/05 | 8 | 0 | No | Behavioral | Strong in isolation only. |
-| `src/transport/connection.rs` | 01-07 | 26 | 0 | No | Behavioral | Strong named-path coverage. |
-| `src/transport/websocket.rs` | 01/07 | 5 | 0 | No | Behavioral | Strong. |
-| `src/relay/protocol.rs` | 05 / Plan 07 | 5 | 0 | No | Behavioral | Insufficient cleanup/saturation coverage. |
+| `src/streams/share.rs` | CONN-02/03/05 | 8 | 0 | No | Behavioral state/resource transitions | ✓ STRONG |
+| `src/transport/connection.rs` | CONN-01–07 | 31 | 0 | No | Behavioral counts, state, and terminal provenance | ✓ STRONG |
+| `src/transport/websocket.rs` | CONN-01/07 | 5 | 0 | No | Behavioral frame/close outcomes | ✓ STRONG |
+| `src/relay/protocol.rs` | CONN-05 | 12 | 0 | No | Behavioral IDs, exactly-once cleanup, shutdown counts | ✓ STRONG |
+
+**Disabled requirement tests:** 0. **Circular patterns:** 0. **Insufficient assertions:** 0. The full run reports zero ignored tests.
 
 ### Anti-Patterns Found
 
 | File | Line | Pattern | Severity | Impact |
 |---|---:|---|---|---|
-| `connection.rs` | 873 | Hollow Shared factory | 🛑 Blocker | Planned ownership is nominal only. |
-| `protocol.rs` | 604 | EOSE disarms cleanup | 🛑 Blocker | Remote REQ remains active. |
-| `protocol.rs` | 682 | Saturation calls global shutdown | 🛑 Blocker | One operation can stop unrelated work. |
-| `connection.rs` | 760 | `wait_open` state/sender race | ⚠️ Warning | Success can capture no sender. |
+| `src/transport/connection.rs` | 972 | `#[cfg(any())]` superseded runner | ℹ️ Info | Dead retained implementation does not execute; active code delegates finite ownership to Shared. Cleanup could improve readability but does not affect the goal. |
 
-No debt markers, ignored tests, placeholders, or always-false core test gates were found.
+No unreferenced `TBD`, `FIXME`, or `XXX`, ignored requirement tests, permanent-pending Shared factory, cleanup-triggered global shutdown, or placeholder implementation was found.
 
 ### Decision Coverage
 
-The advisory checker reports 24/24 CONTEXT decisions honored. Direct code tracing of the hollow ownership link remains authoritative.
+The advisory checker reports all 24 trackable `02-CONTEXT.md` decisions honored.
 
 ### Human Verification Required
 
-Not separately routed because `gaps_found` takes precedence. One backstop race truth remains in frontmatter. This library phase has no visual UAT.
+N/A — infrastructure/core-library phase with no user-facing visual surface. Every must-have state-transition, cancellation, cleanup, and ordering invariant has an active passing behavioral test.
 
 ### Deferred-Item Filter
 
-Phase 3 owns full NIP-01 semantics, but Plan 02-07 explicitly claimed retained cleanup/saturation behavior. Generic Shared ownership is explicitly Phase 2. Neither blocker is deferred.
+No gaps remain to defer. Later phases add typed operations, pooling, and release validation; Phase 02's lifecycle contract is independently complete.
 
 ### Gaps Summary
 
-The stale-command, abnormal-EOF, and disabled-suite gaps are closed, and all seven CONN requirements have active behavioral evidence. The phase remains blocked because generic Shared is wired only nominally and the plan-added relay cleanup/saturation contract is untested and observably incorrect. One concurrency backstop also remains unverified.
+**No gaps found.** Both previous blockers are closed in production and by active tests, the former backstop uncertainty now has deterministic evidence, all seven requirements are satisfied, and all workspace quality gates pass.
 
 ---
 
-_Verified: 2026-09-03T16:30:00Z_
+_Verified: 2026-09-03T17:16:53Z_
 _Verifier: the agent (gsd-verifier)_
