@@ -1,17 +1,16 @@
 ---
 phase: 02-demand-driven-websocket-lifecycle
-reviewed: 2026-09-03T15:48:12Z
+reviewed: 2026-09-03T17:14:29Z
 depth: standard
-files_reviewed: 8
+files_reviewed: 7
 files_reviewed_list:
-  - src/streams/share.rs
-  - src/streams/operators.rs
+  - src/demos/relay_common.rs
+  - src/relay/protocol.rs
   - src/streams/mod.rs
-  - src/transport/websocket.rs
+  - src/streams/share.rs
   - src/transport/connection.rs
   - src/transport/mod.rs
-  - src/relay/protocol.rs
-  - src/demos/relay_common.rs
+  - src/transport/websocket.rs
 findings:
   critical: 2
   warning: 1
@@ -22,47 +21,69 @@ status: issues_found
 
 # Phase 02: Code Review Report
 
-**Reviewed:** 2026-09-03T15:48:12Z
+**Reviewed:** 2026-09-03T17:14:29Z
 **Depth:** standard
-**Files Reviewed:** 8
+**Files Reviewed:** 7
 **Status:** issues_found
-
-## Narrative Findings (AI reviewer)
 
 ## Summary
 
-The 02-06 runtime repairs and 02-07 regression-suite restoration compile cleanly, and the focused connection and relay suites pass. However, the finite NIP-01 request path leaks its admitted remote subscription at EOSE, and cleanup backpressure from one dropped request can permanently shut down the entire shared relay socket. A connection-state race can also make `wait_open` report success without binding the lease to an open session.
+The seven Phase 02 source files were reviewed in full at standard depth. `cargo test --all-targets` passes all 87 tests, and `cargo clippy --all-targets -- -D warnings` passes, but neither check covers the two terminal-behavior defects below. Unsupported finite operations can wait forever for terminal signals the backend explicitly says it cannot provide, and the cold WebSocket path drops a peer-initiated normal close before driving the required reply. The connection manager also retains a large disabled predecessor implementation beside the active implementation.
 
 ## Critical Issues
 
-### CR-01: Finite requests leak the admitted remote subscription after EOSE
+### CR-01: Unsupported terminal capabilities leave operations pending indefinitely
 
-**File:** `src/relay/protocol.rs:604-611`
+**Classification:** BLOCKER
+**File:** `src/relay/protocol.rs:570-575,633-642`
+**Issue:** `request()` and `publish()` emit `CapabilityMissing` when the backend declares that it cannot provide EOSE or publish acknowledgements, but then proceed into their normal receive loops. A finite request against a backend without EOSE and a publication against a backend without publish acknowledgements can therefore remain pending forever, waiting for the exact terminal signal that capability negotiation established is unavailable. This also retains connection demand and prevents callers from reliably completing these finite operations.
+**Fix:** Make a missing capability terminal for operations whose completion depends on it, or define and enforce a backend-specific alternative terminal contract. For example:
 
-**Issue:** A NIP-01 `REQ` remains an active subscription after the relay sends `EOSE`; the client must send `CLOSE` when a finite request is done. The `ReqMode::Request` branch instead sets `close.armed = false` before yielding `Completed`, so `CloseReqOnDrop` deliberately skips cleanup when the generator exits. Every successful finite request can therefore leave a live subscription on the relay, which may continue producing events and consuming server/client resources after the local operation has completed.
+```rust
+if mode == ReqMode::Request && !capabilities.eose {
+  yield ReqEvent::CapabilityMissing(RelayCapability::Eose);
+  yield ReqEvent::Completed;
+  return;
+}
 
-**Fix:** Queue `CLOSE` for the request ID at EOSE and disarm the drop guard only after cleanup is accepted. For example, call `socket.close_req(id.clone())`; on success set `close.armed = false`, and on failure preserve the guard's documented failure policy or emit a typed cleanup error. Add a test that asserts the sent message sequence is `REQ`, then `CLOSE` after EOSE.
+if !capabilities.publish_ack {
+  yield PublishEvent::CapabilityMissing(RelayCapability::PublishAck);
+  yield PublishEvent::Completed;
+  return;
+}
+```
 
-### CR-02: One saturated cleanup permanently shuts down unrelated relay operations
+Add tests using a `TypedRelaySocket` with each capability set to `false` and an event stream that never terminates; assert that the operation stream terminates without needing an external disconnect.
 
-**File:** `src/relay/protocol.rs:682-692`
+### CR-02: Cold sessions drop peer-initiated normal closes before flushing the reply
 
-**Issue:** Dropping any admitted request calls the backend-wide `shutdown()` whenever best-effort `CLOSE` cannot enter the bounded command queue. Queue saturation is a normal, caller-triggerable backpressure condition, not proof that the whole transport is corrupt. A single cancelled request can therefore terminate every other request/publication sharing the socket and permanently prevent subsequent operations. This turns local cleanup pressure into a connection-wide denial of service.
+**Classification:** BLOCKER
+**File:** `src/transport/websocket.rs:202-207,351-373`
+**Issue:** `NativeTransport::poll_next` converts a received normal close frame directly to `None`. The managed connection happens to call `transport.close()` after observing that completion, but `ColdWebSocket::session` simply exits its loop and drops the transport. Tungstenite queues the mandatory reply to a peer close and requires continued `read`, `write`, or `flush` calls to drive the close handshake; dropping here can leave the peer without the reply and turns a purportedly clean close into an abrupt TCP teardown.
+**Fix:** Ensure the cold-session owner drives bounded teardown after the adapter reports normal completion, using the configured deadline, and surface a teardown failure if appropriate. For example, after the receive loop:
 
-**Fix:** Keep cleanup failure operation-scoped. Expose/report a typed cleanup failure, reserve queue capacity for control messages, or hand cleanup to a bounded driver-owned control path. Do not invoke permanent socket shutdown merely because one `CLOSE` encounters `Saturated`; if shutdown is retained for an actually stopped driver, distinguish that error from ordinary capacity exhaustion.
+```rust
+let closed = bounded_close(config.close_timeout, transport.close()).await;
+if !closed {
+  yield Err(WebSocketError::Transport(
+    "timed out completing WebSocket close handshake".into(),
+  ));
+}
+```
+
+Add a real in-memory WebSocket pair test where the server initiates code 1000 and verifies that it receives the client's close reply before the cold stream completes.
 
 ## Warnings
 
-### WR-01: `wait_open` can return success without capturing a session sender
+### WR-01: Disabled predecessor connection manager duplicates the active lifecycle implementation
 
-**File:** `src/transport/connection.rs:760-773`
-
-**Issue:** `wait_open` observes an `Open` state and then separately locks `shared.commands`. The driver can terminate the session and clear that option between those operations. In that interleaving, the method stores `None` in the lease and still returns `Ok(())`; the immediately following `send` fails with `NotOpen`. This violates the method's stated success condition and makes admission nondeterministic at terminal boundaries.
-
-**Fix:** Treat the state and session sender as one synchronized snapshot. Store them under the same mutex, or loop until either an open state with `Some(SessionSender)` is captured or a terminal/stopped state is observed. Add a deterministic connector test that pauses session teardown between the state transition and sender capture.
+**Classification:** WARNING
+**File:** `src/transport/connection.rs:979-1237`
+**Issue:** A roughly 260-line predecessor `DriverRunner` and `OpenExit` implementation remains behind `#[cfg(any())]` immediately before the active runner and session-stream implementation. This code can never compile, test, or run, yet it duplicates the most concurrency-sensitive lifecycle, retry, command-draining, and shutdown logic in the module. Future fixes can easily be applied to the wrong copy, and review/search results already mix obsolete fields and semantics with the live implementation.
+**Fix:** Remove the disabled implementation. Preserve any still-useful rationale as short invariant comments adjacent to `DriverRunner::run` and `managed_session_stream`, with behavior protected by tests rather than an uncompiled code copy.
 
 ---
 
-_Reviewed: 2026-09-03T15:48:12Z_
+_Reviewed: 2026-09-03T17:14:29Z_
 _Reviewer: the agent (gsd-code-reviewer)_
 _Depth: standard_
