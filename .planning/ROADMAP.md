@@ -103,7 +103,7 @@ Plans:
   4. A consumer can observe current and changing connection status without creating demand.
   5. Ping, pong, clean close, and deterministic shutdown behave correctly in connecting, backoff, idle, and active states.
 
-**Plans**: 7 plans (5 executed, 2 gap-closure pending)
+**Plans**: 6/7 plans executed (5 executed, 2 gap-closure pending)
 
 Plans:
 **Wave 1**
@@ -128,7 +128,7 @@ Plans:
 
 **Wave 6** *(gap closure; blocked on Wave 5 completion)*
 
-- [ ] 02-06-PLAN.md — Bind commands to generic-Shared finite sessions and unify native WebSocket terminal semantics.
+- [x] 02-06-PLAN.md — Bind commands to generic-Shared finite sessions and unify native WebSocket terminal semantics.
 
 **Wave 7** *(gap closure; blocked on Wave 6 completion)*
 
@@ -184,7 +184,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Stream Contracts and Client Surface | 17/17 | Complete    | 2026-09-01 |
-| 2. Demand-Driven WebSocket Lifecycle | 5/5 | In Progress|  |
+| 2. Demand-Driven WebSocket Lifecycle | 6/7 | In Progress|  |
 | 3. Typed Single-Relay Operations | 0/TBD | Not started | - |
 | 4. Pool and Multi-Relay Composition | 0/TBD | Not started | - |
 | 5. v0.1.0 Release Validation | 0/TBD | Not started | - |
