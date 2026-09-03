@@ -103,9 +103,13 @@ Plans:
   4. A consumer can observe current and changing connection status without creating demand.
   5. Ping, pong, clean close, and deterministic shutdown behave correctly in connecting, backoff, idle, and active states.
 
-**Plans**: 7/7 plans executed (5 executed, 2 gap-closure pending)
+**Plans**: 9/9 plans executed (5 executed, 2 gap-closure pending)
 
 Plans:
+
+- [x] 02-08-PLAN.md
+- [x] 02-09-PLAN.md
+
 **Wave 1**
 
 - [x] 02-01-PLAN.md — Trace cold WebSocket demand through configurable sharing and keep-alive reset.
@@ -184,7 +188,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Stream Contracts and Client Surface | 17/17 | Complete    | 2026-09-01 |
-| 2. Demand-Driven WebSocket Lifecycle | 7/7 | In Progress|  |
+| 2. Demand-Driven WebSocket Lifecycle | 9/9 | In Progress|  |
 | 3. Typed Single-Relay Operations | 0/TBD | Not started | - |
 | 4. Pool and Multi-Relay Composition | 0/TBD | Not started | - |
 | 5. v0.1.0 Release Validation | 0/TBD | Not started | - |
