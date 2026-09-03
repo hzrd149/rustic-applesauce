@@ -693,1109 +693,6 @@ impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
   }
 }
 
-#[cfg(any())]
-mod tests {
-  use super::*;
-  use crate::streams::StreamError;
-  use crate::transport::connection::{ConnectionConfig, managed_socket};
-  use futures_util::{SinkExt, StreamExt};
-
-  #[test]
-  fn retained_wire_protocol_is_epoch_free() {
-    let source = include_str!("protocol.rs");
-    assert!(!source.contains(&["connection", "_epochs"].concat()));
-    assert!(!source.contains(&["send_req_at", "_epoch"].concat()));
-    assert!(!source.contains(&["send_event_at", "_epoch"].concat()));
-  }
-  use std::sync::atomic::AtomicUsize;
-  use std::sync::{Arc, Mutex};
-  use tokio::net::TcpListener;
-  use tokio::sync::{Notify, mpsc};
-  use tokio_tungstenite::accept_async;
-  use tokio_tungstenite::tungstenite::Message;
-
-  #[derive(Clone, Debug)]
-  enum CleanupParent {
-    Cancelled,
-  }
-
-  impl ParentSignal for CleanupParent {}
-
-  #[derive(Clone, Debug)]
-  enum GenerationParent {
-    Opened(u64),
-    Disconnected(u64),
-  }
-
-  impl ParentSignal for GenerationParent {
-    fn open_generation(&self) -> Option<u64> {
-      match self {
-        Self::Opened(epoch) => Some(*epoch),
-        Self::Disconnected(_) => None,
-      }
-    }
-
-    fn disconnected(&self) -> bool {
-      matches!(self, Self::Disconnected(_))
-    }
-
-    fn disconnected_generation(&self) -> Option<u64> {
-      match self {
-        Self::Disconnected(epoch) => Some(*epoch),
-        Self::Opened(_) => None,
-      }
-    }
-  }
-
-  #[derive(Clone)]
-  struct GenerationRaceSocket {
-    events: Arc<Mutex<Option<mpsc::Receiver<RelayEvent<GenerationParent>>>>>,
-    sampled: Arc<Notify>,
-    admit: Arc<Notify>,
-    sends: Arc<Mutex<Vec<u64>>>,
-    event_sends: Arc<Mutex<Vec<u64>>>,
-    stale_first_event: bool,
-    current_generation: Option<u64>,
-  }
-
-  impl TypedRelaySocket for GenerationRaceSocket {
-    type ParentEvent = GenerationParent;
-
-    fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-      self.relay_events_with_open_generation().0
-    }
-
-    fn relay_events_with_open_generation(
-      &self,
-    ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
-      let mut receiver = self.events.lock().unwrap().take().unwrap();
-      (
-        Box::pin(stream! {
-          while let Some(event) = receiver.recv().await {
-            yield event;
-          }
-        }),
-        self.current_generation,
-      )
-    }
-
-    fn send_req(
-      &self,
-      _id: String,
-      _filters: Vec<Filter>,
-      _mode: ReqMode,
-    ) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { panic!("epoch-aware backend used epoch-agnostic send") })
-    }
-
-    fn send_req_for_generation(
-      &self,
-      expected_generation: u64,
-      _id: String,
-      _filters: Vec<Filter>,
-      _mode: ReqMode,
-    ) -> BoxFuture<'static, Result<u64, SendError>> {
-      let socket = self.clone();
-      Box::pin(async move {
-        if expected_generation == 1 {
-          socket.sampled.notify_one();
-          socket.admit.notified().await;
-          return Err(SendError::Stale);
-        }
-        socket.sends.lock().unwrap().push(expected_generation);
-        Ok(expected_generation)
-      })
-    }
-
-    fn close_req(&self, _id: String) -> Result<(), SendError> {
-      Ok(())
-    }
-
-    fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { panic!("epoch-aware backend used epoch-agnostic send") })
-    }
-
-    fn send_event_for_generation(
-      &self,
-      expected_generation: u64,
-      _event: Event,
-    ) -> BoxFuture<'static, Result<u64, SendError>> {
-      let socket = self.clone();
-      Box::pin(async move {
-        if expected_generation == 1 {
-          socket.sampled.notify_one();
-          socket.admit.notified().await;
-          if socket.stale_first_event {
-            return Err(SendError::Stale);
-          }
-        }
-        socket.event_sends.lock().unwrap().push(expected_generation);
-        Ok(expected_generation)
-      })
-    }
-
-    fn capabilities(&self) -> RelayCapabilities {
-      RelayCapabilities::WIRE
-    }
-
-    fn shutdown(&self) {}
-  }
-
-  #[derive(Clone)]
-  struct SaturatedCleanupSocket {
-    cancelled: tokio::sync::watch::Sender<bool>,
-  }
-
-  #[derive(Clone, Debug)]
-  struct AdmissionParent;
-
-  impl ParentSignal for AdmissionParent {}
-
-  #[derive(Clone, Debug)]
-  enum CleanupLifecycleParent {
-    Disconnected(u64),
-    Finished,
-  }
-
-  impl ParentSignal for CleanupLifecycleParent {
-    fn disconnected(&self) -> bool {
-      matches!(self, Self::Disconnected(_))
-    }
-
-    fn disconnected_generation(&self) -> Option<u64> {
-      match self {
-        Self::Disconnected(epoch) => Some(*epoch),
-        Self::Finished => None,
-      }
-    }
-
-    fn operation_finished(&self, _operation: &str) -> bool {
-      matches!(self, Self::Finished)
-    }
-  }
-
-  #[derive(Clone)]
-  struct LifecycleCleanupSocket {
-    events: Arc<Mutex<Option<mpsc::Receiver<RelayEvent<CleanupLifecycleParent>>>>>,
-    close_calls: Arc<AtomicUsize>,
-    shutdown_calls: Arc<AtomicUsize>,
-  }
-
-  impl TypedRelaySocket for LifecycleCleanupSocket {
-    type ParentEvent = CleanupLifecycleParent;
-
-    fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-      self.relay_events_with_open_generation().0
-    }
-
-    fn relay_events_with_open_generation(
-      &self,
-    ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
-      let mut receiver = self.events.lock().unwrap().take().unwrap();
-      (
-        Box::pin(stream! {
-          while let Some(event) = receiver.recv().await {
-            yield event;
-          }
-        }),
-        Some(1),
-      )
-    }
-
-    fn send_req(
-      &self,
-      _id: String,
-      _filters: Vec<Filter>,
-      _mode: ReqMode,
-    ) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { panic!("epoch-aware backend used epoch-agnostic send") })
-    }
-
-    fn send_req_for_generation(
-      &self,
-      expected_generation: u64,
-      _id: String,
-      _filters: Vec<Filter>,
-      _mode: ReqMode,
-    ) -> BoxFuture<'static, Result<u64, SendError>> {
-      Box::pin(async move { Ok(expected_generation) })
-    }
-
-    fn close_req(&self, _id: String) -> Result<(), SendError> {
-      self.close_calls.fetch_add(1, Ordering::Relaxed);
-      Ok(())
-    }
-
-    fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { Ok(()) })
-    }
-
-    fn capabilities(&self) -> RelayCapabilities {
-      RelayCapabilities::WIRE
-    }
-
-    fn shutdown(&self) {
-      self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
-    }
-  }
-
-  fn lifecycle_cleanup_socket() -> (
-    LifecycleCleanupSocket,
-    mpsc::Sender<RelayEvent<CleanupLifecycleParent>>,
-  ) {
-    let (events_tx, events_rx) = mpsc::channel(4);
-    (
-      LifecycleCleanupSocket {
-        events: Arc::new(Mutex::new(Some(events_rx))),
-        close_calls: Arc::new(AtomicUsize::new(0)),
-        shutdown_calls: Arc::new(AtomicUsize::new(0)),
-      },
-      events_tx,
-    )
-  }
-
-  #[derive(Clone)]
-  struct AdmissionCleanupSocket {
-    capabilities: RelayCapabilities,
-    current_generation: Option<u64>,
-    send_result: Result<(), SendError>,
-    generation_send_result: Result<u64, SendError>,
-    close_result: Result<(), SendError>,
-    req_attempts: Arc<AtomicUsize>,
-    close_calls: Arc<AtomicUsize>,
-    shutdown_calls: Arc<AtomicUsize>,
-  }
-
-  impl TypedRelaySocket for AdmissionCleanupSocket {
-    type ParentEvent = AdmissionParent;
-
-    fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-      self.relay_events_with_open_generation().0
-    }
-
-    fn relay_events_with_open_generation(
-      &self,
-    ) -> (BoxStream<RelayEvent<Self::ParentEvent>>, Option<u64>) {
-      (
-        Box::pin(futures_util::stream::pending()),
-        self.current_generation,
-      )
-    }
-
-    fn send_req(
-      &self,
-      _id: String,
-      _filters: Vec<Filter>,
-      _mode: ReqMode,
-    ) -> BoxFuture<'static, Result<(), SendError>> {
-      self.req_attempts.fetch_add(1, Ordering::Relaxed);
-      let result = self.send_result.clone();
-      Box::pin(async move { result })
-    }
-
-    fn send_req_for_generation(
-      &self,
-      _expected_generation: u64,
-      _id: String,
-      _filters: Vec<Filter>,
-      _mode: ReqMode,
-    ) -> BoxFuture<'static, Result<u64, SendError>> {
-      self.req_attempts.fetch_add(1, Ordering::Relaxed);
-      let result = self.generation_send_result.clone();
-      Box::pin(async move { result })
-    }
-
-    fn close_req(&self, _id: String) -> Result<(), SendError> {
-      self.close_calls.fetch_add(1, Ordering::Relaxed);
-      self.close_result.clone()
-    }
-
-    fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { Ok(()) })
-    }
-
-    fn capabilities(&self) -> RelayCapabilities {
-      self.capabilities
-    }
-
-    fn shutdown(&self) {
-      self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
-    }
-  }
-
-  fn admission_cleanup_socket(
-    capabilities: RelayCapabilities,
-    current_generation: Option<u64>,
-  ) -> AdmissionCleanupSocket {
-    AdmissionCleanupSocket {
-      capabilities,
-      current_generation,
-      send_result: Ok(()),
-      generation_send_result: Ok(current_generation.unwrap_or_default()),
-      close_result: Ok(()),
-      req_attempts: Arc::new(AtomicUsize::new(0)),
-      close_calls: Arc::new(AtomicUsize::new(0)),
-      shutdown_calls: Arc::new(AtomicUsize::new(0)),
-    }
-  }
-
-  impl TypedRelaySocket for SaturatedCleanupSocket {
-    type ParentEvent = CleanupParent;
-
-    fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-      let mut cancelled = self.cancelled.subscribe();
-      Box::pin(stream! {
-        if !*cancelled.borrow() && cancelled.changed().await.is_err() {
-          return;
-        }
-        if *cancelled.borrow() {
-          yield RelayEvent::Parent(CleanupParent::Cancelled);
-        }
-      })
-    }
-
-    fn send_req(
-      &self,
-      _id: String,
-      _filters: Vec<Filter>,
-      _mode: ReqMode,
-    ) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { Ok(()) })
-    }
-
-    fn close_req(&self, _id: String) -> Result<(), SendError> {
-      Err(SendError::Failed(
-        "connection command queue is saturated".into(),
-      ))
-    }
-
-    fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { Ok(()) })
-    }
-
-    fn capabilities(&self) -> RelayCapabilities {
-      RelayCapabilities {
-        connection_generations: false,
-        eose: true,
-        closed_reason: true,
-        publish_ack: true,
-        multiple_filters: true,
-      }
-    }
-
-    fn shutdown(&self) {
-      self.cancelled.send_replace(true);
-    }
-  }
-
-  fn event(id: &str) -> Event {
-    Event {
-      id: id.into(),
-      pubkey: "author".into(),
-      created_at: 1,
-      kind: 1,
-      tags: vec![],
-      content: "hello".into(),
-      sig: "signature".into(),
-    }
-  }
-
-  #[test]
-  fn fixed_shape_messages_reject_trailing_fields() {
-    for raw in [
-      r#"["EVENT","sub",{},"extra"]"#,
-      r#"["EOSE","sub","extra"]"#,
-      r#"["CLOSED","sub","reason","extra"]"#,
-      r#"["NOTICE","hello","extra"]"#,
-      r#"["OK","event",true,"saved","extra"]"#,
-    ] {
-      assert!(decode_relay_message(raw).is_err(), "accepted {raw}");
-    }
-  }
-
-  #[test]
-  fn managed_parent_values_preserve_lifecycle_and_delivery_loss() {
-    let opened = ManagedSocketEvent::Connection(ConnectionEvent::Opened { session_id: 7 });
-    assert_eq!(opened.open_generation(), Some(7));
-    assert!(ManagedSocket::split_event(opened).is_err());
-
-    let lag = ManagedSocketEvent::Delivery(StreamError::Lagged { missed: 3 });
-    assert!(matches!(
-      ManagedSocket::split_event(lag),
-      Err(ManagedSocketEvent::Delivery(StreamError::Lagged {
-        missed: 3
-      }))
-    ));
-  }
-
-  #[tokio::test]
-  async fn managed_websocket_request_composes_end_to_end() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-      let (stream, _) = listener.accept().await.unwrap();
-      let mut websocket = accept_async(stream).await.unwrap();
-      let request = match websocket.next().await.unwrap().unwrap() {
-        Message::Text(text) => text.to_string(),
-        other => panic!("unexpected request: {other:?}"),
-      };
-      let value: Value = serde_json::from_str(&request).unwrap();
-      assert_eq!(value[0], "REQ");
-      let id = value[1].as_str().unwrap();
-      websocket
-        .send(Message::Text(json!(["EOSE", id]).to_string().into()))
-        .await
-        .unwrap();
-    });
-
-    let (socket, driver) =
-      managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
-    let relay = Relay::new(Nip01Codec::new(socket));
-    let mut request = relay.request(vec![Filter::default()]);
-    let driver = tokio::spawn(driver);
-    let mut opened = false;
-    let mut eose = false;
-    while let Some(item) = request.next().await {
-      match item {
-        ReqEvent::Opened { .. } => opened = true,
-        ReqEvent::Eose => eose = true,
-        ReqEvent::Completed => break,
-        _ => {}
-      }
-    }
-    assert!(opened && eose);
-    relay.shutdown();
-    driver.await.unwrap().unwrap();
-    server.await.unwrap();
-  }
-
-  #[tokio::test]
-  async fn multiplex_request_started_on_open_generation_sends_without_renew() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-      let (stream, _) = listener.accept().await.unwrap();
-      let mut websocket = accept_async(stream).await.unwrap();
-      let first = websocket
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .unwrap();
-      assert_eq!(serde_json::from_str::<Value>(&first).unwrap()[0], "REQ");
-      let second = websocket
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .unwrap();
-      let second: Value = serde_json::from_str(&second).unwrap();
-      assert_eq!(second[0], "REQ");
-      websocket
-        .send(Message::Text(
-          json!(["EOSE", second[1].as_str().unwrap()])
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
-      assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
-          .await
-          .is_err()
-      );
-    });
-
-    let (socket, driver) =
-      managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
-    let relay = Relay::new(Multiplex::new(Nip01Codec::new(socket)));
-    let driver = tokio::spawn(driver);
-    let mut holder = relay.req(vec![Filter::default()]);
-    while !matches!(holder.next().await, Some(ReqEvent::Opened { .. })) {}
-    let mut request = relay.request(vec![Filter::default()]);
-    let mut opened = false;
-    let mut eose = false;
-    while let Some(item) = request.next().await {
-      opened |= matches!(item, ReqEvent::Opened { .. });
-      eose |= matches!(item, ReqEvent::Eose);
-      if matches!(item, ReqEvent::Completed) {
-        break;
-      }
-    }
-    assert!(opened && eose);
-    drop(holder);
-    server.await.unwrap();
-    relay.shutdown();
-    driver.await.unwrap().unwrap();
-  }
-
-  #[tokio::test]
-  async fn multiplex_publish_started_on_open_generation_sends_without_renew() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-      let (stream, _) = listener.accept().await.unwrap();
-      let mut websocket = accept_async(stream).await.unwrap();
-      let first = websocket
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .unwrap();
-      assert_eq!(serde_json::from_str::<Value>(&first).unwrap()[0], "REQ");
-      let publication = websocket
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .unwrap();
-      let publication: Value = serde_json::from_str(&publication).unwrap();
-      assert_eq!(publication[0], "EVENT");
-      let event_id = publication[1]["id"].as_str().unwrap();
-      websocket
-        .send(Message::Text(
-          json!(["OK", event_id, true, "saved"]).to_string().into(),
-        ))
-        .await
-        .unwrap();
-      assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
-          .await
-          .is_err()
-      );
-    });
-
-    let (socket, driver) =
-      managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
-    let relay = Relay::new(Multiplex::new(Nip01Codec::new(socket)));
-    let driver = tokio::spawn(driver);
-    let mut holder = relay.req(vec![Filter::default()]);
-    while !matches!(holder.next().await, Some(ReqEvent::Opened { .. })) {}
-    let mut publication = relay.publish(event("published"));
-    let mut sent = false;
-    let mut accepted = false;
-    while let Some(item) = publication.next().await {
-      sent |= matches!(item, PublishEvent::Sent { .. });
-      accepted |= matches!(item, PublishEvent::Ok { accepted: true, .. });
-      if matches!(item, PublishEvent::Completed) {
-        break;
-      }
-    }
-    assert!(sent && accepted);
-    drop(holder);
-    server.await.unwrap();
-    relay.shutdown();
-    driver.await.unwrap().unwrap();
-  }
-
-  #[tokio::test]
-  async fn request_renew_between_epoch_sample_and_send_admission_sends_once_on_matching_epoch() {
-    let (events_tx, events_rx) = mpsc::channel(2);
-    let sampled = Arc::new(Notify::new());
-    let admit = Arc::new(Notify::new());
-    let sends = Arc::new(Mutex::new(Vec::new()));
-    let socket = GenerationRaceSocket {
-      events: Arc::new(Mutex::new(Some(events_rx))),
-      sampled: sampled.clone(),
-      admit: admit.clone(),
-      sends: sends.clone(),
-      event_sends: Arc::new(Mutex::new(Vec::new())),
-      stale_first_event: false,
-      current_generation: Some(1),
-    };
-    let relay = Relay::new(socket);
-    let request = relay.request(vec![Filter::default()]);
-    let consumer = tokio::spawn(async move {
-      let mut request = request;
-      let mut opened = Vec::new();
-      while let Some(item) = request.next().await {
-        if let ReqEvent::Opened { epoch, .. } = item {
-          opened.push(epoch);
-          break;
-        }
-      }
-      opened
-    });
-
-    sampled.notified().await;
-    events_tx
-      .send(RelayEvent::Parent(GenerationParent::Opened(2)))
-      .await
-      .unwrap();
-    admit.notify_one();
-
-    assert_eq!(consumer.await.unwrap(), vec![Some(2)]);
-    assert_eq!(*sends.lock().unwrap(), vec![2]);
-  }
-
-  #[tokio::test]
-  async fn publish_renew_between_epoch_sample_and_send_admission_sends_once_on_matching_epoch() {
-    let (events_tx, events_rx) = mpsc::channel(4);
-    let sampled = Arc::new(Notify::new());
-    let admit = Arc::new(Notify::new());
-    let event_sends = Arc::new(Mutex::new(Vec::new()));
-    let socket = GenerationRaceSocket {
-      events: Arc::new(Mutex::new(Some(events_rx))),
-      sampled: sampled.clone(),
-      admit: admit.clone(),
-      sends: Arc::new(Mutex::new(Vec::new())),
-      event_sends: event_sends.clone(),
-      stale_first_event: true,
-      current_generation: Some(1),
-    };
-    let publication = Relay::new(socket).publish(event("replacement"));
-    let consumer = tokio::spawn(async move {
-      let mut publication = publication;
-      let mut sent = 0;
-      let mut accepted = 0;
-      let mut completed = 0;
-      let mut errors = 0;
-      while let Some(item) = publication.next().await {
-        match item {
-          PublishEvent::Sent { .. } => sent += 1,
-          PublishEvent::Ok { accepted: true, .. } => accepted += 1,
-          PublishEvent::Completed => {
-            completed += 1;
-            break;
-          }
-          PublishEvent::Error(_) => errors += 1,
-          _ => {}
-        }
-      }
-      (sent, accepted, completed, errors)
-    });
-
-    sampled.notified().await;
-    events_tx
-      .send(RelayEvent::Parent(GenerationParent::Disconnected(1)))
-      .await
-      .unwrap();
-    events_tx
-      .send(RelayEvent::Parent(GenerationParent::Opened(2)))
-      .await
-      .unwrap();
-    events_tx
-      .send(RelayEvent::Message {
-        message: RelayMessage::Ok {
-          event_id: "replacement".into(),
-          accepted: true,
-          message: "saved".into(),
-        },
-        epoch: Some(2),
-      })
-      .await
-      .unwrap();
-    admit.notify_one();
-
-    assert_eq!(consumer.await.unwrap(), (1, 1, 1, 0));
-    assert_eq!(*event_sends.lock().unwrap(), vec![2]);
-  }
-
-  #[tokio::test]
-  async fn publish_disconnect_of_carrying_generation_is_terminal_without_replay() {
-    let (events_tx, events_rx) = mpsc::channel(2);
-    let sampled = Arc::new(Notify::new());
-    let admit = Arc::new(Notify::new());
-    let event_sends = Arc::new(Mutex::new(Vec::new()));
-    let socket = GenerationRaceSocket {
-      events: Arc::new(Mutex::new(Some(events_rx))),
-      sampled: sampled.clone(),
-      admit: admit.clone(),
-      sends: Arc::new(Mutex::new(Vec::new())),
-      event_sends: event_sends.clone(),
-      stale_first_event: false,
-      current_generation: Some(1),
-    };
-    let mut publication = Relay::new(socket).publish(event("disconnect"));
-    let next = tokio::spawn(async move {
-      let mut errors = 0;
-      while let Some(item) = publication.next().await {
-        if matches!(item, PublishEvent::Error(_)) {
-          errors += 1;
-        }
-      }
-      errors
-    });
-
-    sampled.notified().await;
-    admit.notify_one();
-    events_tx
-      .send(RelayEvent::Parent(GenerationParent::Disconnected(1)))
-      .await
-      .unwrap();
-    drop(events_tx);
-
-    assert_eq!(next.await.unwrap(), 1);
-    assert_eq!(*event_sends.lock().unwrap(), vec![1]);
-  }
-
-  #[tokio::test]
-  async fn publish_ignores_acknowledgement_from_an_old_epoch() {
-    let (events_tx, events_rx) = mpsc::channel(4);
-    let sampled = Arc::new(Notify::new());
-    let admit = Arc::new(Notify::new());
-    let socket = GenerationRaceSocket {
-      events: Arc::new(Mutex::new(Some(events_rx))),
-      sampled: sampled.clone(),
-      admit: admit.clone(),
-      sends: Arc::new(Mutex::new(Vec::new())),
-      event_sends: Arc::new(Mutex::new(Vec::new())),
-      stale_first_event: false,
-      current_generation: Some(1),
-    };
-    let mut publication = Relay::new(socket).publish(event("epoch-bound"));
-    let next = tokio::spawn(async move {
-      let mut accepted = 0;
-      while let Some(item) = publication.next().await {
-        if matches!(item, PublishEvent::Ok { accepted: true, .. }) {
-          accepted += 1;
-        }
-        if matches!(item, PublishEvent::Completed) {
-          break;
-        }
-      }
-      accepted
-    });
-
-    sampled.notified().await;
-    admit.notify_one();
-    events_tx
-      .send(RelayEvent::Message {
-        message: RelayMessage::Ok {
-          event_id: "epoch-bound".into(),
-          accepted: true,
-          message: "old".into(),
-        },
-        epoch: Some(0),
-      })
-      .await
-      .unwrap();
-    events_tx
-      .send(RelayEvent::Message {
-        message: RelayMessage::Ok {
-          event_id: "epoch-bound".into(),
-          accepted: true,
-          message: "current".into(),
-        },
-        epoch: Some(1),
-      })
-      .await
-      .unwrap();
-
-    assert_eq!(next.await.unwrap(), 1);
-  }
-
-  #[tokio::test]
-  async fn publish_ignores_same_id_acknowledgement_before_admission() {
-    let (events_tx, events_rx) = mpsc::channel(4);
-    let sampled = Arc::new(Notify::new());
-    let admit = Arc::new(Notify::new());
-    let event_sends = Arc::new(Mutex::new(Vec::new()));
-    let socket = GenerationRaceSocket {
-      events: Arc::new(Mutex::new(Some(events_rx))),
-      sampled,
-      admit,
-      sends: Arc::new(Mutex::new(Vec::new())),
-      event_sends: event_sends.clone(),
-      stale_first_event: false,
-      current_generation: None,
-    };
-    let mut publication = Relay::new(socket).publish(event("not-yet-sent"));
-
-    events_tx
-      .send(RelayEvent::Message {
-        message: RelayMessage::Ok {
-          event_id: "not-yet-sent".into(),
-          accepted: true,
-          message: "unrelated".into(),
-        },
-        epoch: Some(2),
-      })
-      .await
-      .unwrap();
-    events_tx
-      .send(RelayEvent::Parent(GenerationParent::Opened(2)))
-      .await
-      .unwrap();
-
-    assert!(matches!(
-      publication.next().await,
-      Some(PublishEvent::Parent(GenerationParent::Opened(2)))
-    ));
-    assert!(matches!(
-      publication.next().await,
-      Some(PublishEvent::Sent { .. })
-    ));
-    events_tx
-      .send(RelayEvent::Message {
-        message: RelayMessage::Ok {
-          event_id: "not-yet-sent".into(),
-          accepted: true,
-          message: "current".into(),
-        },
-        epoch: Some(2),
-      })
-      .await
-      .unwrap();
-    assert!(matches!(
-      publication.next().await,
-      Some(PublishEvent::Ok { accepted: true, .. })
-    ));
-    assert_eq!(*event_sends.lock().unwrap(), vec![2]);
-  }
-
-  #[tokio::test]
-  async fn malformed_frame_does_not_stop_later_valid_reply() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-      let (stream, _) = listener.accept().await.unwrap();
-      let mut websocket = accept_async(stream).await.unwrap();
-      let request = websocket
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .unwrap();
-      let value: Value = serde_json::from_str(request.as_ref()).unwrap();
-      let id = value[1].as_str().unwrap();
-      websocket
-        .send(Message::Text("not-json".into()))
-        .await
-        .unwrap();
-      websocket
-        .send(Message::Text(json!(["EOSE", id]).to_string().into()))
-        .await
-        .unwrap();
-    });
-    let (socket, driver) =
-      managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
-    let relay = Relay::new(Nip01Codec::new(socket));
-    let mut request = relay.request(vec![Filter::default()]);
-    let driver = tokio::spawn(driver);
-    let mut decode_error = false;
-    while let Some(item) = request.next().await {
-      match item {
-        ReqEvent::DecodeError(_) => decode_error = true,
-        ReqEvent::Completed => break,
-        _ => {}
-      }
-    }
-    assert!(decode_error);
-    relay.shutdown();
-    driver.await.unwrap().unwrap();
-    server.await.unwrap();
-  }
-
-  #[tokio::test]
-  async fn dropping_request_sends_one_best_effort_close() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-      let (stream, _) = listener.accept().await.unwrap();
-      let mut websocket = accept_async(stream).await.unwrap();
-      let request = websocket
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .unwrap();
-      let request: Value = serde_json::from_str(request.as_ref()).unwrap();
-      let id = request[1].as_str().unwrap().to_owned();
-      let close = websocket
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .unwrap();
-      let close: Value = serde_json::from_str(close.as_ref()).unwrap();
-      assert_eq!(close, json!(["CLOSE", id]));
-    });
-
-    let (socket, driver) =
-      managed_socket(format!("ws://{address}"), ConnectionConfig::default()).unwrap();
-    let relay = Relay::new(Nip01Codec::new(socket));
-    let driver = tokio::spawn(driver);
-    let mut request = relay.req(vec![Filter::default()]);
-    while let Some(item) = request.next().await {
-      if matches!(item, ReqEvent::Opened { .. }) {
-        break;
-      }
-    }
-    drop(request);
-    server.await.unwrap();
-    relay.shutdown();
-    driver.await.unwrap().unwrap();
-  }
-
-  #[tokio::test]
-  async fn unsupported_request_does_not_close_or_shutdown_before_admission() {
-    let socket = admission_cleanup_socket(
-      RelayCapabilities {
-        multiple_filters: false,
-        ..RelayCapabilities::WIRE
-      },
-      Some(1),
-    );
-    let mut request = Relay::new(socket.clone()).request(vec![Filter::default(); 2]);
-
-    assert!(matches!(
-      request.next().await,
-      Some(ReqEvent::CapabilityMissing(
-        RelayCapability::MultipleFilters
-      ))
-    ));
-    assert!(request.next().await.is_none());
-    drop(request);
-
-    assert_eq!(socket.req_attempts.load(Ordering::Relaxed), 0);
-    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
-  }
-
-  #[tokio::test]
-  async fn failed_request_admission_does_not_close_or_shutdown() {
-    let mut socket = admission_cleanup_socket(
-      RelayCapabilities {
-        connection_generations: false,
-        ..RelayCapabilities::WIRE
-      },
-      None,
-    );
-    socket.send_result = Err(SendError::Failed("rejected".into()));
-    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
-    assert!(matches!(request.next().await, Some(ReqEvent::Error(_))));
-    assert!(request.next().await.is_none());
-    drop(request);
-    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
-
-    let mut socket = admission_cleanup_socket(RelayCapabilities::WIRE, Some(7));
-    socket.generation_send_result = Err(SendError::Failed("rejected".into()));
-    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
-    assert!(matches!(request.next().await, Some(ReqEvent::Error(_))));
-    assert!(request.next().await.is_none());
-    drop(request);
-    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
-  }
-
-  #[tokio::test]
-  async fn admitted_request_drop_closes_exactly_once() {
-    let socket = admission_cleanup_socket(
-      RelayCapabilities {
-        connection_generations: false,
-        ..RelayCapabilities::WIRE
-      },
-      None,
-    );
-    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
-    assert!(matches!(
-      request.next().await,
-      Some(ReqEvent::Opened { .. })
-    ));
-    drop(request);
-
-    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
-  }
-
-  #[tokio::test]
-  async fn terminal_request_states_disarm_cleanup_before_they_are_yielded() {
-    let (socket, events) = lifecycle_cleanup_socket();
-    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
-    let id = match request.next().await {
-      Some(ReqEvent::Opened { id, .. }) => id,
-      other => panic!("expected opened request, got {other:?}"),
-    };
-    events
-      .send(RelayEvent::Message {
-        message: RelayMessage::Eose { id },
-        epoch: Some(1),
-      })
-      .await
-      .unwrap();
-    assert!(matches!(request.next().await, Some(ReqEvent::Eose)));
-    drop(request);
-    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
-
-    let (socket, events) = lifecycle_cleanup_socket();
-    let mut request = Relay::new(socket.clone()).req(vec![Filter::default()]);
-    let id = match request.next().await {
-      Some(ReqEvent::Opened { id, .. }) => id,
-      other => panic!("expected opened request, got {other:?}"),
-    };
-    events
-      .send(RelayEvent::Message {
-        message: RelayMessage::Closed {
-          id,
-          message: "done".into(),
-        },
-        epoch: Some(1),
-      })
-      .await
-      .unwrap();
-    assert!(matches!(request.next().await, Some(ReqEvent::Closed(_))));
-    drop(request);
-    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
-
-    for parent in [
-      CleanupLifecycleParent::Disconnected(1),
-      CleanupLifecycleParent::Finished,
-    ] {
-      let (socket, events) = lifecycle_cleanup_socket();
-      let mut request = Relay::new(socket.clone()).req(vec![Filter::default()]);
-      assert!(matches!(
-        request.next().await,
-        Some(ReqEvent::Opened { .. })
-      ));
-      events.send(RelayEvent::Parent(parent)).await.unwrap();
-      assert!(matches!(request.next().await, Some(ReqEvent::Parent(_))));
-      drop(request);
-      assert_eq!(socket.close_calls.load(Ordering::Relaxed), 0);
-      assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
-    }
-  }
-
-  #[tokio::test]
-  async fn dropping_request_with_saturated_command_queue_is_observable() {
-    let (cancelled, _) = tokio::sync::watch::channel(false);
-    let socket = SaturatedCleanupSocket { cancelled };
-    let relay = Relay::new(socket.clone());
-    let mut observer = socket.relay_events();
-    let mut request = relay.req(vec![Filter::default()]);
-    assert!(matches!(
-      request.next().await,
-      Some(ReqEvent::Opened { epoch: None, .. })
-    ));
-
-    drop(request);
-
-    assert!(matches!(
-      observer.next().await,
-      Some(RelayEvent::Parent(CleanupParent::Cancelled))
-    ));
-  }
-
-  #[test]
-  fn event_id_routing_shape_is_distinct() {
-    let message =
-      decode_relay_message(&json!(["EVENT", "wanted", event("event-id")]).to_string()).unwrap();
-    assert!(matches!(message, RelayMessage::Event { id, .. } if id == "wanted"));
-    let ok = decode_relay_message(r#"["OK","event-id",true,"saved"]"#).unwrap();
-    assert!(matches!(ok, RelayMessage::Ok { event_id, .. } if event_id == "event-id"));
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1819,6 +716,7 @@ mod tests {
   struct FiniteSocket {
     events: Arc<Mutex<Option<mpsc::Receiver<RelayEvent<TreeEvent>>>>>,
     sends: Arc<Mutex<Vec<String>>>,
+    close_calls: Arc<AtomicU64>,
   }
 
   impl TypedRelaySocket for FiniteSocket {
@@ -1847,6 +745,7 @@ mod tests {
     }
 
     fn close_req(&self, _id: String) -> Result<(), SendError> {
+      self.close_calls.fetch_add(1, Ordering::Relaxed);
       Ok(())
     }
     fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
@@ -1864,6 +763,7 @@ mod tests {
       FiniteSocket {
         events: Arc::new(Mutex::new(Some(rx))),
         sends: Arc::new(Mutex::new(Vec::new())),
+        close_calls: Arc::new(AtomicU64::new(0)),
       },
       tx,
     )
@@ -1915,6 +815,101 @@ mod tests {
     assert!(matches!(retried.next().await, Some(ReqEvent::Eose)));
     assert!(matches!(retried.next().await, Some(ReqEvent::Completed)));
     assert_eq!(replacement.sends.lock().unwrap().len(), 1);
+    assert_eq!(first.close_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(replacement.close_calls.load(Ordering::Relaxed), 0);
+  }
+
+  #[tokio::test]
+  async fn admitted_request_drop_sends_one_best_effort_close() {
+    let (socket, _events) = finite_socket();
+    let mut request = Relay::new(socket.clone()).req(vec![Filter::default()]);
+    assert!(matches!(
+      request.next().await,
+      Some(ReqEvent::Opened { .. })
+    ));
+    drop(request);
+    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 1);
+  }
+
+  #[tokio::test]
+  async fn terminal_publication_cannot_consume_replacement_acknowledgement() {
+    fn event(id: &str) -> Event {
+      Event {
+        id: id.into(),
+        pubkey: "author".into(),
+        created_at: 1,
+        kind: 1,
+        tags: Vec::new(),
+        content: String::new(),
+        sig: "signature".into(),
+      }
+    }
+
+    let (first, first_events) = finite_socket();
+    let mut publication = Relay::new(first).publish(event("shared-id"));
+    assert!(matches!(
+      publication.next().await,
+      Some(PublishEvent::Sent { .. })
+    ));
+    first_events
+      .send(RelayEvent::Parent(TreeEvent::Disconnected))
+      .await
+      .unwrap();
+    assert!(matches!(
+      publication.next().await,
+      Some(PublishEvent::Parent(TreeEvent::Disconnected))
+    ));
+    assert!(matches!(
+      publication.next().await,
+      Some(PublishEvent::Error(_))
+    ));
+    assert!(publication.next().await.is_none());
+
+    let (replacement, replacement_events) = finite_socket();
+    let mut retried = Relay::new(replacement).publish(event("shared-id"));
+    assert!(matches!(
+      retried.next().await,
+      Some(PublishEvent::Sent { .. })
+    ));
+    replacement_events
+      .send(RelayEvent::Message(RelayMessage::Ok {
+        event_id: "shared-id".into(),
+        accepted: true,
+        message: "saved".into(),
+      }))
+      .await
+      .unwrap();
+    assert!(matches!(
+      retried.next().await,
+      Some(PublishEvent::Ok { accepted: true, .. })
+    ));
+    assert!(matches!(
+      retried.next().await,
+      Some(PublishEvent::Completed)
+    ));
+  }
+
+  #[test]
+  fn malformed_frames_and_routing_shapes_remain_typed() {
+    let malformed = decode_relay_message("not-json").unwrap_err();
+    assert_eq!(malformed.raw, "not-json");
+
+    let event = Event {
+      id: "event-id".into(),
+      pubkey: "author".into(),
+      created_at: 1,
+      kind: 1,
+      tags: Vec::new(),
+      content: String::new(),
+      sig: "signature".into(),
+    };
+    let routed = decode_relay_message(&json!(["EVENT", "wanted", event]).to_string()).unwrap();
+    assert!(matches!(routed, RelayMessage::Event { id, .. } if id == "wanted"));
+    let acknowledgement = decode_relay_message(r#"["OK","event-id",true,"saved"]"#).unwrap();
+    assert!(matches!(
+      acknowledgement,
+      RelayMessage::Ok { event_id, accepted: true, .. } if event_id == "event-id"
+    ));
   }
 
   #[test]
@@ -1924,19 +919,23 @@ mod tests {
       ("transport", include_str!("../transport/connection.rs")),
       ("exports", include_str!("../transport/mod.rs")),
     ] {
-      let production = source.split("#[cfg(any())]").next().unwrap();
+      let production = source.split("#[cfg(test)]").next().unwrap();
+      assert!(
+        !production.contains(&["#[cfg(", "any())]"].concat()),
+        "always-false core test gate remains in {name}"
+      );
       for forbidden in [
-        "SessionId",
-        "session_id",
-        "epoch",
-        "generation",
-        "send_at_",
-        "send_req_for_",
-        "send_event_for_",
-        "events_with_open_",
+        &["Session", "Id"].concat(),
+        &["session", "_id"].concat(),
+        &["ep", "och"].concat(),
+        &["gener", "ation"].concat(),
+        &["send", "_at_"].concat(),
+        &["send_req", "_for_"].concat(),
+        &["send_event", "_for_"].concat(),
+        &["events_with", "_open_"].concat(),
       ] {
         assert!(
-          !production.contains(forbidden),
+          !production.contains(forbidden.as_str()),
           "legacy lifecycle API remains in {name}: {forbidden}"
         );
       }
