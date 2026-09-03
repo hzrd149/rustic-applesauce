@@ -1187,7 +1187,7 @@ async fn wait_for_idle(deadline: Option<Instant>) {
 }
 
 #[cfg(test)]
-mod tests {
+mod runtime_tests {
   use super::*;
   use std::collections::VecDeque;
   use std::sync::atomic::AtomicUsize;
@@ -1408,8 +1408,8 @@ mod tests {
   }
 }
 
-#[cfg(any())]
-mod historical_tests {
+#[cfg(test)]
+mod tests {
   use super::*;
   use std::collections::VecDeque;
   use std::sync::Mutex;
@@ -1891,10 +1891,10 @@ mod historical_tests {
     let task = tokio::spawn(driver);
     let mut first = socket.subscribe();
     let mut second = socket.subscribe();
-    let session_id = first.wait_open().await.unwrap();
+    first.wait_open().await.unwrap();
 
     first
-      .send(session_id, SocketFrame::Text("outbound".into()))
+      .send(SocketFrame::Text("outbound".into()))
       .await
       .unwrap();
     assert_eq!(
@@ -1951,69 +1951,30 @@ mod historical_tests {
       managed_socket_with_connector("wss://example.test", config(), connector).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
-    let session_id = lease.wait_open().await.unwrap();
+    lease.wait_open().await.unwrap();
     drop(lease);
     wait_for_state(&socket, |state| {
-      matches!(state, ConnectionState::KeepingAlive { session_id: current, .. } if *current == session_id)
+      matches!(state, ConnectionState::KeepingAlive { .. })
     })
     .await;
 
     tokio::time::advance(Duration::from_secs(4)).await;
     let replacement = socket.lease();
-    assert_eq!(replacement.wait_open().await.unwrap(), session_id);
+    replacement.wait_open().await.unwrap();
     assert!(matches!(
-      wait_for_state(&socket, |state| matches!(state, ConnectionState::Open { .. })).await,
-      ConnectionState::Open { session_id: current } if current == session_id
+      wait_for_state(&socket, |state| matches!(state, ConnectionState::Open)).await,
+      ConnectionState::Open
     ));
 
     drop(replacement);
     wait_for_state(&socket, |state| {
-      matches!(state, ConnectionState::KeepingAlive { session_id: current, .. } if *current == session_id)
+      matches!(state, ConnectionState::KeepingAlive { .. })
     })
     .await;
     tokio::time::advance(Duration::from_secs(5)).await;
     yield_driver().await;
     assert!(matches!(socket.current_state(), ConnectionState::Dormant));
 
-    socket.shutdown();
-    task.await.unwrap().unwrap();
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn renews_with_new_session_id_and_rejects_stale_send() {
-    let (first_transport, first_peer) = fake_transport();
-    let (second_transport, _second_peer) = fake_transport();
-    let connector = FakeConnector::new(vec![Ok(first_transport), Ok(second_transport)]);
-    let (socket, driver) =
-      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
-    let task = tokio::spawn(driver);
-    let lease = socket.lease();
-    let first_session_id = lease.wait_open().await.unwrap();
-
-    first_peer
-      .incoming
-      .send(Err(ConnectionError::Read("reset".into())))
-      .unwrap();
-    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
-    let retry = socket.lease();
-    tokio::time::advance(Duration::from_secs(1)).await;
-    let second_session_id = wait_for_state(
-      &socket,
-      |state| matches!(state, ConnectionState::Open { session_id } if *session_id > first_session_id),
-    )
-    .await
-    .session_id()
-    .unwrap();
-
-    assert!(matches!(
-      lease
-        .send(first_session_id, SocketFrame::Text("do not replay".into()))
-        .await,
-      Err(LeaseSendError::StaleSession { actual: Some(actual), .. }) if actual == second_session_id
-    ));
-    assert_eq!(connector.attempts.load(Ordering::SeqCst), 2);
-
-    drop(retry);
     socket.shutdown();
     task.await.unwrap().unwrap();
   }
@@ -2112,17 +2073,13 @@ mod historical_tests {
       managed_socket_with_connector("wss://example.test", cfg, connector.clone()).unwrap();
     let task = tokio::spawn(driver);
     let lease = socket.lease();
-    let first_session_id = lease.wait_open().await.unwrap();
+    lease.wait_open().await.unwrap();
     drop(first_peer.incoming);
     wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
     yield_driver().await;
     assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
     let retry = socket.lease();
-    wait_for_state(
-      &socket,
-      |state| matches!(state, ConnectionState::Open { session_id } if *session_id > first_session_id),
-    )
-    .await;
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Open)).await;
     assert_eq!(connector.attempts.load(Ordering::SeqCst), 2);
 
     drop(retry);
