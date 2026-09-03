@@ -603,7 +603,7 @@ impl<S: TypedRelaySocket> Relay<S> {
           }
           RelayEvent::Message(RelayMessage::Eose { id: message_id }) if message_id == id => {
             if mode == ReqMode::Request {
-              close.armed = false;
+              close.attempt();
             }
             yield ReqEvent::Eose;
             if mode == ReqMode::Request {
@@ -679,17 +679,21 @@ struct CloseReqOnDrop<S: TypedRelaySocket> {
   armed: bool,
 }
 
-impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
-  fn drop(&mut self) {
+impl<S: TypedRelaySocket> CloseReqOnDrop<S> {
+  fn attempt(&mut self) {
     if !self.armed {
       return;
     }
-    if self.socket.close_req(self.id.clone()).is_err() {
-      // Drop cannot wait for capacity. If bounded cleanup cannot be queued,
-      // transfer ownership to the driver shutdown path so surviving observers
-      // receive its typed cancellation event and no stale REQ remains active.
-      self.socket.shutdown();
-    }
+    self.armed = false;
+    // Cleanup is bounded and best-effort. Failure belongs to this completed
+    // operation and must never turn into shutdown of the shared relay socket.
+    let _ = self.socket.close_req(self.id.clone());
+  }
+}
+
+impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
+  fn drop(&mut self) {
+    self.attempt();
   }
 }
 
@@ -697,6 +701,8 @@ impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
 mod tests {
   use super::*;
   use futures_util::StreamExt;
+  use std::collections::VecDeque;
+  use std::sync::atomic::AtomicBool;
   use std::sync::{Arc, Mutex};
   use tokio::sync::mpsc;
 
@@ -714,16 +720,19 @@ mod tests {
 
   #[derive(Clone)]
   struct FiniteSocket {
-    events: Arc<Mutex<Option<mpsc::Receiver<RelayEvent<TreeEvent>>>>>,
+    events: Arc<Mutex<VecDeque<mpsc::Receiver<RelayEvent<TreeEvent>>>>>,
     sends: Arc<Mutex<Vec<String>>>,
-    close_calls: Arc<AtomicU64>,
+    close_ids: Arc<Mutex<Vec<String>>>,
+    fail_req: Arc<AtomicBool>,
+    close_failure: Arc<AtomicU64>,
+    shutdown_calls: Arc<AtomicU64>,
   }
 
   impl TypedRelaySocket for FiniteSocket {
     type ParentEvent = TreeEvent;
 
     fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-      let mut receiver = self.events.lock().unwrap().take().unwrap();
+      let mut receiver = self.events.lock().unwrap().pop_front().unwrap();
       Box::pin(stream! {
         while let Some(event) = receiver.recv().await {
           yield event;
@@ -738,15 +747,23 @@ mod tests {
       _mode: ReqMode,
     ) -> BoxFuture<'static, Result<(), SendError>> {
       let sends = self.sends.clone();
+      let fail_req = self.fail_req.clone();
       Box::pin(async move {
+        if fail_req.load(Ordering::Relaxed) {
+          return Err(SendError::Stopped);
+        }
         sends.lock().unwrap().push(id);
         Ok(())
       })
     }
 
-    fn close_req(&self, _id: String) -> Result<(), SendError> {
-      self.close_calls.fetch_add(1, Ordering::Relaxed);
-      Ok(())
+    fn close_req(&self, id: String) -> Result<(), SendError> {
+      self.close_ids.lock().unwrap().push(id);
+      match self.close_failure.load(Ordering::Relaxed) {
+        1 => Err(SendError::Failed("outbound queue saturated".into())),
+        2 => Err(SendError::Stopped),
+        _ => Ok(()),
+      }
     }
     fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
       Box::pin(async { Ok(()) })
@@ -754,19 +771,49 @@ mod tests {
     fn capabilities(&self) -> RelayCapabilities {
       RelayCapabilities::WIRE
     }
-    fn shutdown(&self) {}
+    fn shutdown(&self) {
+      self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
+    }
   }
 
   fn finite_socket() -> (FiniteSocket, mpsc::Sender<RelayEvent<TreeEvent>>) {
-    let (tx, rx) = mpsc::channel(8);
+    let (socket, mut senders) = finite_socket_with_streams(1);
+    (socket, senders.pop().unwrap())
+  }
+
+  fn finite_socket_with_streams(
+    count: usize,
+  ) -> (FiniteSocket, Vec<mpsc::Sender<RelayEvent<TreeEvent>>>) {
+    let mut senders = Vec::with_capacity(count);
+    let mut receivers = VecDeque::with_capacity(count);
+    for _ in 0..count {
+      let (tx, rx) = mpsc::channel(8);
+      senders.push(tx);
+      receivers.push_back(rx);
+    }
     (
       FiniteSocket {
-        events: Arc::new(Mutex::new(Some(rx))),
+        events: Arc::new(Mutex::new(receivers)),
         sends: Arc::new(Mutex::new(Vec::new())),
-        close_calls: Arc::new(AtomicU64::new(0)),
+        close_ids: Arc::new(Mutex::new(Vec::new())),
+        fail_req: Arc::new(AtomicBool::new(false)),
+        close_failure: Arc::new(AtomicU64::new(0)),
+        shutdown_calls: Arc::new(AtomicU64::new(0)),
       },
-      tx,
+      senders,
     )
+  }
+
+  fn event(id: &str) -> Event {
+    Event {
+      id: id.into(),
+      pubkey: "author".into(),
+      created_at: 1,
+      kind: 1,
+      tags: Vec::new(),
+      content: String::new(),
+      sig: "signature".into(),
+    }
   }
 
   #[tokio::test]
@@ -809,42 +856,163 @@ mod tests {
     ));
     let sent_id = replacement.sends.lock().unwrap()[0].clone();
     replacement_events
-      .send(RelayEvent::Message(RelayMessage::Eose { id: sent_id }))
+      .send(RelayEvent::Message(RelayMessage::Eose {
+        id: sent_id.clone(),
+      }))
       .await
       .unwrap();
     assert!(matches!(retried.next().await, Some(ReqEvent::Eose)));
     assert!(matches!(retried.next().await, Some(ReqEvent::Completed)));
     assert_eq!(replacement.sends.lock().unwrap().len(), 1);
-    assert_eq!(first.close_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(replacement.close_calls.load(Ordering::Relaxed), 0);
+    assert!(first.close_ids.lock().unwrap().is_empty());
+    assert_eq!(replacement.close_ids.lock().unwrap().as_slice(), &[sent_id]);
   }
 
   #[tokio::test]
-  async fn admitted_request_drop_sends_one_best_effort_close() {
+  async fn finite_request_eose_sends_close_before_completion() {
+    let (socket, events) = finite_socket();
+    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    let id = match request.next().await {
+      Some(ReqEvent::Opened { id }) => id,
+      other => panic!("expected request admission, got {other:?}"),
+    };
+    events
+      .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
+      .await
+      .unwrap();
+
+    assert!(matches!(request.next().await, Some(ReqEvent::Eose)));
+    assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
+    assert!(matches!(request.next().await, Some(ReqEvent::Completed)));
+    assert!(request.next().await.is_none());
+    assert_eq!(socket.close_ids.lock().unwrap().len(), 1);
+  }
+
+  #[tokio::test]
+  async fn admitted_request_drop_sends_one_close() {
     let (socket, _events) = finite_socket();
     let mut request = Relay::new(socket.clone()).req(vec![Filter::default()]);
+    let id = match request.next().await {
+      Some(ReqEvent::Opened { id }) => id,
+      other => panic!("expected request admission, got {other:?}"),
+    };
+    drop(request);
+    assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
+  }
+
+  #[tokio::test]
+  async fn pre_admission_request_drop_sends_no_close() {
+    let (socket, _events) = finite_socket();
+    socket.fail_req.store(true, Ordering::Relaxed);
+    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    assert!(matches!(request.next().await, Some(ReqEvent::Error(_))));
+    drop(request);
+    assert!(socket.close_ids.lock().unwrap().is_empty());
+  }
+
+  #[tokio::test]
+  async fn live_request_eose_remains_open_until_drop() {
+    let (socket, events) = finite_socket();
+    let mut request = Relay::new(socket.clone()).req(vec![Filter::default()]);
+    let id = match request.next().await {
+      Some(ReqEvent::Opened { id }) => id,
+      other => panic!("expected request admission, got {other:?}"),
+    };
+    events
+      .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
+      .await
+      .unwrap();
+    assert!(matches!(request.next().await, Some(ReqEvent::Eose)));
+    assert!(socket.close_ids.lock().unwrap().is_empty());
+    drop(request);
+    assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
+  }
+
+  #[tokio::test]
+  async fn saturated_request_cleanup_never_shuts_down_shared_socket() {
+    let (socket, mut event_senders) = finite_socket_with_streams(2);
+    let publication_events = event_senders.pop().unwrap();
+    let _request_events = event_senders.pop().unwrap();
+    let relay = Relay::new(socket.clone());
+    let mut request = relay.request(vec![Filter::default()]);
+    let request_id = match request.next().await {
+      Some(ReqEvent::Opened { id }) => id,
+      other => panic!("expected request admission, got {other:?}"),
+    };
+    let event = event("unrelated");
+    let mut publication = relay.publish(event);
     assert!(matches!(
-      request.next().await,
+      publication.next().await,
+      Some(PublishEvent::Sent { .. })
+    ));
+
+    socket.close_failure.store(1, Ordering::Relaxed);
+    drop(request);
+    assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[request_id]);
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+
+    publication_events
+      .send(RelayEvent::Message(RelayMessage::Ok {
+        event_id: "unrelated".into(),
+        accepted: true,
+        message: "saved".into(),
+      }))
+      .await
+      .unwrap();
+    assert!(matches!(
+      publication.next().await,
+      Some(PublishEvent::Ok { accepted: true, .. })
+    ));
+    assert!(matches!(
+      publication.next().await,
+      Some(PublishEvent::Completed)
+    ));
+  }
+
+  #[tokio::test]
+  async fn saturated_eose_cleanup_completes_without_socket_shutdown() {
+    let (socket, events) = finite_socket();
+    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    let id = match request.next().await {
+      Some(ReqEvent::Opened { id }) => id,
+      other => panic!("expected request admission, got {other:?}"),
+    };
+    socket.close_failure.store(1, Ordering::Relaxed);
+    events
+      .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
+      .await
+      .unwrap();
+    assert!(matches!(request.next().await, Some(ReqEvent::Eose)));
+    assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
+    assert!(matches!(request.next().await, Some(ReqEvent::Completed)));
+    assert!(request.next().await.is_none());
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+  }
+
+  #[tokio::test]
+  async fn stopped_driver_cleanup_is_local_and_non_panicking() {
+    let (socket, _events) = finite_socket_with_streams(2);
+    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    let id = match request.next().await {
+      Some(ReqEvent::Opened { id }) => id,
+      other => panic!("expected request admission, got {other:?}"),
+    };
+    socket.close_failure.store(2, Ordering::Relaxed);
+    drop(request);
+    assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+
+    socket.close_failure.store(0, Ordering::Relaxed);
+    let mut unrelated = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    assert!(matches!(
+      unrelated.next().await,
       Some(ReqEvent::Opened { .. })
     ));
-    drop(request);
-    assert_eq!(socket.close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
   }
 
   #[tokio::test]
   async fn terminal_publication_cannot_consume_replacement_acknowledgement() {
-    fn event(id: &str) -> Event {
-      Event {
-        id: id.into(),
-        pubkey: "author".into(),
-        created_at: 1,
-        kind: 1,
-        tags: Vec::new(),
-        content: String::new(),
-        sig: "signature".into(),
-      }
-    }
-
     let (first, first_events) = finite_socket();
     let mut publication = Relay::new(first).publish(event("shared-id"));
     assert!(matches!(
