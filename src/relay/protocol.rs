@@ -1,7 +1,7 @@
 //! Typed NIP-01 messages, client codec, and operation streams.
 
 use crate::event::{Event, Filter};
-use crate::streams::{BoxStream, Duplex, Multiplex, MultiplexParent, SendError};
+use crate::streams::{BoxStream, Duplex, Multiplex, MultiplexParent, OperationSpec, SendError};
 use crate::transport::connection::{
   ConnectionEvent, ManagedSocket, ManagedSocketEvent, SocketFrame,
 };
@@ -11,6 +11,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -299,6 +300,45 @@ pub enum RelayEvent<P> {
   DecodeError(Nip01DecodeError),
 }
 
+/// Values emitted by one live subscription activation.
+#[derive(Clone, Debug)]
+pub enum SubscriptionEvent {
+  /// An event correlated to this activation's subscription identifier.
+  Event(Event),
+  /// The relay has finished its stored-event prefix; the subscription stays live.
+  Eose,
+  /// The relay closed this subscription. The operation completes after this value.
+  Closed { message: String },
+}
+
+/// Concrete failure terminating one relay operation.
+#[derive(Clone, Debug)]
+pub enum RelayOperationError<P> {
+  /// The outbound request could not be admitted by the socket.
+  Admission(SendError),
+  /// The backend cannot provide a required protocol capability.
+  CapabilityMissing(RelayCapability),
+  /// The bounded operation view lost relay values.
+  Lagged { missed: u64 },
+  /// The owning transport emitted a terminal parent value.
+  Transport(P),
+}
+
+impl<P: fmt::Debug> fmt::Display for RelayOperationError<P> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Admission(error) => write!(f, "request admission failed: {error}"),
+      Self::CapabilityMissing(capability) => {
+        write!(f, "relay capability is missing: {capability:?}")
+      }
+      Self::Lagged { missed } => write!(f, "subscription missed {missed} relay values"),
+      Self::Transport(parent) => write!(f, "transport terminated: {parent:?}"),
+    }
+  }
+}
+
+impl<P: fmt::Debug> std::error::Error for RelayOperationError<P> {}
+
 #[derive(Clone)]
 /// Client-side NIP-01 codec layered over a raw frame socket.
 pub struct Nip01Codec<S> {
@@ -536,6 +576,79 @@ impl<S: TypedRelaySocket> Relay<S> {
     self.socket.capabilities()
   }
 
+  /// Creates an inert, reusable live-subscription factory.
+  ///
+  /// Each activation opens its own bounded routing view and allocates a fresh
+  /// subscription identifier on first poll. It sends one `REQ` and remains
+  /// atomic to the transport session that admitted that request.
+  pub fn subscribe(
+    &self,
+    filters: Vec<Filter>,
+  ) -> OperationSpec<SubscriptionEvent, RelayOperationError<S::ParentEvent>, CloseReqOnDrop<S>> {
+    let socket = self.socket.clone();
+    OperationSpec::new(move || {
+      let capabilities = socket.capabilities();
+      if filters.len() > 1 && !capabilities.multiple_filters {
+        return Err(RelayOperationError::CapabilityMissing(
+          RelayCapability::MultipleFilters,
+        ));
+      }
+      if !capabilities.eose {
+        return Err(RelayOperationError::CapabilityMissing(
+          RelayCapability::Eose,
+        ));
+      }
+      if !capabilities.closed_reason {
+        return Err(RelayOperationError::CapabilityMissing(
+          RelayCapability::ClosedReason,
+        ));
+      }
+
+      let id = format!(
+        "rust-streams:{}",
+        NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
+      );
+      // Subscribe before admission so an immediate relay response cannot race
+      // past this activation's view.
+      let mut events = socket.relay_events();
+      let close = CloseReqOnDrop::new(socket.clone(), id.clone());
+      let cleanup = close.state.clone();
+      let operation_socket = socket.clone();
+      let operation_filters = filters.clone();
+      let operation_id = id.clone();
+      let values = stream! {
+        operation_socket
+          .send_req(operation_id.clone(), operation_filters, ReqMode::Subscribe)
+          .await
+          .map_err(RelayOperationError::Admission)?;
+        cleanup.lock().unwrap().armed = true;
+
+        while let Some(incoming) = events.next().await {
+          match incoming {
+            RelayEvent::Parent(parent) if parent.disconnected() || parent.operation_finished(&operation_id) => {
+              cleanup.lock().unwrap().armed = false;
+              yield Err(RelayOperationError::Transport(parent));
+              return;
+            }
+            RelayEvent::Message(RelayMessage::Event { id, event }) if id == operation_id => {
+              yield Ok(SubscriptionEvent::Event(event));
+            }
+            RelayEvent::Message(RelayMessage::Eose { id }) if id == operation_id => {
+              yield Ok(SubscriptionEvent::Eose);
+            }
+            RelayEvent::Message(RelayMessage::Closed { id, message }) if id == operation_id => {
+              cleanup.lock().unwrap().armed = false;
+              yield Ok(SubscriptionEvent::Closed { message });
+              return;
+            }
+            RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
+          }
+        }
+      };
+      Ok((close, Box::pin(values)))
+    })
+  }
+
   /// Opens a live subscription stream.
   pub fn req(&self, filters: Vec<Filter>) -> BoxStream<ReqEvent<S::ParentEvent>> {
     self.req_with_mode(filters, ReqMode::Subscribe)
@@ -562,11 +675,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         yield ReqEvent::CapabilityMissing(RelayCapability::MultipleFilters);
         return;
       }
-      let mut close = CloseReqOnDrop {
-        socket: socket.clone(),
-        id: id.clone(),
-        armed: false,
-      };
+      let mut close = CloseReqOnDrop::new(socket.clone(), id.clone());
       if !capabilities.eose {
         yield ReqEvent::CapabilityMissing(RelayCapability::Eose);
       }
@@ -577,7 +686,7 @@ impl<S: TypedRelaySocket> Relay<S> {
       let mut events = socket.relay_events();
       match socket.send_req(id.clone(), filters.clone(), mode).await {
         Ok(()) => {
-          close.armed = true;
+          close.state.lock().unwrap().armed = true;
           yield ReqEvent::Opened { id: id.clone() };
         }
         Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
@@ -588,8 +697,9 @@ impl<S: TypedRelaySocket> Relay<S> {
           RelayEvent::Parent(parent) => {
             let finished = parent.operation_finished(&id);
             let disconnected = parent.disconnected();
-            if finished || (close.armed && disconnected) {
-              close.armed = false;
+            let armed = close.state.lock().unwrap().armed;
+            if finished || (armed && disconnected) {
+              close.state.lock().unwrap().armed = false;
             }
             yield ReqEvent::Parent(parent);
             if finished || disconnected {
@@ -612,7 +722,7 @@ impl<S: TypedRelaySocket> Relay<S> {
             }
           }
           RelayEvent::Message(RelayMessage::Closed { id: message_id, message }) if message_id == id => {
-            close.armed = false;
+            close.state.lock().unwrap().armed = false;
             yield ReqEvent::Closed(message);
             yield ReqEvent::Completed;
             break;
@@ -673,18 +783,39 @@ impl<S: TypedRelaySocket> Relay<S> {
   }
 }
 
-struct CloseReqOnDrop<S: TypedRelaySocket> {
+struct CloseReqState {
+  armed: bool,
+  attempted: bool,
+}
+
+/// Admission-scoped, operation-local best-effort `CLOSE` guard.
+pub struct CloseReqOnDrop<S: TypedRelaySocket> {
   socket: S,
   id: String,
-  armed: bool,
+  state: Arc<Mutex<CloseReqState>>,
 }
 
 impl<S: TypedRelaySocket> CloseReqOnDrop<S> {
-  fn attempt(&mut self) {
-    if !self.armed {
-      return;
+  fn new(socket: S, id: String) -> Self {
+    Self {
+      socket,
+      id,
+      state: Arc::new(Mutex::new(CloseReqState {
+        armed: false,
+        attempted: false,
+      })),
     }
-    self.armed = false;
+  }
+
+  fn attempt(&mut self) {
+    {
+      let mut state = self.state.lock().unwrap();
+      if !state.armed || state.attempted {
+        return;
+      }
+      state.armed = false;
+      state.attempted = true;
+    }
     // Cleanup is bounded and best-effort. Failure belongs to this completed
     // operation and must never turn into shutdown of the shared relay socket.
     let _ = self.socket.close_req(self.id.clone());
@@ -700,8 +831,9 @@ impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use futures_util::StreamExt;
+  use futures_util::{Stream, StreamExt};
   use std::collections::VecDeque;
+  use std::pin::Pin;
   use std::sync::atomic::AtomicBool;
   use std::sync::{Arc, Mutex};
   use tokio::sync::mpsc;
@@ -726,12 +858,14 @@ mod tests {
     fail_req: Arc<AtomicBool>,
     close_failure: Arc<AtomicU64>,
     shutdown_calls: Arc<AtomicU64>,
+    view_calls: Arc<AtomicU64>,
   }
 
   impl TypedRelaySocket for FiniteSocket {
     type ParentEvent = TreeEvent;
 
     fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
+      self.view_calls.fetch_add(1, Ordering::Relaxed);
       let mut receiver = self.events.lock().unwrap().pop_front().unwrap();
       Box::pin(stream! {
         while let Some(event) = receiver.recv().await {
@@ -799,6 +933,7 @@ mod tests {
         fail_req: Arc::new(AtomicBool::new(false)),
         close_failure: Arc::new(AtomicU64::new(0)),
         shutdown_calls: Arc::new(AtomicU64::new(0)),
+        view_calls: Arc::new(AtomicU64::new(0)),
       },
       senders,
     )
@@ -814,6 +949,105 @@ mod tests {
       content: String::new(),
       sig: "signature".into(),
     }
+  }
+
+  async fn activate_until_pending<T: Unpin, E: Unpin, L: Unpin>(
+    operation: &mut crate::streams::Operation<T, E, L>,
+  ) {
+    futures_util::future::poll_fn(|cx| {
+      assert!(Pin::new(&mut *operation).poll_next(cx).is_pending());
+      std::task::Poll::Ready(())
+    })
+    .await;
+  }
+
+  #[tokio::test]
+  async fn live_subscription_traces_inert_factory_to_exact_cleanup() {
+    let (socket, events) = finite_socket();
+    let relay = Relay::new(socket.clone());
+    let spec = relay.subscribe(vec![Filter::default()]);
+    let clone = spec.clone();
+    drop(spec.clone().activate());
+    assert!(socket.sends.lock().unwrap().is_empty());
+    assert_eq!(socket.view_calls.load(Ordering::Relaxed), 0);
+
+    let mut subscription = clone.activate();
+    activate_until_pending(&mut subscription).await;
+    let id = socket.sends.lock().unwrap()[0].clone();
+    assert_eq!(socket.view_calls.load(Ordering::Relaxed), 1);
+
+    events
+      .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
+      .await
+      .unwrap();
+    assert!(matches!(
+      subscription.next().await,
+      Some(Ok(SubscriptionEvent::Eose))
+    ));
+    events
+      .send(RelayEvent::Message(RelayMessage::Closed {
+        id: id.clone(),
+        message: "blocked".into(),
+      }))
+      .await
+      .unwrap();
+    assert!(matches!(
+      subscription.next().await,
+      Some(Ok(SubscriptionEvent::Closed { message })) if message == "blocked"
+    ));
+    assert!(subscription.next().await.is_none());
+    assert!(socket.close_ids.lock().unwrap().is_empty());
+  }
+
+  #[tokio::test]
+  async fn concurrent_subscription_activations_route_independently() {
+    let (socket, senders) = finite_socket_with_streams(2);
+    let spec = Relay::new(socket.clone()).subscribe(vec![Filter::default()]);
+    let mut first = spec.activate();
+    let mut second = spec.activate();
+    activate_until_pending(&mut first).await;
+    activate_until_pending(&mut second).await;
+    let ids = socket.sends.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+
+    senders[0]
+      .send(RelayEvent::Message(RelayMessage::Event {
+        id: ids[1].clone(),
+        event: event("wrong"),
+      }))
+      .await
+      .unwrap();
+    senders[0]
+      .send(RelayEvent::Message(RelayMessage::Event {
+        id: ids[0].clone(),
+        event: event("first"),
+      }))
+      .await
+      .unwrap();
+    senders[1]
+      .send(RelayEvent::Message(RelayMessage::Event {
+        id: ids[1].clone(),
+        event: event("second"),
+      }))
+      .await
+      .unwrap();
+
+    assert!(matches!(
+      first.next().await,
+      Some(Ok(SubscriptionEvent::Event(Event { id, .. }))) if id == "first"
+    ));
+    assert!(matches!(
+      second.next().await,
+      Some(Ok(SubscriptionEvent::Event(Event { id, .. }))) if id == "second"
+    ));
+    drop(first);
+    drop(second);
+    let close_ids = socket.close_ids.lock().unwrap().clone();
+    assert_eq!(close_ids.len(), 2);
+    assert!(close_ids.contains(&ids[0]));
+    assert!(close_ids.contains(&ids[1]));
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
   }
 
   #[tokio::test]
