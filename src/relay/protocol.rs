@@ -1,7 +1,9 @@
 //! Typed NIP-01 messages, client codec, and operation streams.
 
 use crate::event::{Event, Filter};
-use crate::streams::{BoxStream, Duplex, Multiplex, MultiplexParent, OperationSpec, SendError};
+use crate::streams::{
+  BoxStream, Duplex, Multiplex, MultiplexParent, OperationSpec, SendError, Source, StreamError,
+};
 use crate::transport::connection::{
   ConnectionEvent, ManagedSocket, ManagedSocketEvent, SocketFrame,
 };
@@ -24,6 +26,16 @@ pub trait ParentSignal {
   fn operation_finished(&self, _operation: &str) -> bool {
     false
   }
+
+  /// Returns bounded delivery loss carried by this parent value, if any.
+  fn stream_error(&self) -> Option<StreamError> {
+    None
+  }
+
+  /// Whether this parent value terminates the owning operation tree.
+  fn terminal(&self) -> bool {
+    self.disconnected()
+  }
 }
 
 impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
@@ -38,6 +50,18 @@ impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
       Self::Inner(parent) => parent.operation_finished(operation),
     }
   }
+
+  fn stream_error(&self) -> Option<StreamError> {
+    match self {
+      Self::Inner(parent) => parent.stream_error(),
+    }
+  }
+
+  fn terminal(&self) -> bool {
+    match self {
+      Self::Inner(parent) => parent.terminal(),
+    }
+  }
 }
 
 /// Frame-bearing client socket accepted by the NIP-01 codec.
@@ -50,6 +74,20 @@ pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
 impl ParentSignal for ManagedSocketEvent {
   fn disconnected(&self) -> bool {
     matches!(self, Self::Connection(ConnectionEvent::Disconnected { .. }))
+  }
+
+  fn stream_error(&self) -> Option<StreamError> {
+    match self {
+      Self::Delivery(error) => Some(error.clone()),
+      Self::Connection(_) => None,
+    }
+  }
+
+  fn terminal(&self) -> bool {
+    matches!(
+      self,
+      Self::Connection(ConnectionEvent::Disconnected { .. } | ConnectionEvent::Cancelled)
+    )
   }
 }
 
@@ -253,6 +291,16 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
       .map(str::to_owned)
       .ok_or_else(|| failure(raw, format!("{label} field {index} is not a string")))
   };
+  let subscription_id_at = |index: usize| {
+    let id = string_at(index)?;
+    if id.is_empty() || id.chars().count() > 64 {
+      return Err(failure(
+        raw,
+        "subscription id must contain between 1 and 64 characters",
+      ));
+    }
+    Ok(id)
+  };
 
   match label {
     "EVENT" => {
@@ -262,7 +310,7 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
           "EVENT requires exactly a subscription id and event",
         ));
       }
-      let id = string_at(1)?;
+      let id = subscription_id_at(1)?;
       let event = values
         .get(2)
         .cloned()
@@ -278,9 +326,11 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
         .ok_or_else(|| failure(raw, "OK field 2 is not a boolean"))?,
       message: string_at(3)?,
     }),
-    "EOSE" if values.len() == 2 => Ok(RelayMessage::Eose { id: string_at(1)? }),
+    "EOSE" if values.len() == 2 => Ok(RelayMessage::Eose {
+      id: subscription_id_at(1)?,
+    }),
     "CLOSED" if values.len() == 3 => Ok(RelayMessage::Closed {
-      id: string_at(1)?,
+      id: subscription_id_at(1)?,
       message: string_at(2)?,
     }),
     "NOTICE" if values.len() == 2 => Ok(RelayMessage::Notice(string_at(1)?)),
@@ -322,6 +372,60 @@ pub enum RelayOperationError<P> {
   Lagged { missed: u64 },
   /// The owning transport emitted a terminal parent value.
   Transport(P),
+}
+
+/// A nonfatal relay-wide diagnostic emitted independently of operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayDiagnostic {
+  /// An uncorrelated NIP-01 notice from the relay.
+  Notice { message: String },
+  /// A malformed or structurally invalid relay frame.
+  Decode(Nip01DecodeError),
+}
+
+/// Cloneable source of decoded, non-diagnostic relay messages.
+#[derive(Clone)]
+pub struct RelayMessageSource<S> {
+  socket: S,
+}
+
+impl<S: TypedRelaySocket> Source for RelayMessageSource<S> {
+  type Event = RelayMessage;
+
+  fn events(&self) -> BoxStream<Self::Event> {
+    Box::pin(self.socket.relay_events().filter_map(|event| async move {
+      match event {
+        RelayEvent::Message(message @ RelayMessage::Notice(_)) => {
+          let _ = message;
+          None
+        }
+        RelayEvent::Message(message) => Some(message),
+        RelayEvent::Parent(_) | RelayEvent::DecodeError(_) => None,
+      }
+    }))
+  }
+}
+
+/// Cloneable source of relay-wide notices and decode failures.
+#[derive(Clone)]
+pub struct RelayDiagnosticSource<S> {
+  socket: S,
+}
+
+impl<S: TypedRelaySocket> Source for RelayDiagnosticSource<S> {
+  type Event = RelayDiagnostic;
+
+  fn events(&self) -> BoxStream<Self::Event> {
+    Box::pin(self.socket.relay_events().filter_map(|event| async move {
+      match event {
+        RelayEvent::Message(RelayMessage::Notice(message)) => {
+          Some(RelayDiagnostic::Notice { message })
+        }
+        RelayEvent::DecodeError(error) => Some(RelayDiagnostic::Decode(error)),
+        RelayEvent::Message(_) | RelayEvent::Parent(_) => None,
+      }
+    }))
+  }
 }
 
 impl<P: fmt::Debug> fmt::Display for RelayOperationError<P> {
@@ -576,6 +680,20 @@ impl<S: TypedRelaySocket> Relay<S> {
     self.socket.capabilities()
   }
 
+  /// Returns an inert, cloneable source of decoded correlated relay messages.
+  pub fn messages(&self) -> RelayMessageSource<S> {
+    RelayMessageSource {
+      socket: self.socket.clone(),
+    }
+  }
+
+  /// Returns an inert, cloneable source of relay-wide diagnostics.
+  pub fn diagnostics(&self) -> RelayDiagnosticSource<S> {
+    RelayDiagnosticSource {
+      socket: self.socket.clone(),
+    }
+  }
+
   /// Creates an inert, reusable live-subscription factory.
   ///
   /// Each activation opens its own bounded routing view and allocates a fresh
@@ -625,7 +743,15 @@ impl<S: TypedRelaySocket> Relay<S> {
 
         while let Some(incoming) = events.next().await {
           match incoming {
-            RelayEvent::Parent(parent) if parent.disconnected() || parent.operation_finished(&operation_id) => {
+            RelayEvent::Parent(parent) if parent.stream_error().is_some() => {
+              let missed = match parent.stream_error() {
+                Some(StreamError::Lagged { missed }) => missed,
+                None => unreachable!("guard established a stream error"),
+              };
+              yield Err(RelayOperationError::Lagged { missed });
+              return;
+            }
+            RelayEvent::Parent(parent) if parent.terminal() || parent.operation_finished(&operation_id) => {
               cleanup.lock().unwrap().armed = false;
               yield Err(RelayOperationError::Transport(parent));
               return;
@@ -1312,6 +1438,92 @@ mod tests {
       acknowledgement,
       RelayMessage::Ok { event_id, accepted: true, .. } if event_id == "event-id"
     ));
+  }
+
+  #[test]
+  fn codec_rejects_every_invalid_phase_three_shape() {
+    let too_long = "x".repeat(65);
+    for raw in [
+      "null".to_owned(),
+      "[]".to_owned(),
+      r#"[1]"#.to_owned(),
+      r#"["REQ","id"]"#.to_owned(),
+      r#"["REQ","id",false]"#.to_owned(),
+      r#"["CLOSE","id","extra"]"#.to_owned(),
+      r#"["EVENT",false]"#.to_owned(),
+      r#"["REQ","",{}]"#.to_owned(),
+      json!(["REQ", too_long, {}]).to_string(),
+    ] {
+      assert!(
+        decode_client_message(&raw).is_err(),
+        "accepted client: {raw}"
+      );
+    }
+
+    let too_long = "x".repeat(65);
+    for raw in [
+      "null".to_owned(),
+      "[]".to_owned(),
+      r#"[1]"#.to_owned(),
+      r#"["EVENT","id"]"#.to_owned(),
+      r#"["EVENT","id",false]"#.to_owned(),
+      r#"["OK","event",1,"saved"]"#.to_owned(),
+      r#"["EOSE",1]"#.to_owned(),
+      r#"["CLOSED","id"]"#.to_owned(),
+      r#"["NOTICE",false]"#.to_owned(),
+      r#"["EOSE",""]"#.to_owned(),
+      json!(["CLOSED", too_long, "reason"]).to_string(),
+    ] {
+      assert!(decode_relay_message(&raw).is_err(), "accepted relay: {raw}");
+    }
+
+    assert!(decode_client_message(r#"["REQ","x",{}]"#).is_ok());
+    assert!(decode_client_message(&json!(["CLOSE", "x".repeat(64)]).to_string()).is_ok());
+    assert!(decode_relay_message(r#"["EOSE","x"]"#).is_ok());
+    assert!(decode_relay_message(&json!(["EOSE", "x".repeat(64)]).to_string()).is_ok());
+  }
+
+  #[tokio::test]
+  async fn relay_diagnostics_are_emitted_once_not_per_operation() {
+    let (socket, senders) = finite_socket_with_streams(2);
+    let relay = Relay::new(socket.clone());
+    let mut diagnostics = relay.diagnostics().events();
+    let mut subscription = relay.subscribe(vec![Filter::default()]).activate();
+    activate_until_pending(&mut subscription).await;
+
+    for sender in &senders {
+      sender
+        .send(RelayEvent::Message(RelayMessage::Notice(
+          "maintenance".into(),
+        )))
+        .await
+        .unwrap();
+      sender
+        .send(RelayEvent::DecodeError(Nip01DecodeError {
+          raw: "broken".into(),
+          error: "invalid JSON".into(),
+        }))
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(
+      diagnostics.next().await,
+      Some(RelayDiagnostic::Notice {
+        message: "maintenance".into()
+      })
+    );
+    assert!(matches!(
+      diagnostics.next().await,
+      Some(RelayDiagnostic::Decode(Nip01DecodeError { raw, .. })) if raw == "broken"
+    ));
+    assert!(
+      futures_util::future::poll_fn(|cx| {
+        assert!(Pin::new(&mut subscription).poll_next(cx).is_pending());
+        std::task::Poll::Ready(true)
+      })
+      .await
+    );
   }
 
   #[test]
