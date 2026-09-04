@@ -6,6 +6,9 @@ use futures_util::stream::FusedStream;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
+
+use crate::streams::operators::SharedOperationSpec;
 
 type Activator<T, E, L> =
   dyn Fn() -> Result<(L, BoxStream<Result<T, E>>), E> + Send + Sync + 'static;
@@ -59,6 +62,66 @@ impl<T, E, L> OperationSpec<T, E, L> {
     Operation {
       state: OperationState::Unactivated(Some(Arc::clone(&self.activator))),
     }
+  }
+
+  /// Applies one deadline to each fresh execution of this specification.
+  ///
+  /// The deadline starts when the wrapper is first polled, not when it is
+  /// constructed, and values emitted by the child do not reset it.
+  pub fn timeout(self, duration: Duration, timeout_error: E) -> OperationSpec<T, E, ()>
+  where
+    T: Send + 'static,
+    E: Clone + Send + Sync + 'static,
+    L: Send + 'static,
+  {
+    crate::streams::operators::factory_timeout(self, duration, timeout_error)
+  }
+
+  /// Reconstructs a fresh execution after selected errors.
+  ///
+  /// `retries` counts additional executions after the initial one. Values
+  /// emitted before a retryable error remain observable.
+  pub fn retry<P>(self, retries: usize, retryable: P) -> OperationSpec<T, E, ()>
+  where
+    T: Send + 'static,
+    E: Send + 'static,
+    L: Send + 'static,
+    P: Fn(&E) -> bool + Send + Sync + 'static,
+  {
+    crate::streams::operators::factory_retry(self, retries, retryable)
+  }
+
+  /// Repeats a normally completed execution `repeats` additional times.
+  pub fn repeat(self, repeats: usize) -> OperationSpec<T, E, ()>
+  where
+    T: Send + 'static,
+    E: Send + 'static,
+    L: Send + 'static,
+  {
+    crate::streams::operators::factory_repeat(self, repeats)
+  }
+
+  /// Observes each execution's values, completion, and cancellation.
+  pub fn tap<N, C, X>(self, on_next: N, on_complete: C, on_cancel: X) -> OperationSpec<T, E, ()>
+  where
+    T: Send + 'static,
+    E: Send + 'static,
+    L: Send + 'static,
+    N: Fn(&Result<T, E>) + Send + Sync + 'static,
+    C: Fn() + Send + Sync + 'static,
+    X: Fn() + Send + Sync + 'static,
+  {
+    crate::streams::operators::factory_tap(self, on_next, on_complete, on_cancel)
+  }
+
+  /// Shares one bounded child execution while subscriber demand overlaps.
+  pub fn share(self, capacity: usize) -> SharedOperationSpec<T, E>
+  where
+    T: Clone + Send + 'static,
+    E: Clone + Send + 'static,
+    L: Send + 'static,
+  {
+    SharedOperationSpec::new(self, capacity)
   }
 }
 

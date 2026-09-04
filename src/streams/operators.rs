@@ -12,11 +12,190 @@
 //! shared source means *someone* has to poll it — and this crate never decides
 //! that for you.
 
-use super::{BoxStream, Driver, Multicast, Replay, StreamError};
+use super::{
+  BoxStream, Driver, Multicast, OperationSpec, Replay, ResetPolicy, ShareConfig, Shared,
+  SharedView, StreamError,
+};
 use async_stream::stream;
 use futures_util::{Stream, StreamExt, pin_mut, stream::iter};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
+
+/// Applies an activation-scoped deadline to an operation factory.
+pub fn factory_timeout<T, E, L>(
+  factory: OperationSpec<T, E, L>,
+  duration: Duration,
+  timeout_error: E,
+) -> OperationSpec<T, E, ()>
+where
+  T: Send + 'static,
+  E: Clone + Send + Sync + 'static,
+  L: Send + 'static,
+{
+  OperationSpec::new(move || {
+    let mut child = Box::pin(factory.activate());
+    let error = timeout_error.clone();
+    let values = stream! {
+      let deadline = tokio::time::sleep(duration);
+      tokio::pin!(deadline);
+      loop {
+        tokio::select! {
+          biased;
+          _ = &mut deadline => {
+            drop(child);
+            yield Err(error);
+            return;
+          }
+          item = child.next() => match item {
+            Some(item) => yield item,
+            None => return,
+          }
+        }
+      }
+    };
+    Ok(((), Box::pin(values)))
+  })
+}
+
+/// Retries selected failures by activating wholly fresh child executions.
+pub fn factory_retry<T, E, L, P>(
+  factory: OperationSpec<T, E, L>,
+  retries: usize,
+  retryable: P,
+) -> OperationSpec<T, E, ()>
+where
+  T: Send + 'static,
+  E: Send + 'static,
+  L: Send + 'static,
+  P: Fn(&E) -> bool + Send + Sync + 'static,
+{
+  let retryable = Arc::new(retryable);
+  OperationSpec::new(move || {
+    let factory = factory.clone();
+    let retryable = Arc::clone(&retryable);
+    let values = stream! {
+      let mut remaining = retries;
+      loop {
+        let mut child = Box::pin(factory.activate());
+        let failure = loop {
+          match child.next().await {
+            Some(Ok(value)) => yield Ok(value),
+            Some(Err(error)) => break Some(error),
+            None => break None,
+          }
+        };
+        drop(child);
+        match failure {
+          None => return,
+          Some(error) if remaining > 0 && retryable(&error) => remaining -= 1,
+          Some(error) => {
+            yield Err(error);
+            return;
+          }
+        }
+      }
+    };
+    Ok(((), Box::pin(values)))
+  })
+}
+
+/// Repeats normal completion by activating fresh child executions.
+pub fn factory_repeat<T, E, L>(
+  factory: OperationSpec<T, E, L>,
+  repeats: usize,
+) -> OperationSpec<T, E, ()>
+where
+  T: Send + 'static,
+  E: Send + 'static,
+  L: Send + 'static,
+{
+  OperationSpec::new(move || {
+    let factory = factory.clone();
+    let values = stream! {
+      let mut remaining = repeats;
+      loop {
+        let mut child = Box::pin(factory.activate());
+        while let Some(item) = child.next().await {
+          let failed = item.is_err();
+          yield item;
+          if failed {
+            return;
+          }
+        }
+        drop(child);
+        if remaining == 0 {
+          return;
+        }
+        remaining -= 1;
+      }
+    };
+    Ok(((), Box::pin(values)))
+  })
+}
+
+/// Applies lifecycle taps independently to every factory activation.
+pub fn factory_tap<T, E, L, N, C, X>(
+  factory: OperationSpec<T, E, L>,
+  on_next: N,
+  on_complete: C,
+  on_cancel: X,
+) -> OperationSpec<T, E, ()>
+where
+  T: Send + 'static,
+  E: Send + 'static,
+  L: Send + 'static,
+  N: Fn(&Result<T, E>) + Send + Sync + 'static,
+  C: Fn() + Send + Sync + 'static,
+  X: Fn() + Send + Sync + 'static,
+{
+  let on_next = Arc::new(on_next);
+  let on_complete = Arc::new(on_complete);
+  let on_cancel = Arc::new(on_cancel);
+  OperationSpec::new(move || {
+    let next = Arc::clone(&on_next);
+    let complete = Arc::clone(&on_complete);
+    let cancel = Arc::clone(&on_cancel);
+    let tapped = tap(
+      factory.activate(),
+      move |item| next(item),
+      move || complete(),
+      move || cancel(),
+    );
+    Ok(((), Box::pin(tapped)))
+  })
+}
+
+/// Inert bounded sharing for an [`OperationSpec`].
+#[derive(Clone)]
+pub struct SharedOperationSpec<T: Clone + Send + 'static, E: Clone + Send + 'static> {
+  inner: Shared<T, E>,
+}
+
+impl<T, E> SharedOperationSpec<T, E>
+where
+  T: Clone + Send + 'static,
+  E: Clone + Send + 'static,
+{
+  pub(crate) fn new<L>(factory: OperationSpec<T, E, L>, capacity: usize) -> Self
+  where
+    L: Send + 'static,
+  {
+    let config = ShareConfig::new(capacity)
+      .with_error_reset(ResetPolicy::Immediate)
+      .with_complete_reset(ResetPolicy::Immediate)
+      .with_ref_count_reset(ResetPolicy::Immediate);
+    let inner =
+      Shared::new(move || Box::pin(factory.activate()), config).expect("validated share capacity");
+    Self { inner }
+  }
+
+  /// Opens an inert view which joins or starts the current child on first poll.
+  pub fn activate(&self) -> SharedView<T, E> {
+    self.inner.events()
+  }
+}
 
 /// Transparently observes values and terminal lifecycle without changing them.
 pub fn tap<S, N, C, X>(source: S, on_next: N, on_complete: C, on_cancel: X) -> Tap<S, N, C, X>
@@ -357,11 +536,20 @@ mod tests {
     combine_latest, distinct_until_changed, retry, share, share_replay, start_with, switch_map,
     tap, with_latest_from,
   };
-  use futures_util::{Stream, StreamExt, stream::iter};
+  use futures_util::{FutureExt, Stream, StreamExt, stream::iter};
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
   use tokio::sync::mpsc;
   use tokio_stream::wrappers::ReceiverStream;
+
+  struct Lease(Arc<AtomicUsize>);
+
+  impl Drop for Lease {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
 
   fn channel<T>() -> (mpsc::Sender<T>, impl Stream<Item = T>) {
     let (tx, rx) = mpsc::channel(16);
@@ -597,5 +785,110 @@ mod tests {
 
     drop(source);
     driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn factory_retry_reconstructs_and_preserves_values() {
+    let activations = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&activations);
+    let released = Arc::clone(&drops);
+    let spec = crate::streams::OperationSpec::new(move || {
+      let attempt = observed.fetch_add(1, Ordering::SeqCst);
+      Ok((
+        Lease(Arc::clone(&released)),
+        Box::pin(iter([Ok(attempt), Err("retry")])) as crate::streams::BoxStream<_>,
+      ))
+    });
+    let wrapped = spec.retry(2, |error| *error == "retry");
+    let clone = wrapped.clone();
+    drop(wrapped.activate());
+    assert_eq!(activations.load(Ordering::SeqCst), 0);
+
+    assert_eq!(
+      clone.activate().collect::<Vec<_>>().await,
+      vec![Ok(0usize), Ok(1usize), Ok(2usize), Err("retry")]
+    );
+    assert_eq!(activations.load(Ordering::SeqCst), 3);
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
+
+    let repeated = crate::streams::OperationSpec::new(|| {
+      Ok((
+        (),
+        Box::pin(iter([Ok::<_, &'static str>(7usize)])) as crate::streams::BoxStream<_>,
+      ))
+    })
+    .repeat(1);
+    assert_eq!(
+      repeated.activate().collect::<Vec<_>>().await,
+      vec![Ok(7usize), Ok(7usize)]
+    );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn factory_timeout_starts_on_first_poll_and_drops_child() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let released = Arc::clone(&drops);
+    let spec = crate::streams::OperationSpec::new(move || {
+      Ok((
+        Lease(Arc::clone(&released)),
+        Box::pin(futures_util::stream::pending()) as crate::streams::BoxStream<Result<u8, _>>,
+      ))
+    });
+    let wrapped = spec.timeout(Duration::from_secs(5), "timeout");
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let mut execution = wrapped.activate();
+    assert!(execution.next().now_or_never().is_none());
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(execution.next().await, Some(Err("timeout")));
+    assert_eq!(execution.next().await, None);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn shared_factory_is_inert_bounded_and_last_drop_cancels_child() {
+    let activations = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let sender = Arc::new(std::sync::Mutex::new(None));
+    let observed = Arc::clone(&activations);
+    let released = Arc::clone(&drops);
+    let captured = Arc::clone(&sender);
+    let spec = crate::streams::OperationSpec::new(move || {
+      observed.fetch_add(1, Ordering::SeqCst);
+      let (tx, rx) = mpsc::unbounded_channel();
+      *captured.lock().unwrap() = Some(tx);
+      Ok((
+        Lease(Arc::clone(&released)),
+        Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
+          as crate::streams::BoxStream<Result<u8, &'static str>>,
+      ))
+    });
+    let shared = spec.share(2);
+    let clone = shared.clone();
+    assert_eq!(activations.load(Ordering::SeqCst), 0);
+    let mut fast = shared.activate();
+    let mut slow = clone.activate();
+    assert!(fast.next().now_or_never().is_none());
+    assert!(slow.next().now_or_never().is_none());
+    tokio::task::yield_now().await;
+    assert_eq!(activations.load(Ordering::SeqCst), 1);
+
+    let tx = sender.lock().unwrap().as_ref().unwrap().clone();
+    tx.send(Ok(0)).unwrap();
+    assert_eq!(fast.next().await, Some(Ok(0)));
+    assert_eq!(slow.next().await, Some(Ok(0)));
+    for value in 1..=4 {
+      tx.send(Ok(value)).unwrap();
+      assert_eq!(fast.next().await, Some(Ok(value)));
+    }
+    assert!(matches!(
+      slow.next().await,
+      Some(Err(crate::streams::ShareError::Lagged { missed: 2 }))
+    ));
+    drop(fast);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(slow);
+    tokio::task::yield_now().await;
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
   }
 }

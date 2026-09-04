@@ -8,8 +8,11 @@ use std::pin::Pin;
 
 /// Heap-allocated, sendable stream used to erase a source's concrete type.
 ///
-/// The rxjs `Observable<T>` this crate maps onto: a value you can subscribe to
-/// exactly once, that yields `T` until it completes.
+/// One type-erased, single-subscription execution stream.
+///
+/// Unlike an RxJS `Observable`, this value is not a reusable factory. Use
+/// [`OperationSpec`](crate::streams::OperationSpec) when each subscription must
+/// construct fresh operation state.
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send + 'static>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

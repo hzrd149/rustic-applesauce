@@ -62,12 +62,13 @@ pub use driver::{Driver, DriverError, DriverStopped, Shutdown};
 pub(crate) use multicast::{Latest, Multicast, Replay};
 pub use operation::{Operation, OperationSpec};
 pub use operators::{
-  combine_latest, distinct_until_changed, ignore_lag, retry, share, share_replay, start_with,
-  switch_map, tap, with_latest_from,
+  SharedOperationSpec, combine_latest, distinct_until_changed, factory_repeat, factory_retry,
+  factory_tap, factory_timeout, ignore_lag, retry, share, share_replay, start_with, switch_map,
+  tap, with_latest_from,
 };
 pub use read::{
   AdmissionError, BoxStream, Capacity, CapacityError, Source, StreamError, strict_on_lag,
 };
-pub use share::{ResetPolicy, ShareConfig, Shared};
+pub use share::{ResetPolicy, ShareConfig, ShareError, Shared, SharedView};
 pub use transform::{Multiplex, MultiplexEvent, MultiplexParent};
 pub use write::{Duplex, SendError, Sender};
