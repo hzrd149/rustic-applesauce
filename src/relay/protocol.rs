@@ -37,6 +37,11 @@ pub trait ParentSignal {
   fn terminal(&self) -> bool {
     self.disconnected()
   }
+
+  /// Whether this value reports explicit cancellation of the owning tree.
+  fn cancelled(&self) -> bool {
+    false
+  }
 }
 
 impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
@@ -61,6 +66,12 @@ impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
   fn terminal(&self) -> bool {
     match self {
       Self::Inner(parent) => parent.terminal(),
+    }
+  }
+
+  fn cancelled(&self) -> bool {
+    match self {
+      Self::Inner(parent) => parent.cancelled(),
     }
   }
 }
@@ -89,6 +100,10 @@ impl ParentSignal for ManagedSocketEvent {
       self,
       Self::Connection(ConnectionEvent::Disconnected { .. } | ConnectionEvent::Cancelled)
     )
+  }
+
+  fn cancelled(&self) -> bool {
+    matches!(self, Self::Connection(ConnectionEvent::Cancelled))
   }
 }
 
@@ -372,6 +387,57 @@ pub enum RequestEvent {
   /// The relay closed the request with its reason.
   Closed { message: String },
 }
+
+/// The relay's acknowledgement for one immutable event identifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishAck {
+  /// Whether the relay reports accepting the event.
+  pub accepted: bool,
+  /// The relay-controlled acknowledgement message, retained verbatim.
+  pub message: String,
+}
+
+/// Concrete failure terminating one publish attempt.
+#[derive(Clone, Debug)]
+pub enum PublishError<P> {
+  /// The outbound EVENT could not be admitted by the socket.
+  Admission(SendError),
+  /// The backend cannot provide correlated NIP-01 acknowledgements.
+  CapabilityMissing(RelayCapability),
+  /// The bounded reply view lost values after EVENT admission.
+  Lagged { missed: u64 },
+  /// The owning transport explicitly cancelled the admitted attempt.
+  Cancelled(P),
+  /// The transport definitively ended this operation before acknowledgement.
+  Transport(P),
+  /// The admitted EVENT may have been persisted before transport loss.
+  Indeterminate { cause: P },
+  /// No correlated acknowledgement arrived before the deadline.
+  Timeout { duration: Duration },
+}
+
+impl<P: fmt::Debug> fmt::Display for PublishError<P> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Admission(error) => write!(f, "publish admission failed: {error}"),
+      Self::CapabilityMissing(capability) => {
+        write!(f, "relay capability is missing: {capability:?}")
+      }
+      Self::Lagged { missed } => write!(f, "publish missed {missed} relay values"),
+      Self::Cancelled(parent) => write!(f, "publish was cancelled: {parent:?}"),
+      Self::Transport(parent) => write!(f, "publish transport terminated: {parent:?}"),
+      Self::Indeterminate { cause } => {
+        write!(
+          f,
+          "publish outcome is indeterminate after admission: {cause:?}"
+        )
+      }
+      Self::Timeout { duration } => write!(f, "publish timed out after {duration:?}"),
+    }
+  }
+}
+
+impl<P: fmt::Debug> std::error::Error for PublishError<P> {}
 
 /// Concrete failure terminating one relay operation.
 #[derive(Clone, Debug)]
@@ -1021,8 +1087,96 @@ impl<S: TypedRelaySocket> Relay<S> {
     self.req_with_mode(filters, ReqMode::Request)
   }
 
-  /// Opens a publication stream correlated by event ID.
-  pub fn publish(&self, event: Event) -> BoxStream<PublishEvent<S::ParentEvent>> {
+  /// Creates a one-attempt publication factory using the default deadline.
+  ///
+  /// This convenience never retries. A transport loss after admission is
+  /// indeterminate because the relay may already have persisted the event.
+  pub fn publish(
+    &self,
+    event: Event,
+  ) -> OperationSpec<PublishAck, PublishError<S::ParentEvent>, ()> {
+    self.publish_with_timeout(event, self.config.publish_timeout)
+  }
+
+  /// Creates a one-attempt publication factory with a deadline override.
+  pub fn publish_with_timeout(
+    &self,
+    event: Event,
+    timeout: Duration,
+  ) -> OperationSpec<PublishAck, PublishError<S::ParentEvent>, ()> {
+    assert!(!timeout.is_zero(), "publish timeout must be non-zero");
+    self
+      .publish_attempt(event)
+      .timeout(timeout, PublishError::Timeout { duration: timeout })
+  }
+
+  /// Creates the atomic, deadline-free publish attempt used for explicit composition.
+  ///
+  /// Applying generic retry to this factory is intentionally possible, but may
+  /// replay an EVENT whose prior admitted attempt has an indeterminate outcome.
+  pub fn publish_attempt(
+    &self,
+    event: Event,
+  ) -> OperationSpec<PublishAck, PublishError<S::ParentEvent>, ()> {
+    let socket = self.socket.clone();
+    OperationSpec::new(move || {
+      if !socket.capabilities().publish_ack {
+        return Err(PublishError::CapabilityMissing(RelayCapability::PublishAck));
+      }
+      let event = event.clone();
+      let event_id = event.id.clone();
+      // Open the view before admission so an immediate OK cannot race past it.
+      let mut events = socket.relay_events();
+      let operation_socket = socket.clone();
+      let values = stream! {
+        operation_socket
+          .send_event(event)
+          .await
+          .map_err(PublishError::Admission)?;
+
+        while let Some(incoming) = events.next().await {
+          match incoming {
+            RelayEvent::Parent(parent) if parent.stream_error().is_some() => {
+              let missed = match parent.stream_error() {
+                Some(StreamError::Lagged { missed }) => missed,
+                None => unreachable!("guard established a stream error"),
+              };
+              yield Err(PublishError::Lagged { missed });
+              return;
+            }
+            RelayEvent::Parent(parent) if parent.cancelled() => {
+              yield Err(PublishError::Cancelled(parent));
+              return;
+            }
+            RelayEvent::Parent(parent) if parent.disconnected() => {
+              yield Err(PublishError::Indeterminate { cause: parent });
+              return;
+            }
+            RelayEvent::Parent(parent)
+              if parent.terminal() || parent.operation_finished(&event_id) =>
+            {
+              yield Err(PublishError::Transport(parent));
+              return;
+            }
+            RelayEvent::Message(RelayMessage::Ok {
+              event_id: incoming_id,
+              accepted,
+              message,
+            }) if incoming_id == event_id => {
+              yield Ok(PublishAck { accepted, message });
+              return;
+            }
+            RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
+          }
+        }
+      };
+      Ok(((), Box::pin(values)))
+    })
+  }
+
+  /// Opens the legacy publication event stream.
+  #[cfg(test)]
+  fn legacy_publish(&self, event: Event) -> BoxStream<PublishEvent<S::ParentEvent>> {
     let socket = self.socket.clone();
     let capabilities = socket.capabilities();
     let event_id = event.id.clone();
@@ -1129,11 +1283,25 @@ mod tests {
   enum TreeEvent {
     Opened,
     Disconnected,
+    Cancelled,
+    Finished(String),
   }
 
   impl ParentSignal for TreeEvent {
     fn disconnected(&self) -> bool {
       matches!(self, Self::Disconnected)
+    }
+
+    fn operation_finished(&self, operation: &str) -> bool {
+      matches!(self, Self::Finished(id) if id == operation)
+    }
+
+    fn terminal(&self) -> bool {
+      matches!(self, Self::Disconnected | Self::Cancelled)
+    }
+
+    fn cancelled(&self) -> bool {
+      matches!(self, Self::Cancelled)
     }
   }
 
@@ -1143,6 +1311,8 @@ mod tests {
     sends: Arc<Mutex<Vec<String>>>,
     close_ids: Arc<Mutex<Vec<String>>>,
     fail_req: Arc<AtomicBool>,
+    fail_publish: Arc<AtomicBool>,
+    published: Arc<Mutex<Vec<String>>>,
     close_failure: Arc<AtomicU64>,
     shutdown_calls: Arc<AtomicU64>,
     view_calls: Arc<AtomicU64>,
@@ -1186,8 +1356,16 @@ mod tests {
         _ => Ok(()),
       }
     }
-    fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
-      Box::pin(async { Ok(()) })
+    fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
+      let fail_publish = self.fail_publish.clone();
+      let published = self.published.clone();
+      Box::pin(async move {
+        if fail_publish.load(Ordering::Relaxed) {
+          return Err(SendError::Stopped);
+        }
+        published.lock().unwrap().push(event.id);
+        Ok(())
+      })
     }
     fn capabilities(&self) -> RelayCapabilities {
       RelayCapabilities::WIRE
@@ -1218,6 +1396,8 @@ mod tests {
         sends: Arc::new(Mutex::new(Vec::new())),
         close_ids: Arc::new(Mutex::new(Vec::new())),
         fail_req: Arc::new(AtomicBool::new(false)),
+        fail_publish: Arc::new(AtomicBool::new(false)),
+        published: Arc::new(Mutex::new(Vec::new())),
         close_failure: Arc::new(AtomicU64::new(0)),
         shutdown_calls: Arc::new(AtomicU64::new(0)),
         view_calls: Arc::new(AtomicU64::new(0)),
@@ -1455,6 +1635,175 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn concurrent_publish_acknowledgements_route_by_event_id() {
+    let (socket, senders) = finite_socket_with_streams(2);
+    let relay = Relay::new(socket.clone());
+    let mut first = relay.publish(event("first-id")).activate();
+    let mut second = relay.publish(event("second-id")).activate();
+    activate_until_pending(&mut first).await;
+    activate_until_pending(&mut second).await;
+
+    senders[0]
+      .send(RelayEvent::Message(RelayMessage::Ok {
+        event_id: "second-id".into(),
+        accepted: false,
+        message: "belongs elsewhere".into(),
+      }))
+      .await
+      .unwrap();
+    senders[0]
+      .send(RelayEvent::Message(RelayMessage::Ok {
+        event_id: "first-id".into(),
+        accepted: true,
+        message: "stored".into(),
+      }))
+      .await
+      .unwrap();
+    senders[1]
+      .send(RelayEvent::Message(RelayMessage::Ok {
+        event_id: "second-id".into(),
+        accepted: false,
+        message: "blocked".into(),
+      }))
+      .await
+      .unwrap();
+
+    assert!(matches!(
+      first.next().await,
+      Some(Ok(PublishAck { accepted: true, message })) if message == "stored"
+    ));
+    assert!(first.next().await.is_none());
+    assert!(matches!(
+      second.next().await,
+      Some(Ok(PublishAck { accepted: false, message })) if message == "blocked"
+    ));
+    assert!(second.next().await.is_none());
+    assert_eq!(
+      socket.published.lock().unwrap().as_slice(),
+      &["first-id", "second-id"]
+    );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn publish_failure_phase_is_typed_and_indeterminate_after_admission() {
+    assert_eq!(
+      RelayConfig::default().publish_timeout,
+      Duration::from_secs(15)
+    );
+
+    let (admission_socket, _events) = finite_socket();
+    admission_socket.fail_publish.store(true, Ordering::Relaxed);
+    let mut admission = Relay::new(admission_socket)
+      .publish(event("admission"))
+      .activate();
+    assert!(matches!(
+      admission.next().await,
+      Some(Err(PublishError::Admission(SendError::Stopped)))
+    ));
+
+    let (timeout_socket, _events) = finite_socket();
+    let mut timeout = Relay::new(timeout_socket)
+      .publish_with_timeout(event("timeout"), Duration::from_secs(3))
+      .activate();
+    activate_until_pending(&mut timeout).await;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(matches!(
+      timeout.next().await,
+      Some(Err(PublishError::Timeout { duration })) if duration == Duration::from_secs(3)
+    ));
+
+    let (cancel_socket, cancel_events) = finite_socket();
+    let mut cancelled = Relay::new(cancel_socket)
+      .publish(event("cancelled"))
+      .activate();
+    activate_until_pending(&mut cancelled).await;
+    cancel_events
+      .send(RelayEvent::Parent(TreeEvent::Cancelled))
+      .await
+      .unwrap();
+    assert!(matches!(
+      cancelled.next().await,
+      Some(Err(PublishError::Cancelled(TreeEvent::Cancelled)))
+    ));
+
+    let (finished_socket, finished_events) = finite_socket();
+    let mut finished = Relay::new(finished_socket)
+      .publish(event("finished"))
+      .activate();
+    activate_until_pending(&mut finished).await;
+    finished_events
+      .send(RelayEvent::Parent(TreeEvent::Finished("finished".into())))
+      .await
+      .unwrap();
+    assert!(matches!(
+      finished.next().await,
+      Some(Err(PublishError::Transport(TreeEvent::Finished(id)))) if id == "finished"
+    ));
+
+    let (lost_socket, lost_events) = finite_socket();
+    let mut lost = Relay::new(lost_socket).publish(event("lost")).activate();
+    activate_until_pending(&mut lost).await;
+    lost_events
+      .send(RelayEvent::Parent(TreeEvent::Disconnected))
+      .await
+      .unwrap();
+    assert!(matches!(
+      lost.next().await,
+      Some(Err(PublishError::Indeterminate {
+        cause: TreeEvent::Disconnected
+      }))
+    ));
+  }
+
+  #[tokio::test]
+  async fn convenience_publish_never_replays_but_explicit_retry_can() {
+    let (single_socket, single_events) = finite_socket();
+    let mut single = Relay::new(single_socket.clone())
+      .publish(event("single"))
+      .activate();
+    activate_until_pending(&mut single).await;
+    single_events
+      .send(RelayEvent::Parent(TreeEvent::Disconnected))
+      .await
+      .unwrap();
+    assert!(matches!(
+      single.next().await,
+      Some(Err(PublishError::Indeterminate { .. }))
+    ));
+    assert!(single.next().await.is_none());
+    assert_eq!(single_socket.published.lock().unwrap().len(), 1);
+
+    let (retry_socket, retry_events) = finite_socket_with_streams(2);
+    let retry_spec = Relay::new(retry_socket.clone())
+      .publish_attempt(event("explicit"))
+      .retry(1, |error| {
+        matches!(error, PublishError::Indeterminate { .. })
+      });
+    let mut retried = retry_spec.activate();
+    activate_until_pending(&mut retried).await;
+    retry_events[0]
+      .send(RelayEvent::Parent(TreeEvent::Disconnected))
+      .await
+      .unwrap();
+    assert!(retried.next().now_or_never().is_none());
+    tokio::task::yield_now().await;
+    assert_eq!(retry_socket.published.lock().unwrap().len(), 2);
+    retry_events[1]
+      .send(RelayEvent::Message(RelayMessage::Ok {
+        event_id: "explicit".into(),
+        accepted: true,
+        message: "stored, perhaps twice".into(),
+      }))
+      .await
+      .unwrap();
+    assert!(matches!(
+      retried.next().await,
+      Some(Ok(PublishAck { accepted: true, .. }))
+    ));
+    assert!(retried.next().await.is_none());
+  }
+
+  #[tokio::test]
   async fn retry_rebuilds_disposed_session_tree_without_generation_ids() {
     let (first, first_events) = finite_socket();
     let mut request = Relay::new(first.clone()).legacy_request(vec![Filter::default()]);
@@ -1578,7 +1927,7 @@ mod tests {
       other => panic!("expected request admission, got {other:?}"),
     };
     let event = event("unrelated");
-    let mut publication = relay.publish(event);
+    let mut publication = relay.legacy_publish(event);
     assert!(matches!(
       publication.next().await,
       Some(PublishEvent::Sent { .. })
@@ -1652,7 +2001,7 @@ mod tests {
   #[tokio::test]
   async fn terminal_publication_cannot_consume_replacement_acknowledgement() {
     let (first, first_events) = finite_socket();
-    let mut publication = Relay::new(first).publish(event("shared-id"));
+    let mut publication = Relay::new(first).legacy_publish(event("shared-id"));
     assert!(matches!(
       publication.next().await,
       Some(PublishEvent::Sent { .. })
@@ -1672,7 +2021,7 @@ mod tests {
     assert!(publication.next().await.is_none());
 
     let (replacement, replacement_events) = finite_socket();
-    let mut retried = Relay::new(replacement).publish(event("shared-id"));
+    let mut retried = Relay::new(replacement).legacy_publish(event("shared-id"));
     assert!(matches!(
       retried.next().await,
       Some(PublishEvent::Sent { .. })
