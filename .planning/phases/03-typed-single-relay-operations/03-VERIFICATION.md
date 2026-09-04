@@ -5,6 +5,11 @@ status: gaps_found
 score: 7/8 must-haves verified
 behavior_unverified: 0
 overrides_applied: 0
+overrides:
+  - must_have: "A live subscription resends exactly one REQ in each new connection epoch and does not automatically retry a relay-declared CLOSED operation."
+    reason: "Phase 3 discussion decisions D-06 and D-09 intentionally supersede automatic epoch resubscription with one atomic activation per transport session; the reconciled ROADMAP criterion 2 and NIP1-03 require typed terminal transport loss and explicit retry or repeat reconstruction."
+    accepted_by: "user via Phase 3 discussion D-09"
+    accepted_at: "2026-09-04T00:00:00Z"
 decision_coverage:
   honored: 22
   total: 22
