@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -361,6 +362,17 @@ pub enum SubscriptionEvent {
   Closed { message: String },
 }
 
+/// Values emitted by one finite request activation.
+#[derive(Clone, Debug)]
+pub enum RequestEvent {
+  /// An event correlated to this activation's subscription identifier.
+  Event(Event),
+  /// The relay completed the stored-event result set.
+  Eose,
+  /// The relay closed the request with its reason.
+  Closed { message: String },
+}
+
 /// Concrete failure terminating one relay operation.
 #[derive(Clone, Debug)]
 pub enum RelayOperationError<P> {
@@ -372,6 +384,8 @@ pub enum RelayOperationError<P> {
   Lagged { missed: u64 },
   /// The owning transport emitted a terminal parent value.
   Transport(P),
+  /// The operation did not reach its protocol terminal before its deadline.
+  Timeout { duration: Duration },
 }
 
 /// A nonfatal relay-wide diagnostic emitted independently of operations.
@@ -437,6 +451,7 @@ impl<P: fmt::Debug> fmt::Display for RelayOperationError<P> {
       }
       Self::Lagged { missed } => write!(f, "subscription missed {missed} relay values"),
       Self::Transport(parent) => write!(f, "transport terminated: {parent:?}"),
+      Self::Timeout { duration } => write!(f, "operation timed out after {duration:?}"),
     }
   }
 }
@@ -660,12 +675,63 @@ pub enum PublishEvent<P> {
 /// Functional NIP-01 operation layer over a typed relay socket.
 pub struct Relay<S> {
   socket: S,
+  config: RelayConfig,
+}
+
+/// Default deadlines applied by the relay convenience operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayConfig {
+  /// Whole-operation deadline for a finite request.
+  pub request_timeout: Duration,
+  /// Deadline for a publish acknowledgement.
+  pub publish_timeout: Duration,
+}
+
+impl Default for RelayConfig {
+  fn default() -> Self {
+    Self {
+      request_timeout: Duration::from_secs(30),
+      publish_timeout: Duration::from_secs(15),
+    }
+  }
+}
+
+impl RelayConfig {
+  /// Replaces the finite request deadline.
+  pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+    assert!(!timeout.is_zero(), "request timeout must be non-zero");
+    self.request_timeout = timeout;
+    self
+  }
+
+  /// Replaces the publish acknowledgement deadline.
+  pub fn with_publish_timeout(mut self, timeout: Duration) -> Self {
+    assert!(!timeout.is_zero(), "publish timeout must be non-zero");
+    self.publish_timeout = timeout;
+    self
+  }
 }
 
 impl<S> Relay<S> {
   /// Creates a relay over the supplied typed socket stack.
   pub fn new(socket: S) -> Self {
-    Self { socket }
+    Self {
+      socket,
+      config: RelayConfig::default(),
+    }
+  }
+
+  /// Creates a relay with explicit operation defaults.
+  pub fn with_config(socket: S, config: RelayConfig) -> Self {
+    assert!(
+      !config.request_timeout.is_zero(),
+      "request timeout must be non-zero"
+    );
+    assert!(
+      !config.publish_timeout.is_zero(),
+      "publish timeout must be non-zero"
+    );
+    Self { socket, config }
   }
 
   /// Returns the typed socket beneath this operation layer.
@@ -780,9 +846,99 @@ impl<S: TypedRelaySocket> Relay<S> {
     self.req_with_mode(filters, ReqMode::Subscribe)
   }
 
-  /// Opens a finite stream that completes immediately after EOSE.
-  pub fn request(&self, filters: Vec<Filter>) -> BoxStream<ReqEvent<S::ParentEvent>> {
-    self.req_with_mode(filters, ReqMode::Request)
+  /// Creates an inert finite request using the relay's default deadline.
+  pub fn request(
+    &self,
+    filters: Vec<Filter>,
+  ) -> OperationSpec<RequestEvent, RelayOperationError<S::ParentEvent>, ()> {
+    self.request_with_timeout(filters, self.config.request_timeout)
+  }
+
+  /// Creates an inert finite request with a per-operation deadline override.
+  pub fn request_with_timeout(
+    &self,
+    filters: Vec<Filter>,
+    timeout: Duration,
+  ) -> OperationSpec<RequestEvent, RelayOperationError<S::ParentEvent>, ()> {
+    assert!(!timeout.is_zero(), "request timeout must be non-zero");
+    self
+      .request_attempt(filters)
+      .timeout(timeout, RelayOperationError::Timeout { duration: timeout })
+  }
+
+  fn request_attempt(
+    &self,
+    filters: Vec<Filter>,
+  ) -> OperationSpec<RequestEvent, RelayOperationError<S::ParentEvent>, CloseReqOnDrop<S>> {
+    let socket = self.socket.clone();
+    OperationSpec::new(move || {
+      let capabilities = socket.capabilities();
+      if filters.len() > 1 && !capabilities.multiple_filters {
+        return Err(RelayOperationError::CapabilityMissing(
+          RelayCapability::MultipleFilters,
+        ));
+      }
+      if !capabilities.eose {
+        return Err(RelayOperationError::CapabilityMissing(
+          RelayCapability::Eose,
+        ));
+      }
+      if !capabilities.closed_reason {
+        return Err(RelayOperationError::CapabilityMissing(
+          RelayCapability::ClosedReason,
+        ));
+      }
+      let id = format!(
+        "rust-streams:{}",
+        NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
+      );
+      let mut events = socket.relay_events();
+      let close = CloseReqOnDrop::new(socket.clone(), id.clone());
+      let cleanup = close.state.clone();
+      let operation_socket = socket.clone();
+      let operation_filters = filters.clone();
+      let operation_id = id.clone();
+      let values = stream! {
+        operation_socket
+          .send_req(operation_id.clone(), operation_filters, ReqMode::Request)
+          .await
+          .map_err(RelayOperationError::Admission)?;
+        cleanup.lock().unwrap().armed = true;
+        while let Some(incoming) = events.next().await {
+          match incoming {
+            RelayEvent::Parent(parent) if parent.stream_error().is_some() => {
+              let missed = match parent.stream_error() {
+                Some(StreamError::Lagged { missed }) => missed,
+                None => unreachable!("guard established a stream error"),
+              };
+              yield Err(RelayOperationError::Lagged { missed });
+              return;
+            }
+            RelayEvent::Parent(parent)
+              if parent.terminal() || parent.operation_finished(&operation_id) =>
+            {
+              cleanup.lock().unwrap().armed = false;
+              yield Err(RelayOperationError::Transport(parent));
+              return;
+            }
+            RelayEvent::Message(RelayMessage::Event { id, event }) if id == operation_id => {
+              yield Ok(RequestEvent::Event(event));
+            }
+            RelayEvent::Message(RelayMessage::Eose { id }) if id == operation_id => {
+              yield Ok(RequestEvent::Eose);
+              return;
+            }
+            RelayEvent::Message(RelayMessage::Closed { id, message }) if id == operation_id => {
+              cleanup.lock().unwrap().armed = false;
+              yield Ok(RequestEvent::Closed { message });
+              return;
+            }
+            RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
+          }
+        }
+      };
+      Ok((close, Box::pin(values)))
+    })
   }
 
   fn req_with_mode(
@@ -858,6 +1014,11 @@ impl<S: TypedRelaySocket> Relay<S> {
         }
       }
     })
+  }
+
+  #[cfg(test)]
+  fn legacy_request(&self, filters: Vec<Filter>) -> BoxStream<ReqEvent<S::ParentEvent>> {
+    self.req_with_mode(filters, ReqMode::Request)
   }
 
   /// Opens a publication stream correlated by event ID.
@@ -957,7 +1118,7 @@ impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use futures_util::{Stream, StreamExt};
+  use futures_util::{FutureExt, Stream, StreamExt};
   use std::collections::VecDeque;
   use std::pin::Pin;
   use std::sync::atomic::AtomicBool;
@@ -1177,9 +1338,126 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn finite_request_eose_closes_and_completes() {
+    let (socket, events) = finite_socket();
+    let mut request = Relay::new(socket.clone())
+      .request(vec![Filter::default()])
+      .activate();
+    activate_until_pending(&mut request).await;
+    let id = socket.sends.lock().unwrap()[0].clone();
+    events
+      .send(RelayEvent::Message(RelayMessage::Event {
+        id: id.clone(),
+        event: event("match"),
+      }))
+      .await
+      .unwrap();
+    events
+      .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
+      .await
+      .unwrap();
+
+    assert!(matches!(
+      request.next().await,
+      Some(Ok(RequestEvent::Event(Event { id, .. }))) if id == "match"
+    ));
+    assert!(matches!(request.next().await, Some(Ok(RequestEvent::Eose))));
+    assert!(request.next().await.is_none());
+    assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn request_deadline_covers_events_until_eose() {
+    assert_eq!(
+      RelayConfig::default().request_timeout,
+      Duration::from_secs(30)
+    );
+    let (socket, events) = finite_socket();
+    let mut request = Relay::new(socket.clone())
+      .request_with_timeout(vec![Filter::default()], Duration::from_secs(10))
+      .activate();
+    activate_until_pending(&mut request).await;
+    let id = socket.sends.lock().unwrap()[0].clone();
+    tokio::time::advance(Duration::from_secs(7)).await;
+    events
+      .send(RelayEvent::Message(RelayMessage::Event {
+        id,
+        event: event("late"),
+      }))
+      .await
+      .unwrap();
+    assert!(matches!(
+      request.next().await,
+      Some(Ok(RequestEvent::Event(_)))
+    ));
+    assert!(request.next().now_or_never().is_none());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(matches!(
+      request.next().await,
+      Some(Err(RelayOperationError::Timeout { duration })) if duration == Duration::from_secs(10)
+    ));
+    assert!(request.next().await.is_none());
+    assert_eq!(socket.close_ids.lock().unwrap().len(), 1);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn retried_request_gets_fresh_complete_state() {
+    let (socket, senders) = finite_socket_with_streams(2);
+    let relay = Relay::with_config(
+      socket.clone(),
+      RelayConfig::default().with_request_timeout(Duration::from_secs(5)),
+    );
+    let spec = relay.request(vec![Filter::default()]).retry(1, |error| {
+      matches!(error, RelayOperationError::Timeout { .. })
+    });
+    let mut request = spec.activate();
+    activate_until_pending(&mut request).await;
+    let first_id = socket.sends.lock().unwrap()[0].clone();
+    senders[0]
+      .send(RelayEvent::Message(RelayMessage::Event {
+        id: first_id.clone(),
+        event: event("first"),
+      }))
+      .await
+      .unwrap();
+    assert!(matches!(
+      request.next().await,
+      Some(Ok(RequestEvent::Event(Event { id, .. }))) if id == "first"
+    ));
+    assert!(request.next().now_or_never().is_none());
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(request.next().now_or_never().is_none());
+    tokio::task::yield_now().await;
+    let ids = socket.sends.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(socket.view_calls.load(Ordering::Relaxed), 2);
+    senders[1]
+      .send(RelayEvent::Message(RelayMessage::Event {
+        id: ids[1].clone(),
+        event: event("second"),
+      }))
+      .await
+      .unwrap();
+    senders[1]
+      .send(RelayEvent::Message(RelayMessage::Eose {
+        id: ids[1].clone(),
+      }))
+      .await
+      .unwrap();
+    assert!(matches!(
+      request.next().await,
+      Some(Ok(RequestEvent::Event(Event { id, .. }))) if id == "second"
+    ));
+    assert!(matches!(request.next().await, Some(Ok(RequestEvent::Eose))));
+    assert!(request.next().await.is_none());
+    assert_eq!(socket.close_ids.lock().unwrap().len(), 2);
+  }
+
+  #[tokio::test]
   async fn retry_rebuilds_disposed_session_tree_without_generation_ids() {
     let (first, first_events) = finite_socket();
-    let mut request = Relay::new(first.clone()).request(vec![Filter::default()]);
+    let mut request = Relay::new(first.clone()).legacy_request(vec![Filter::default()]);
     assert!(matches!(
       request.next().await,
       Some(ReqEvent::Opened { .. })
@@ -1209,7 +1487,7 @@ mod tests {
     assert_eq!(first.sends.lock().unwrap().len(), 1);
 
     let (replacement, replacement_events) = finite_socket();
-    let mut retried = Relay::new(replacement.clone()).request(vec![Filter::default()]);
+    let mut retried = Relay::new(replacement.clone()).legacy_request(vec![Filter::default()]);
     assert!(matches!(
       retried.next().await,
       Some(ReqEvent::Opened { .. })
@@ -1231,7 +1509,7 @@ mod tests {
   #[tokio::test]
   async fn finite_request_eose_sends_close_before_completion() {
     let (socket, events) = finite_socket();
-    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    let mut request = Relay::new(socket.clone()).legacy_request(vec![Filter::default()]);
     let id = match request.next().await {
       Some(ReqEvent::Opened { id }) => id,
       other => panic!("expected request admission, got {other:?}"),
@@ -1264,7 +1542,7 @@ mod tests {
   async fn pre_admission_request_drop_sends_no_close() {
     let (socket, _events) = finite_socket();
     socket.fail_req.store(true, Ordering::Relaxed);
-    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    let mut request = Relay::new(socket.clone()).legacy_request(vec![Filter::default()]);
     assert!(matches!(request.next().await, Some(ReqEvent::Error(_))));
     drop(request);
     assert!(socket.close_ids.lock().unwrap().is_empty());
@@ -1294,7 +1572,7 @@ mod tests {
     let publication_events = event_senders.pop().unwrap();
     let _request_events = event_senders.pop().unwrap();
     let relay = Relay::new(socket.clone());
-    let mut request = relay.request(vec![Filter::default()]);
+    let mut request = relay.legacy_request(vec![Filter::default()]);
     let request_id = match request.next().await {
       Some(ReqEvent::Opened { id }) => id,
       other => panic!("expected request admission, got {other:?}"),
@@ -1332,7 +1610,7 @@ mod tests {
   #[tokio::test]
   async fn saturated_eose_cleanup_completes_without_socket_shutdown() {
     let (socket, events) = finite_socket();
-    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    let mut request = Relay::new(socket.clone()).legacy_request(vec![Filter::default()]);
     let id = match request.next().await {
       Some(ReqEvent::Opened { id }) => id,
       other => panic!("expected request admission, got {other:?}"),
@@ -1352,7 +1630,7 @@ mod tests {
   #[tokio::test]
   async fn stopped_driver_cleanup_is_local_and_non_panicking() {
     let (socket, _events) = finite_socket_with_streams(2);
-    let mut request = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    let mut request = Relay::new(socket.clone()).legacy_request(vec![Filter::default()]);
     let id = match request.next().await {
       Some(ReqEvent::Opened { id }) => id,
       other => panic!("expected request admission, got {other:?}"),
@@ -1363,7 +1641,7 @@ mod tests {
     assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
 
     socket.close_failure.store(0, Ordering::Relaxed);
-    let mut unrelated = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    let mut unrelated = Relay::new(socket.clone()).legacy_request(vec![Filter::default()]);
     assert!(matches!(
       unrelated.next().await,
       Some(ReqEvent::Opened { .. })

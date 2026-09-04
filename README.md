@@ -84,7 +84,7 @@ Handles are inert. A separately owned `Driver` future performs background work, 
 ```rust,no_run
 use futures_util::StreamExt;
 use rustic_applesauce::Filter;
-use rustic_applesauce::relay::{Nip01Codec, Relay, ReqEvent};
+use rustic_applesauce::relay::{Nip01Codec, Relay, RequestEvent};
 use rustic_applesauce::transport::{ConnectionConfig, managed_socket};
 
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -101,9 +101,9 @@ let mut request = relay.request(vec![Filter {
   kinds: Some(vec![1]),
   limit: Some(1),
   ..Filter::default()
-}]);
+}]).activate();
 while let Some(event) = request.next().await {
-  if matches!(event, ReqEvent::Completed) {
+  if matches!(event, Ok(RequestEvent::Eose)) {
     break;
   }
 }

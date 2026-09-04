@@ -26,7 +26,7 @@ pub async fn run(url: Option<String>, publish: bool) {
 
   let event = match tokio::time::timeout(
     Duration::from_secs(30),
-    print_request(relay.request(vec![filter])),
+    print_request(relay.request(vec![filter]).activate()),
   )
   .await
   {
