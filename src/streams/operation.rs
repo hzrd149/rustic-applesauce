@@ -71,7 +71,7 @@ impl<T, E, L> OperationSpec<T, E, L> {
   pub fn timeout(self, duration: Duration, timeout_error: E) -> OperationSpec<T, E, ()>
   where
     T: Send + 'static,
-    E: Clone + Send + Sync + 'static,
+    E: Clone + Send + 'static,
     L: Send + 'static,
   {
     crate::streams::operators::factory_timeout(self, duration, timeout_error)

@@ -31,12 +31,16 @@ pub fn factory_timeout<T, E, L>(
 ) -> OperationSpec<T, E, ()>
 where
   T: Send + 'static,
-  E: Clone + Send + Sync + 'static,
+  E: Clone + Send + 'static,
   L: Send + 'static,
 {
+  let timeout_error = Arc::new(std::sync::Mutex::new(timeout_error));
   OperationSpec::new(move || {
     let mut child = Box::pin(factory.activate());
-    let error = timeout_error.clone();
+    let error = timeout_error
+      .lock()
+      .expect("timeout error poisoned")
+      .clone();
     let values = stream! {
       let deadline = tokio::time::sleep(duration);
       tokio::pin!(deadline);
