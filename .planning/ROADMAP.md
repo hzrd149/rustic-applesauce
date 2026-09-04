@@ -154,9 +154,16 @@ Plans:
 **Plans**: 3/3 plans executed
 
 Plans:
+**Wave 1**
 
 - [x] 03-01-PLAN.md — Trace inert live subscriptions through typed routing, relay diagnostics, and cleanup.
+
+**Wave 2** *(blocked on Wave 1 completion)*
+
 - [x] 03-02-PLAN.md — Add reusable factory retry/timeout composition and finite requests.
+
+**Wave 3** *(blocked on Wave 2 completion)*
+
 - [x] 03-03-PLAN.md — Deliver typed replay-safe publishing and seal the documented public surface.
 
 ### Phase 4: Pool and Multi-Relay Composition
