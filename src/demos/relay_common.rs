@@ -1,7 +1,6 @@
 use futures_util::StreamExt;
 use rustic_applesauce::Event;
-use rustic_applesauce::relay::{PublishEvent, RequestEvent};
-use rustic_applesauce::streams::BoxStream;
+use rustic_applesauce::relay::{PublishAck, RequestEvent};
 use std::fmt::Debug;
 
 pub async fn print_request<S, E>(events: S) -> Option<Event>
@@ -33,24 +32,18 @@ where
   first
 }
 
-pub async fn print_publish<P: Debug>(mut events: BoxStream<PublishEvent<P>>) {
+pub async fn print_publish<S, E>(events: S)
+where
+  S: futures_util::Stream<Item = Result<PublishAck, E>>,
+  E: Debug,
+{
+  let mut events = Box::pin(events);
   while let Some(item) = events.next().await {
     match item {
-      PublishEvent::Parent(parent) => println!("[parent] {parent:?}"),
-      PublishEvent::Sent { event_id } => println!("[publish] sent {}", short_id(&event_id)),
-      PublishEvent::Ok { accepted, message } => {
+      Ok(PublishAck { accepted, message }) => {
         println!("[publish] OK accepted={accepted} message={message:?}")
       }
-      PublishEvent::Notice(message) => println!("[relay] NOTICE: {message}"),
-      PublishEvent::DecodeError(error) => println!("[codec] {error}"),
-      PublishEvent::CapabilityMissing(capability) => {
-        println!("[capability] {capability:?} is unavailable on this backend")
-      }
-      PublishEvent::Error(error) => println!("[publish] error: {error}"),
-      PublishEvent::Completed => {
-        println!("[publish] completed");
-        break;
-      }
+      Err(error) => println!("[publish] error: {error:?}"),
     }
   }
 }

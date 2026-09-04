@@ -114,6 +114,115 @@ driver.await??; // confirms that driver-owned cleanup completed
 # }
 ```
 
+## Typed single-relay operations
+
+Subscription, finite request, and publish methods return inert factories. Demand,
+the correlation view, identifier, and deadline begin only when an activated
+operation is first polled. Every activation is atomic to the transport session
+that admitted its `REQ` or `EVENT`; reconnecting does not silently reconstruct it.
+
+A live subscription emits `SubscriptionEvent::Eose` and keeps listening. A finite
+request emits `RequestEvent::Eose` and completes. Relay `CLOSED` is a final normal
+value carrying the relay's untrusted reason string. Dropping either operation
+cancels its local demand and makes one best-effort `CLOSE` only after admission.
+Timeouts cover the whole activation and are not reset by incoming events.
+
+```rust,no_run
+use futures_util::StreamExt;
+use rustic_applesauce::Filter;
+use rustic_applesauce::relay::{
+  Nip01Codec, Relay, RelayDiagnostic, RequestEvent, SubscriptionEvent,
+};
+use rustic_applesauce::streams::Source;
+use rustic_applesauce::transport::{ConnectionConfig, managed_socket};
+use std::time::Duration;
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let (socket, driver) = managed_socket(
+  "wss://relay.example.com",
+  ConnectionConfig::default(),
+)?;
+let driver = tokio::spawn(driver);
+let relay = Relay::new(Nip01Codec::new(socket));
+
+let live = relay.subscribe(vec![Filter::default()]);
+let finite = relay.request_with_timeout(
+  vec![Filter::default()],
+  Duration::from_secs(5),
+);
+let mut diagnostics = relay.diagnostics().events();
+let mut subscription = live.activate();
+let mut request = finite.activate();
+
+if let Some(Ok(SubscriptionEvent::Eose)) = subscription.next().await {
+  // The live subscription remains open after its stored-event prefix.
+}
+while let Some(value) = request.next().await {
+  if matches!(value, Ok(RequestEvent::Eose | RequestEvent::Closed { .. })) {
+    break;
+  }
+}
+if let Some(RelayDiagnostic::Notice { message }) = diagnostics.next().await {
+  // Escape relay-controlled text before presenting it in a UI or log.
+  let _untrusted = message;
+}
+drop(subscription); // cancellation releases demand and attempts CLOSE once
+relay.shutdown();
+driver.await??;
+# Ok(())
+# }
+```
+
+Operation failures keep admission, missing capabilities, bounded-view lag,
+transport termination, cancellation, and timeout distinct. Relay-wide `NOTICE`
+and decode diagnostics are observed through `Relay::diagnostics`, not duplicated
+into correlated operations. A finite request can explicitly use the generic
+`OperationSpec::retry`; values emitted by failed attempts remain visible, so
+callers must tolerate duplicates.
+
+Publishing a prebuilt, already-signed event emits one `PublishAck` and then
+completes. The default acknowledgement deadline is 15 seconds and
+`publish_with_timeout` overrides it. The convenience `publish` factory performs
+exactly one send attempt. A disconnect after admission is
+`PublishError::Indeterminate`: the relay may already have stored the event.
+
+```rust,no_run
+use futures_util::StreamExt;
+use rustic_applesauce::Event;
+use rustic_applesauce::relay::{Nip01Codec, PublishError, Relay};
+use rustic_applesauce::transport::{ConnectionConfig, managed_socket};
+use std::time::Duration;
+
+# async fn example(event: Event) -> Result<(), Box<dyn std::error::Error>> {
+let (socket, driver) = managed_socket(
+  "wss://relay.example.com",
+  ConnectionConfig::default(),
+)?;
+let driver = tokio::spawn(driver);
+let relay = Relay::new(Nip01Codec::new(socket));
+
+// Safe default: one attempt, with an explicit per-operation deadline.
+let acknowledgement = relay
+  .publish_with_timeout(event.clone(), Duration::from_secs(10))
+  .activate()
+  .next()
+  .await;
+
+// Advanced opt-in: this may publish twice. Replaying after an indeterminate
+// post-admission loss can duplicate an event the relay already stored.
+let mut risky_retry = relay
+  .publish_attempt(event)
+  .retry(1, |error| matches!(error, PublishError::Indeterminate { .. }))
+  .activate();
+let _ = risky_retry.next().await;
+
+let _ = acknowledgement;
+relay.shutdown();
+driver.await??;
+# Ok(())
+# }
+```
+
 ## Phase 1 source and probe audit
 
 The following ledger records each required probe as a separate disposition. The named tests live beside their implementations, use typed boundary errors, and run as part of the full quality suite.

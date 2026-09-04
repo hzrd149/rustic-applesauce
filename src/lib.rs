@@ -2,8 +2,9 @@
 //!
 //! [`streams`] holds the base read-only and duplex stream contracts every
 //! other layer is written against. [`transport`] implements them over real
-//! full-duplex connections. [`relay`] adds NIP-01 messages, operation streams,
-//! typed client operations.
+//! full-duplex connections. [`relay`] adds NIP-01 messages and typed,
+//! first-poll-lazy client operation factories. Protocol-specific types remain
+//! under their canonical module.
 
 /// Core Nostr event and filter value types.
 pub mod event;

@@ -40,9 +40,12 @@ pub async fn run(url: Option<String>, publish: bool) {
   if publish {
     if let Some(event) = event {
       println!("[demo] --publish: republishing the fetched, already-signed event");
-      if tokio::time::timeout(Duration::from_secs(15), print_publish(relay.publish(event)))
-        .await
-        .is_err()
+      if tokio::time::timeout(
+        Duration::from_secs(15),
+        print_publish(relay.publish(event).activate()),
+      )
+      .await
+      .is_err()
       {
         println!("[demo] publish timed out after 15 seconds");
       }
