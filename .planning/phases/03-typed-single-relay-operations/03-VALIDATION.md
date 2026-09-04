@@ -41,6 +41,7 @@ created: 2026-09-04
 | 03-01-02 | 03-01 | 1 | NIP1-01 | T-03-01 | Malformed and oversized wire input is rejected without panic | unit/table | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
 | 03-01-01 | 03-01 | 1 | NIP1-02 | T-03-02 | Correlation identifiers cannot cross-route messages between operations | unit/integration | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
 | 03-02-01 | 03-02 | 2 | NIP1-03 | T-03-02-02 | Explicit retry reconstructs a fresh atomic operation | unit/paused-time | `cargo test --lib streams::operators::tests --quiet` | ✅ extend existing | ⬜ pending |
+| 03-02-01 | 03-02 | 2 | NIP1-03 | T-03-02-03 | Factory sharing is first-poll lazy, bounded with typed lag, and cancels its sole child on final-subscriber drop | unit/concurrency | `cargo test --lib streams::operators::tests::shared_factory_is_inert_bounded_and_last_drop_cancels_child -- --exact --nocapture` | ❌ planned exact-name test | ⬜ pending |
 | 03-02-02 | 03-02 | 2 | NIP1-04 | T-03-02-01 | Whole-request timeout is not reset by events | unit/paused-time | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
 | 03-03-01 | 03-03 | 3 | NIP1-05 | T-03-03-01 | Publish failure classification does not trigger ambiguous replay | unit/paused-time | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
 | 03-01-01 | 03-01 | 1 | NIP1-06 | T-03-03 | N/A | unit | `cargo test --lib relay::protocol::tests --quiet` | ✅ existing basis | ⬜ pending |

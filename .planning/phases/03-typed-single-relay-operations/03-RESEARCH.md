@@ -297,18 +297,16 @@ match tokio::time::timeout(duration, wait_until_eose()).await {
 | # | Claim | Section | Risk if Wrong |
 |---|-------|---------|---------------|
 | A1 | Structural example names such as `decoded_messages`, `acquire_operation`, and `request_attempt` | Code Examples | Low; planner must choose final public/internal names. |
-| A2 | Concrete default request and publish timeout durations | Open Questions | Medium; user delegated the choice, but product expectations do not supply a target. |
+| A2 | Concrete default request and publish timeout durations | Open Questions (RESOLVED) | Resolved: 30 seconds for requests and 15 seconds for publish acknowledgements, each overridable per operation. |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-1. **What default request and publish deadlines should be locked?**
+1. **RESOLVED — What default request and publish deadlines should be locked?**
    - What we know: both are relay-level defaults with per-operation override (D-12/D-15).
-   - What's unclear: no product latency target or interoperability data specifies exact durations.
-   - Recommendation: planner selects conservative documented constants and makes paused-time tests assert configuration/override behavior rather than arguing from an unverified industry default. [ASSUMED]
-2. **Should cancellation appear as a yielded error or solely as drop semantics?**
+   - Decision: use a 30-second finite-request default and a 15-second publish-acknowledgement default, with paused-time tests covering both relay defaults and per-operation overrides. [RESOLVED]
+2. **RESOLVED — Should cancellation appear as a yielded error or solely as drop semantics?**
    - What we know: explicit driver cancellation is a concrete connection event and D-22 requires terminal lower-layer failures to propagate. The connection values are verbatim: `Opened`, `Frame { frame: Arc<SocketFrame> }`, `Disconnected { cause: Arc<ConnectionError>, will_retry: bool }`, `Cancelled`. [VERIFIED: src/transport/connection.rs:177-190]
-   - What's unclear: ordinary consumer drop cannot yield an item to that same dropped consumer.
-   - Recommendation: propagate observed driver cancellation as a typed terminal error, while documenting direct stream drop as silent caller cancellation plus best-effort cleanup.
+   - Decision: propagate cancellation observed from the driver as a concrete typed terminal operation error; direct consumer drop remains silent caller cancellation and triggers the operation's bounded best-effort cleanup without attempting to yield to the dropped consumer. [RESOLVED]
 
 ## Environment Availability
 
