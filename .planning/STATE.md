@@ -1,19 +1,19 @@
 ---
 gsd_state_version: 1.0
 milestone: v0.1.0
-current_phase: 02
-current_phase_name: Demand-Driven WebSocket Lifecycle
+current_phase: 03
+current_phase_name: Typed Single-Relay Operations
 status: executing
-stopped_at: Phase 3 context gathered
-last_updated: "2026-09-04T15:35:02.146Z"
-last_activity: 2026-09-03
-last_activity_desc: Phase 02 execution started
-state_head: 1886d1db364482359e32f5cc55f3954532346ae8
+stopped_at: Completed 03-01-PLAN.md
+last_updated: "2026-09-04T16:13:40.641Z"
+last_activity: 2026-09-04
+last_activity_desc: Completed Phase 03 Plan 01 typed subscription tracer
+state_head: 20f3861864e0a7d7a12feabe67c49930862debbc
 progress:
   total_phases: 5
   completed_phases: 2
-  total_plans: 26
-  completed_plans: 26
+  total_plans: 29
+  completed_plans: 27
   percent: 40
 ---
 
@@ -24,16 +24,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-08-29)
 
 **Core value:** Rust developers can compose reliable Nostr relay operations as lazy streams whose demand, connection lifetime, reconnection, cancellation, and backpressure behavior are explicit and predictable.
-**Current focus:** Phase 02 — Demand-Driven WebSocket Lifecycle
+**Current focus:** Phase 03 — Typed Single-Relay Operations
 
 ## Current Position
 
-Phase: 02 (Demand-Driven WebSocket Lifecycle) — EXECUTING
-Plan: 1 of 9
-Status: Executing Phase 02
-Last activity: 2026-09-03 — Phase 02 execution started
+Phase: 03 (Typed Single-Relay Operations) — EXECUTING
+Plan: 2 of 3
+Status: Ready to execute
+Last activity: 2026-09-04 — Completed Phase 03 Plan 01 typed subscription tracer
 
-Progress: [██░░░░░░░░] 20%
+Progress: [████░░░░░░] 40%
 
 ## Performance Metrics
 
@@ -75,6 +75,7 @@ Progress: [██░░░░░░░░] 20%
 | Phase 01 P17 | 4min | 2 tasks | 1 files |
 | Phase 02 P04 | 8min | 3 tasks | 2 files |
 | Phase 02 P05 | 10min | 2 tasks | 4 files |
+| Phase 03 P01 | 15min | 2 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -118,6 +119,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 02]: Only RFC 6455 code 1000 is a clean remote completion; local close is bounded by WebSocketConfig::close_timeout.
 - [Phase 02]: Connection lifecycle safety is enforced by finite tree ownership and channel disposal, not public correlation counters.
 - [Phase 02]: Relay request and publish streams terminate on their owning transport tree; retry is an explicit new operation.
+- [Phase 03]: Live subscription activation allocates its ID, routing view, and cleanup guard only on first poll.
+- [Phase 03]: Relay NOTICE and decode failures use a separate relay-wide diagnostic source.
 
 ### Pending Todos
 
@@ -136,6 +139,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-04T15:35:02.095Z
-Stopped at: Phase 3 context gathered
-Resume file: .planning/phases/03-typed-single-relay-operations/03-CONTEXT.md
+Last session: 2026-09-04T16:13:40.592Z
+Stopped at: Completed 03-01-PLAN.md
+Resume file: None
