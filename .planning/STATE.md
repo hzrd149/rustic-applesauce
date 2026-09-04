@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 03
 current_phase_name: Typed Single-Relay Operations
 status: executing
-stopped_at: Completed 03-01-PLAN.md
-last_updated: "2026-09-04T16:13:40.641Z"
+stopped_at: Completed 03-02-PLAN.md
+last_updated: "2026-09-04T16:21:47.753Z"
 last_activity: 2026-09-04
 last_activity_desc: Completed Phase 03 Plan 01 typed subscription tracer
-state_head: 20f3861864e0a7d7a12feabe67c49930862debbc
+state_head: a70859d8a95916b1ccac179f8637cace35a59c68
 progress:
   total_phases: 5
   completed_phases: 2
   total_plans: 29
-  completed_plans: 27
+  completed_plans: 28
   percent: 40
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 ## Current Position
 
 Phase: 03 (Typed Single-Relay Operations) — EXECUTING
-Plan: 2 of 3
+Plan: 3 of 3
 Status: Ready to execute
 Last activity: 2026-09-04 — Completed Phase 03 Plan 01 typed subscription tracer
 
@@ -76,6 +76,7 @@ Progress: [████░░░░░░] 40%
 | Phase 02 P04 | 8min | 3 tasks | 2 files |
 | Phase 02 P05 | 10min | 2 tasks | 4 files |
 | Phase 03 P01 | 15min | 2 tasks | 2 files |
+| Phase 03 P02 | 20min | 2 tasks | 9 files |
 
 ## Accumulated Context
 
@@ -121,6 +122,9 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 02]: Relay request and publish streams terminate on their owning transport tree; retry is an explicit new operation.
 - [Phase 03]: Live subscription activation allocates its ID, routing view, and cleanup guard only on first poll.
 - [Phase 03]: Relay NOTICE and decode failures use a separate relay-wide diagnostic source.
+- [Phase 03]: Factory retry preserves prior values and reconstructs fresh state only for caller-selected errors.
+- [Phase 03]: Finite request deadlines cover the full activation and do not reset on EVENT values.
+- [Phase 03]: Shared operation generations reset immediately after termination or zero demand.
 
 ### Pending Todos
 
@@ -139,6 +143,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-04T16:13:40.592Z
-Stopped at: Completed 03-01-PLAN.md
+Last session: 2026-09-04T16:21:47.701Z
+Stopped at: Completed 03-02-PLAN.md
 Resume file: None
