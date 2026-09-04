@@ -3,17 +3,17 @@ gsd_state_version: 1.0
 milestone: v0.1.0
 current_phase: 03
 current_phase_name: Typed Single-Relay Operations
-status: executing
-stopped_at: Completed 03-02-PLAN.md
-last_updated: "2026-09-04T16:21:47.753Z"
+status: verifying
+stopped_at: Completed 03-03-PLAN.md
+last_updated: "2026-09-04T16:28:42.089Z"
 last_activity: 2026-09-04
 last_activity_desc: Completed Phase 03 Plan 01 typed subscription tracer
-state_head: a70859d8a95916b1ccac179f8637cace35a59c68
+state_head: c2c9d05a8f03396f0a5803d967891e40b3c53148
 progress:
   total_phases: 5
   completed_phases: 2
   total_plans: 29
-  completed_plans: 28
+  completed_plans: 29
   percent: 40
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 
 Phase: 03 (Typed Single-Relay Operations) — EXECUTING
 Plan: 3 of 3
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-09-04 — Completed Phase 03 Plan 01 typed subscription tracer
 
 Progress: [████░░░░░░] 40%
@@ -77,6 +77,7 @@ Progress: [████░░░░░░] 40%
 | Phase 02 P05 | 10min | 2 tasks | 4 files |
 | Phase 03 P01 | 15min | 2 tasks | 2 files |
 | Phase 03 P02 | 20min | 2 tasks | 9 files |
+| Phase 03 P03 | 5min | 2 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -125,6 +126,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 03]: Factory retry preserves prior values and reconstructs fresh state only for caller-selected errors.
 - [Phase 03]: Finite request deadlines cover the full activation and do not reset on EVENT values.
 - [Phase 03]: Shared operation generations reset immediately after termination or zero demand.
+- [Phase 03]: Convenience publishing performs one atomic attempt and treats post-admission disconnect as indeterminate.
+- [Phase 03]: Explicit publish retry remains available only through the atomic factory with documented duplicate risk.
 
 ### Pending Todos
 
@@ -143,6 +146,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-04T16:21:47.701Z
-Stopped at: Completed 03-02-PLAN.md
+Last session: 2026-09-04T16:28:42.039Z
+Stopped at: Completed 03-03-PLAN.md
 Resume file: None

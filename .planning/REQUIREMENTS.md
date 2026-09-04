@@ -31,9 +31,9 @@ Requirements for the first publishable release. Each requirement maps to exactly
 - [x] **NIP1-02**: A consumer can open a live subscription that routes matching `EVENT`, `EOSE`, `CLOSED`, and diagnostic messages to the correct operation
 - [x] **NIP1-03**: An active live subscription resends exactly one `REQ` per new connection epoch and does not retry a relay-declared `CLOSED` response by default
 - [x] **NIP1-04**: A consumer can make a finite request that emits events and completes under a documented EOSE-and-timeout policy even when a relay remains silent
-- [ ] **NIP1-05**: A consumer can publish a prebuilt event and receive a typed `OK`, rejection, timeout, transport, or cancellation outcome correlated by event ID
+- [x] **NIP1-05**: A consumer can publish a prebuilt event and receive a typed `OK`, rejection, timeout, transport, or cancellation outcome correlated by event ID
 - [x] **NIP1-06**: Dropping or completing a REQ-based operation sends a best-effort `CLOSE`, releases demand promptly, and prevents later emission from stale operation state
-- [ ] **NIP1-07**: Publish operations are never replayed ambiguously after reconnect unless an explicit future policy opts into that behavior
+- [x] **NIP1-07**: Publish operations are never replayed ambiguously after reconnect unless an explicit future policy opts into that behavior
 
 ### Relay Pool
 
@@ -110,9 +110,9 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 | NIP1-02 | Phase 3 | Complete |
 | NIP1-03 | Phase 3 | Complete |
 | NIP1-04 | Phase 3 | Complete |
-| NIP1-05 | Phase 3 | Pending |
+| NIP1-05 | Phase 3 | Complete |
 | NIP1-06 | Phase 3 | Complete |
-| NIP1-07 | Phase 3 | Pending |
+| NIP1-07 | Phase 3 | Complete |
 | POOL-01 | Phase 4 | Pending |
 | POOL-02 | Phase 4 | Pending |
 | POOL-03 | Phase 4 | Pending |
