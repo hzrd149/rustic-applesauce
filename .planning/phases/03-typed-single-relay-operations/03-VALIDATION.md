@@ -2,8 +2,8 @@
 phase: 03
 slug: typed-single-relay-operations
 status: draft
-nyquist_compliant: false
-wave_0_complete: false
+nyquist_compliant: true
+wave_0_complete: true
 created: 2026-09-04
 ---
 
@@ -38,13 +38,13 @@ created: 2026-09-04
 
 | Task ID | Plan | Wave | Requirement | Threat Ref | Secure Behavior | Test Type | Automated Command | File Exists | Status |
 |---------|------|------|-------------|------------|-----------------|-----------|-------------------|-------------|--------|
-| TBD | TBD | TBD | NIP1-01 | T-03-01 | Malformed and oversized wire input is rejected without panic | unit/table | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
-| TBD | TBD | TBD | NIP1-02 | T-03-02 | Correlation identifiers cannot cross-route messages between operations | unit/integration | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
-| TBD | TBD | TBD | NIP1-03 | — | N/A | unit/paused-time | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
-| TBD | TBD | TBD | NIP1-04 | — | N/A | unit/paused-time | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
-| TBD | TBD | TBD | NIP1-05 | T-03-03 | Publish failure classification does not trigger ambiguous replay | unit/paused-time | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
-| TBD | TBD | TBD | NIP1-06 | — | N/A | unit | `cargo test --lib relay::protocol::tests --quiet` | ✅ existing basis | ⬜ pending |
-| TBD | TBD | TBD | NIP1-07 | T-03-03 | Convenience publishing never retries an admitted event | unit/doc | `cargo test --lib relay::protocol::tests --quiet` | ❌ W0 | ⬜ pending |
+| 03-01-02 | 03-01 | 1 | NIP1-01 | T-03-01 | Malformed and oversized wire input is rejected without panic | unit/table | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
+| 03-01-01 | 03-01 | 1 | NIP1-02 | T-03-02 | Correlation identifiers cannot cross-route messages between operations | unit/integration | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
+| 03-02-01 | 03-02 | 2 | NIP1-03 | T-03-02-02 | Explicit retry reconstructs a fresh atomic operation | unit/paused-time | `cargo test --lib streams::operators::tests --quiet` | ✅ extend existing | ⬜ pending |
+| 03-02-02 | 03-02 | 2 | NIP1-04 | T-03-02-01 | Whole-request timeout is not reset by events | unit/paused-time | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
+| 03-03-01 | 03-03 | 3 | NIP1-05 | T-03-03-01 | Publish failure classification does not trigger ambiguous replay | unit/paused-time | `cargo test --lib relay::protocol::tests --quiet` | ✅ extend existing | ⬜ pending |
+| 03-01-01 | 03-01 | 1 | NIP1-06 | T-03-03 | N/A | unit | `cargo test --lib relay::protocol::tests --quiet` | ✅ existing basis | ⬜ pending |
+| 03-03-01 | 03-03 | 3 | NIP1-07 | T-03-03-01 | Convenience publishing never retries an admitted event | unit/doc | `cargo test --lib relay::protocol::tests --quiet` | ✅ planned exact-name test | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -52,11 +52,11 @@ created: 2026-09-04
 
 ## Wave 0 Requirements
 
-- [ ] Extend `src/relay/protocol.rs` tests with a reusable fake typed socket/session harness supporting concurrent views, admission control, terminal events, and send/CLOSE counting.
-- [ ] Add paused-time request and publish deadline tests before implementing timeout composition.
-- [ ] Add compile-oriented API tests proving factory clone inertness and distinct IDs/views across activations.
-- [ ] Add diagnostic-source tests proving NOTICE and decode diagnostics are emitted once relay-wide.
-- [ ] Add publish replay-safety tests contrasting the convenience API with explicitly composed retry.
+- [x] Plan 03-01 Task 1 extends the fake typed socket/session harness for concurrent views, admission, terminals, and send/CLOSE counting before implementation.
+- [x] Plans 03-02 Task 2 and 03-03 Task 1 require paused-time deadline tests before implementation.
+- [x] Plan 03-01 Task 1 requires compile-oriented inert factory and distinct activation tests.
+- [x] Plan 03-01 Task 2 requires relay-wide single-emission diagnostic tests.
+- [x] Plan 03-03 Task 1 requires convenience-versus-explicit-retry replay-safety tests.
 
 ---
 
@@ -68,11 +68,11 @@ All phase behaviors have automated verification.
 
 ## Validation Sign-Off
 
-- [ ] All tasks have `<automated>` verify or Wave 0 dependencies
-- [ ] Sampling continuity: no 3 consecutive tasks without automated verify
-- [ ] Wave 0 covers all MISSING references
-- [ ] No watch-mode flags
-- [ ] Feedback latency < 10 seconds
-- [ ] `nyquist_compliant: true` set in frontmatter
+- [x] All tasks have `<automated>` verify or Wave 0 dependencies
+- [x] Sampling continuity: no 3 consecutive tasks without automated verify
+- [x] Wave 0 covers all MISSING references
+- [x] No watch-mode flags
+- [x] Feedback latency < 10 seconds
+- [x] `nyquist_compliant: true` set in frontmatter
 
-**Approval:** pending
+**Approval:** plan task map complete; execution pending

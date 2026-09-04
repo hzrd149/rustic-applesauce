@@ -151,7 +151,13 @@ Plans:
   4. Publishing a prebuilt event produces a correlated typed acceptance, rejection, timeout, transport, or cancellation outcome and is not ambiguously replayed after reconnect.
   5. Dropping or completing a REQ-based operation promptly releases demand, sends best-effort `CLOSE`, and prevents stale later emissions.
 
-**Plans**: TBD
+**Plans**: 3 plans
+
+Plans:
+
+- [ ] 03-01-PLAN.md — Trace inert live subscriptions through typed routing, relay diagnostics, and cleanup.
+- [ ] 03-02-PLAN.md — Add reusable factory retry/timeout composition and finite requests.
+- [ ] 03-03-PLAN.md — Deliver typed replay-safe publishing and seal the documented public surface.
 
 ### Phase 4: Pool and Multi-Relay Composition
 
