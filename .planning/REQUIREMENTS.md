@@ -29,7 +29,7 @@ Requirements for the first publishable release. Each requirement maps to exactly
 
 - [x] **NIP1-01**: A consumer can encode outgoing and decode incoming typed NIP-01 client/relay messages required for subscriptions, requests, and publishing
 - [x] **NIP1-02**: A consumer can open a live subscription that routes matching `EVENT`, `EOSE`, `CLOSED`, and diagnostic messages to the correct operation
-- [x] **NIP1-03**: An active live subscription resends exactly one `REQ` per new connection epoch and does not retry a relay-declared `CLOSED` response by default
+- [x] **NIP1-03**: Each fresh live-subscription activation sends exactly one `REQ`; transport loss emits a concrete typed terminal error and ends that activation, consumers opt into a fresh transport and operation tree through public retry or repeat composition, and relay-declared `CLOSED` completes normally without automatic retry
 - [x] **NIP1-04**: A consumer can make a finite request that emits events and completes under a documented EOSE-and-timeout policy even when a relay remains silent
 - [x] **NIP1-05**: A consumer can publish a prebuilt event and receive a typed `OK`, rejection, timeout, transport, or cancellation outcome correlated by event ID
 - [x] **NIP1-06**: Dropping or completing a REQ-based operation sends a best-effort `CLOSE`, releases demand promptly, and prevents later emission from stale operation state

@@ -146,7 +146,7 @@ Plans:
 **Success Criteria** (what must be TRUE):
 
   1. A consumer can encode required client messages and receive decoded, typed `EVENT`, `EOSE`, `CLOSED`, `NOTICE`, and `OK` relay messages routed to the correct operation.
-  2. A live subscription resends exactly one `REQ` in each new connection epoch and does not automatically retry a relay-declared `CLOSED` operation.
+  2. Each fresh live-subscription activation sends exactly one `REQ`; transport loss emits a concrete typed terminal error and ends that activation, consumers opt into a fresh transport and operation tree through public retry or repeat composition, and relay-declared `CLOSED` completes normally without automatic retry.
   3. A finite request emits events and always completes according to its documented EOSE-and-timeout policy, including when the relay is silent.
   4. Publishing a prebuilt event produces a correlated typed acceptance, rejection, timeout, transport, or cancellation outcome and is not ambiguously replayed after reconnect.
   5. Dropping or completing a REQ-based operation promptly releases demand, sends best-effort `CLOSE`, and prevents stale later emissions.
