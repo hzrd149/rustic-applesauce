@@ -151,9 +151,12 @@ Plans:
   4. Publishing a prebuilt event produces a correlated typed acceptance, rejection, timeout, transport, or cancellation outcome and is not ambiguously replayed after reconnect.
   5. Dropping or completing a REQ-based operation promptly releases demand, sends best-effort `CLOSE`, and prevents stale later emissions.
 
-**Plans**: 3/3 plans executed
+**Plans**: 4/4 plans executed
 
 Plans:
+
+- [x] 03-04-PLAN.md
+
 **Wave 1**
 
 - [x] 03-01-PLAN.md — Trace inert live subscriptions through typed routing, relay diagnostics, and cleanup.
@@ -202,6 +205,6 @@ Plans:
 |-------|----------------|--------|-----------|
 | 1. Stream Contracts and Client Surface | 17/17 | Complete    | 2026-09-01 |
 | 2. Demand-Driven WebSocket Lifecycle | 9/9 | In Progress|  |
-| 3. Typed Single-Relay Operations | 3/3 | In Progress|  |
+| 3. Typed Single-Relay Operations | 4/4 | In Progress|  |
 | 4. Pool and Multi-Relay Composition | 0/TBD | Not started | - |
 | 5. v0.1.0 Release Validation | 0/TBD | Not started | - |
