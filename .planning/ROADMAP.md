@@ -151,7 +151,7 @@ Plans:
   4. Publishing a prebuilt event produces a correlated typed acceptance, rejection, timeout, transport, or cancellation outcome and is not ambiguously replayed after reconnect.
   5. Dropping or completing a REQ-based operation promptly releases demand, sends best-effort `CLOSE`, and prevents stale later emissions.
 
-**Plans**: 4/5 plans executed (1 gap-closure plan pending)
+**Plans**: 5/5 plans executed (1 gap-closure plan pending)
 
 Plans:
 
@@ -171,7 +171,7 @@ Plans:
 
 **Wave 5** *(gap closure; blocked on Wave 4 completion)*
 
-- [ ] 03-05-PLAN.md — Close public REQ validation, finite terminal cleanup, and reply-view exhaustion gaps.
+- [x] 03-05-PLAN.md — Close public REQ validation, finite terminal cleanup, and reply-view exhaustion gaps.
 
 ### Phase 4: Pool and Multi-Relay Composition
 
@@ -209,6 +209,6 @@ Plans:
 |-------|----------------|--------|-----------|
 | 1. Stream Contracts and Client Surface | 17/17 | Complete    | 2026-09-01 |
 | 2. Demand-Driven WebSocket Lifecycle | 9/9 | In Progress|  |
-| 3. Typed Single-Relay Operations | 4/4 | In Progress|  |
+| 3. Typed Single-Relay Operations | 5/5 | In Progress|  |
 | 4. Pool and Multi-Relay Composition | 0/TBD | Not started | - |
 | 5. v0.1.0 Release Validation | 0/TBD | Not started | - |

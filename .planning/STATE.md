@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 03
 current_phase_name: Typed Single-Relay Operations
 status: executing
-stopped_at: Completed 03-04-PLAN.md
-last_updated: "2026-09-04T17:41:48.007Z"
-last_activity: 2026-09-04
+stopped_at: Completed 03-05-PLAN.md
+last_updated: "2026-09-05T15:03:29.089Z"
+last_activity: 2026-09-05
 last_activity_desc: Phase 03 execution started
-state_head: a4ebb0d3ce226918416ead8d43200318254e3cb6
+state_head: 6fea6f9642044a68f9d441f10210db496d1130f8
 progress:
   total_phases: 5
   completed_phases: 2
-  total_plans: 30
-  completed_plans: 30
+  total_plans: 31
+  completed_plans: 31
   percent: 40
 ---
 
@@ -29,9 +29,9 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 ## Current Position
 
 Phase: 03 (Typed Single-Relay Operations) — EXECUTING
-Plan: 2 of 4
+Plan: 2 of 5
 Status: Ready to execute
-Last activity: 2026-09-04 — Phase 03 execution started
+Last activity: 2026-09-05 — Phase 03 execution started
 
 Progress: [████░░░░░░] 40%
 
@@ -79,6 +79,7 @@ Progress: [████░░░░░░] 40%
 | Phase 03 P02 | 20min | 2 tasks | 9 files |
 | Phase 03 P03 | 5min | 2 tasks | 6 files |
 | Phase 03 P04 | 3 min | 2 tasks | 3 files |
+| Phase 03 P05 | 6min | 2 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -129,6 +130,9 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 03]: Shared operation generations reset immediately after termination or zero demand.
 - [Phase 03]: Convenience publishing performs one atomic attempt and treats post-admission disconnect as indeterminate.
 - [Phase 03]: Explicit publish retry remains available only through the atomic factory with documented duplicate risk.
+- [Phase 03]: REQ validation is shared by encoding, operation factories, legacy streams, and typed socket admission.
+- [Phase 03]: Finite request EOSE attempts CLOSE before the terminal value is observable.
+- [Phase 03]: Reply-view exhaustion is terminal for admitted REQs and indeterminate for admitted EVENTs.
 
 ### Pending Todos
 
@@ -147,6 +151,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-04T17:41:47.936Z
-Stopped at: Completed 03-04-PLAN.md
+Last session: 2026-09-05T15:03:28.992Z
+Stopped at: Completed 03-05-PLAN.md
 Resume file: None
