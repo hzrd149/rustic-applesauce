@@ -1059,6 +1059,7 @@ impl<S: TypedRelaySocket> Relay<S> {
             }
             RelayEvent::Message(RelayMessage::Eose { id }) if id == operation_id => {
               attempt_close(&operation_socket, &operation_id, &cleanup);
+              drop(events);
               yield Ok(RequestEvent::Eose);
               return;
             }
@@ -2335,6 +2336,7 @@ mod tests {
       .unwrap();
     assert!(matches!(request.next().await, Some(Ok(RequestEvent::Eose))));
     assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
+    assert!(events.is_closed());
   }
 
   #[tokio::test]
