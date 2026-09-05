@@ -1133,7 +1133,7 @@ impl<S: TypedRelaySocket> Relay<S> {
             yield ReqEvent::Parent(parent);
             if finished || disconnected {
               yield ReqEvent::Completed;
-              break;
+              return;
             }
           }
           RelayEvent::DecodeError(error) => yield ReqEvent::DecodeError(error),
@@ -1147,14 +1147,14 @@ impl<S: TypedRelaySocket> Relay<S> {
             yield ReqEvent::Eose;
             if mode == ReqMode::Request {
               yield ReqEvent::Completed;
-              break;
+              return;
             }
           }
           RelayEvent::Message(RelayMessage::Closed { id: message_id, message }) if message_id == id => {
             close.state.lock().unwrap().armed = false;
             yield ReqEvent::Closed(message);
             yield ReqEvent::Completed;
-            break;
+            return;
           }
           RelayEvent::Message(RelayMessage::Notice(message)) => yield ReqEvent::Notice(message),
           RelayEvent::Message(_) => {}

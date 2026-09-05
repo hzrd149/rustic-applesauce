@@ -178,9 +178,12 @@ driver.await??;
 ```
 
 Operation failures keep admission, missing capabilities, bounded-view lag,
-transport termination, cancellation, and timeout distinct. Relay-wide `NOTICE`
-and decode diagnostics are observed through `Relay::diagnostics`, not duplicated
-into correlated operations. A finite request can explicitly use the generic
+transport termination, cancellation, unexpected reply-view exhaustion, and
+timeout distinct. An exhausted reply view after REQ admission is a terminal
+`RelayOperationError`; after EVENT admission it is
+`PublishError::Indeterminate`, because remote persistence is unknown. Relay-wide
+`NOTICE` and decode diagnostics are observed through `Relay::diagnostics`, not
+duplicated into correlated operations. A finite request can explicitly use the generic
 `OperationSpec::retry`; values emitted by failed attempts remain visible, so
 callers must tolerate duplicates.
 
