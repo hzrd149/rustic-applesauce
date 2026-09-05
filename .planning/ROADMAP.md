@@ -151,7 +151,7 @@ Plans:
   4. Publishing a prebuilt event produces a correlated typed acceptance, rejection, timeout, transport, or cancellation outcome and is not ambiguously replayed after reconnect.
   5. Dropping or completing a REQ-based operation promptly releases demand, sends best-effort `CLOSE`, and prevents stale later emissions.
 
-**Plans**: 4/4 plans executed
+**Plans**: 4/5 plans executed (1 gap-closure plan pending)
 
 Plans:
 
@@ -168,6 +168,10 @@ Plans:
 **Wave 3** *(blocked on Wave 2 completion)*
 
 - [x] 03-03-PLAN.md — Deliver typed replay-safe publishing and seal the documented public surface.
+
+**Wave 5** *(gap closure; blocked on Wave 4 completion)*
+
+- [ ] 03-05-PLAN.md — Close public REQ validation, finite terminal cleanup, and reply-view exhaustion gaps.
 
 ### Phase 4: Pool and Multi-Relay Composition
 
