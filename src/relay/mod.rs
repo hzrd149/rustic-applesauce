@@ -59,8 +59,8 @@ pub mod protocol;
 
 pub use protocol::{
   ClientMessage, CloseReqOnDrop, Nip01Codec, Nip01DecodeError, Nip01EncodeError, ParentSignal,
-  PublishAck, PublishError, RawRelaySocket, Relay, RelayCapabilities, RelayCapability, RelayConfig,
-  RelayDiagnostic, RelayDiagnosticSource, RelayEvent, RelayMessage, RelayMessageSource,
-  RelayOperationError, ReqEvent, ReqMode, RequestEvent, SubscriptionEvent, TypedRelaySocket,
-  decode_client_message, decode_relay_message,
+  PublishAck, PublishError, PublishIndeterminateCause, RawRelaySocket, Relay, RelayCapabilities,
+  RelayCapability, RelayConfig, RelayDiagnostic, RelayDiagnosticSource, RelayEvent, RelayMessage,
+  RelayMessageSource, RelayOperationError, ReqAdmissionError, ReqEvent, ReqMode, RequestEvent,
+  SubscriptionEvent, TypedRelaySocket, decode_client_message, decode_relay_message,
 };

@@ -133,6 +133,7 @@ impl ClientMessage {
   pub fn to_json(&self) -> Result<String, Nip01EncodeError> {
     let value = match self {
       Self::Req { id, filters } => {
+        validate_req_filters(filters)?;
         let mut values = vec![json!("REQ"), json!(id)];
         for filter in filters {
           values.push(serde_json::to_value(filter).map_err(Nip01EncodeError::from)?);
@@ -143,6 +144,14 @@ impl ClientMessage {
       Self::Event(event) => json!(["EVENT", event]),
     };
     serde_json::to_string(&value).map_err(Nip01EncodeError::from)
+  }
+}
+
+fn validate_req_filters(filters: &[Filter]) -> Result<(), Nip01EncodeError> {
+  if filters.is_empty() {
+    Err(Nip01EncodeError("REQ requires at least one filter".into()))
+  } else {
+    Ok(())
   }
 }
 
@@ -411,9 +420,18 @@ pub enum PublishError<P> {
   /// The transport definitively ended this operation before acknowledgement.
   Transport(P),
   /// The admitted EVENT may have been persisted before transport loss.
-  Indeterminate { cause: P },
+  Indeterminate { cause: PublishIndeterminateCause<P> },
   /// No correlated acknowledgement arrived before the deadline.
   Timeout { duration: Duration },
+}
+
+/// Concrete reason an admitted publish has an indeterminate outcome.
+#[derive(Clone, Debug)]
+pub enum PublishIndeterminateCause<P> {
+  /// The transport reported disconnection after admission.
+  Transport(P),
+  /// The bounded reply source ended without a terminal value.
+  ReplyViewExhausted,
 }
 
 impl<P: fmt::Debug> fmt::Display for PublishError<P> {
@@ -442,6 +460,8 @@ impl<P: fmt::Debug> std::error::Error for PublishError<P> {}
 /// Concrete failure terminating one relay operation.
 #[derive(Clone, Debug)]
 pub enum RelayOperationError<P> {
+  /// The typed request was rejected before transport admission.
+  InvalidInput(Nip01EncodeError),
   /// The outbound request could not be admitted by the socket.
   Admission(SendError),
   /// The backend cannot provide a required protocol capability.
@@ -452,6 +472,8 @@ pub enum RelayOperationError<P> {
   Transport(P),
   /// The operation did not reach its protocol terminal before its deadline.
   Timeout { duration: Duration },
+  /// The admitted operation's bounded reply source ended unexpectedly.
+  ReplyViewExhausted,
 }
 
 /// A nonfatal relay-wide diagnostic emitted independently of operations.
@@ -511,6 +533,7 @@ impl<S: TypedRelaySocket> Source for RelayDiagnosticSource<S> {
 impl<P: fmt::Debug> fmt::Display for RelayOperationError<P> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      Self::InvalidInput(error) => write!(f, "invalid request input: {error}"),
       Self::Admission(error) => write!(f, "request admission failed: {error}"),
       Self::CapabilityMissing(capability) => {
         write!(f, "relay capability is missing: {capability:?}")
@@ -518,11 +541,32 @@ impl<P: fmt::Debug> fmt::Display for RelayOperationError<P> {
       Self::Lagged { missed } => write!(f, "subscription missed {missed} relay values"),
       Self::Transport(parent) => write!(f, "transport terminated: {parent:?}"),
       Self::Timeout { duration } => write!(f, "operation timed out after {duration:?}"),
+      Self::ReplyViewExhausted => write!(f, "admitted operation reply view was exhausted"),
     }
   }
 }
 
 impl<P: fmt::Debug> std::error::Error for RelayOperationError<P> {}
+
+/// Failure to admit a typed NIP-01 `REQ`.
+#[derive(Clone, Debug)]
+pub enum ReqAdmissionError {
+  /// The request was invalid and no transport send was attempted.
+  InvalidInput(Nip01EncodeError),
+  /// The encoded request could not be admitted by the transport.
+  Transport(SendError),
+}
+
+impl fmt::Display for ReqAdmissionError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::InvalidInput(error) => write!(f, "invalid REQ input: {error}"),
+      Self::Transport(error) => write!(f, "REQ transport admission failed: {error}"),
+    }
+  }
+}
+
+impl std::error::Error for ReqAdmissionError {}
 
 #[derive(Clone)]
 /// Client-side NIP-01 codec layered over a raw frame socket.
@@ -591,7 +635,7 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
     id: String,
     filters: Vec<Filter>,
     mode: ReqMode,
-  ) -> BoxFuture<'static, Result<(), SendError>>;
+  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>>;
   /// Cancels the named subscription without waiting.
   fn close_req(&self, id: String) -> Result<(), SendError>;
   /// Publishes an event to the backend.
@@ -635,8 +679,18 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
     id: String,
     filters: Vec<Filter>,
     _mode: ReqMode,
-  ) -> BoxFuture<'static, Result<(), SendError>> {
-    encode_and_send(&self.inner, ClientMessage::Req { id, filters })
+  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+    let socket = self.inner.clone();
+    Box::pin(async move {
+      validate_req_filters(&filters).map_err(ReqAdmissionError::InvalidInput)?;
+      let raw = ClientMessage::Req { id, filters }
+        .to_json()
+        .map_err(ReqAdmissionError::InvalidInput)?;
+      socket
+        .send(SocketFrame::Text(raw))
+        .await
+        .map_err(ReqAdmissionError::Transport)
+    })
   }
 
   fn close_req(&self, id: String) -> Result<(), SendError> {
@@ -688,7 +742,7 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
     id: String,
     filters: Vec<Filter>,
     mode: ReqMode,
-  ) -> BoxFuture<'static, Result<(), SendError>> {
+  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
     self.inner().send_req(id, filters, mode)
   }
 
@@ -712,8 +766,12 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
 #[derive(Clone, Debug)]
 /// Values produced by [`Relay::req`] and [`Relay::request`].
 pub enum ReqEvent<P> {
+  /// The request was invalid and no activation resources were allocated.
+  InvalidInput(Nip01EncodeError),
   Parent(P),
-  Opened { id: String },
+  Opened {
+    id: String,
+  },
   Event(Event),
   Eose,
   Closed(String),
@@ -837,6 +895,7 @@ impl<S: TypedRelaySocket> Relay<S> {
   ) -> OperationSpec<SubscriptionEvent, RelayOperationError<S::ParentEvent>, CloseReqOnDrop<S>> {
     let socket = self.socket.clone();
     OperationSpec::new(move || {
+      validate_req_filters(&filters).map_err(RelayOperationError::InvalidInput)?;
       let capabilities = socket.capabilities();
       if filters.len() > 1 && !capabilities.multiple_filters {
         return Err(RelayOperationError::CapabilityMissing(
@@ -870,7 +929,10 @@ impl<S: TypedRelaySocket> Relay<S> {
         operation_socket
           .send_req(operation_id.clone(), operation_filters, ReqMode::Subscribe)
           .await
-          .map_err(RelayOperationError::Admission)?;
+          .map_err(|error| match error {
+            ReqAdmissionError::InvalidInput(error) => RelayOperationError::InvalidInput(error),
+            ReqAdmissionError::Transport(error) => RelayOperationError::Admission(error),
+          })?;
         cleanup.lock().unwrap().armed = true;
 
         while let Some(incoming) = events.next().await {
@@ -902,6 +964,7 @@ impl<S: TypedRelaySocket> Relay<S> {
             RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
           }
         }
+        yield Err(RelayOperationError::ReplyViewExhausted);
       };
       Ok((close, Box::pin(values)))
     })
@@ -938,6 +1001,7 @@ impl<S: TypedRelaySocket> Relay<S> {
   ) -> OperationSpec<RequestEvent, RelayOperationError<S::ParentEvent>, CloseReqOnDrop<S>> {
     let socket = self.socket.clone();
     OperationSpec::new(move || {
+      validate_req_filters(&filters).map_err(RelayOperationError::InvalidInput)?;
       let capabilities = socket.capabilities();
       if filters.len() > 1 && !capabilities.multiple_filters {
         return Err(RelayOperationError::CapabilityMissing(
@@ -968,7 +1032,10 @@ impl<S: TypedRelaySocket> Relay<S> {
         operation_socket
           .send_req(operation_id.clone(), operation_filters, ReqMode::Request)
           .await
-          .map_err(RelayOperationError::Admission)?;
+          .map_err(|error| match error {
+            ReqAdmissionError::InvalidInput(error) => RelayOperationError::InvalidInput(error),
+            ReqAdmissionError::Transport(error) => RelayOperationError::Admission(error),
+          })?;
         cleanup.lock().unwrap().armed = true;
         while let Some(incoming) = events.next().await {
           match incoming {
@@ -991,6 +1058,7 @@ impl<S: TypedRelaySocket> Relay<S> {
               yield Ok(RequestEvent::Event(event));
             }
             RelayEvent::Message(RelayMessage::Eose { id }) if id == operation_id => {
+              attempt_close(&operation_socket, &operation_id, &cleanup);
               yield Ok(RequestEvent::Eose);
               return;
             }
@@ -1002,6 +1070,8 @@ impl<S: TypedRelaySocket> Relay<S> {
             RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
           }
         }
+        attempt_close(&operation_socket, &operation_id, &cleanup);
+        yield Err(RelayOperationError::ReplyViewExhausted);
       };
       Ok((close, Box::pin(values)))
     })
@@ -1014,11 +1084,15 @@ impl<S: TypedRelaySocket> Relay<S> {
   ) -> BoxStream<ReqEvent<S::ParentEvent>> {
     let socket = self.socket.clone();
     let capabilities = socket.capabilities();
-    let id = format!(
-      "rust-streams:{}",
-      NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
-    );
     Box::pin(stream! {
+      if let Err(error) = validate_req_filters(&filters) {
+        yield ReqEvent::InvalidInput(error);
+        return;
+      }
+      let id = format!(
+        "rust-streams:{}",
+        NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
+      );
       if filters.len() > 1 && !capabilities.multiple_filters {
         yield ReqEvent::CapabilityMissing(RelayCapability::MultipleFilters);
         return;
@@ -1037,7 +1111,14 @@ impl<S: TypedRelaySocket> Relay<S> {
           close.state.lock().unwrap().armed = true;
           yield ReqEvent::Opened { id: id.clone() };
         }
-        Err(error) => { yield ReqEvent::Error(error.to_string()); return; }
+        Err(ReqAdmissionError::InvalidInput(error)) => {
+          yield ReqEvent::InvalidInput(error);
+          return;
+        }
+        Err(ReqAdmissionError::Transport(error)) => {
+          yield ReqEvent::Error(error.to_string());
+          return;
+        }
       }
 
       while let Some(event) = events.next().await {
@@ -1079,6 +1160,7 @@ impl<S: TypedRelaySocket> Relay<S> {
           RelayEvent::Message(_) => {}
         }
       }
+      yield ReqEvent::Error("admitted operation reply view was exhausted".into());
     })
   }
 
@@ -1149,7 +1231,9 @@ impl<S: TypedRelaySocket> Relay<S> {
               return;
             }
             RelayEvent::Parent(parent) if parent.disconnected() => {
-              yield Err(PublishError::Indeterminate { cause: parent });
+              yield Err(PublishError::Indeterminate {
+                cause: PublishIndeterminateCause::Transport(parent),
+              });
               return;
             }
             RelayEvent::Parent(parent)
@@ -1169,6 +1253,9 @@ impl<S: TypedRelaySocket> Relay<S> {
             RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
           }
         }
+        yield Err(PublishError::Indeterminate {
+          cause: PublishIndeterminateCause::ReplyViewExhausted,
+        });
       };
       Ok(((), Box::pin(values)))
     })
@@ -1249,18 +1336,22 @@ impl<S: TypedRelaySocket> CloseReqOnDrop<S> {
   }
 
   fn attempt(&mut self) {
-    {
-      let mut state = self.state.lock().unwrap();
-      if !state.armed || state.attempted {
-        return;
-      }
-      state.armed = false;
-      state.attempted = true;
-    }
-    // Cleanup is bounded and best-effort. Failure belongs to this completed
-    // operation and must never turn into shutdown of the shared relay socket.
-    let _ = self.socket.close_req(self.id.clone());
+    attempt_close(&self.socket, &self.id, &self.state);
   }
+}
+
+fn attempt_close<S: TypedRelaySocket>(socket: &S, id: &str, state: &Arc<Mutex<CloseReqState>>) {
+  {
+    let mut state = state.lock().unwrap();
+    if !state.armed || state.attempted {
+      return;
+    }
+    state.armed = false;
+    state.attempted = true;
+  }
+  // Cleanup is bounded and best-effort. Failure belongs to this completed
+  // operation and must never turn into shutdown of the shared relay socket.
+  let _ = socket.close_req(id.to_owned());
 }
 
 impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
@@ -1334,14 +1425,15 @@ mod tests {
     fn send_req(
       &self,
       id: String,
-      _filters: Vec<Filter>,
+      filters: Vec<Filter>,
       _mode: ReqMode,
-    ) -> BoxFuture<'static, Result<(), SendError>> {
+    ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
       let sends = self.sends.clone();
       let fail_req = self.fail_req.clone();
       Box::pin(async move {
+        validate_req_filters(&filters).map_err(ReqAdmissionError::InvalidInput)?;
         if fail_req.load(Ordering::Relaxed) {
-          return Err(SendError::Stopped);
+          return Err(ReqAdmissionError::Transport(SendError::Stopped));
         }
         sends.lock().unwrap().push(id);
         Ok(())
@@ -1750,7 +1842,7 @@ mod tests {
     assert!(matches!(
       lost.next().await,
       Some(Err(PublishError::Indeterminate {
-        cause: TreeEvent::Disconnected
+        cause: PublishIndeterminateCause::Transport(TreeEvent::Disconnected)
       }))
     ));
   }
@@ -2151,6 +2243,146 @@ mod tests {
       })
       .await
     );
+  }
+
+  #[tokio::test]
+  async fn public_empty_filter_operations_fail_before_activation() {
+    let (socket, _events) = finite_socket();
+    let relay = Relay::new(socket.clone());
+
+    let mut subscription = relay.subscribe(Vec::new()).activate();
+    assert!(matches!(
+      subscription.next().await,
+      Some(Err(RelayOperationError::InvalidInput(Nip01EncodeError(_))))
+    ));
+    assert!(subscription.next().await.is_none());
+
+    let mut request = relay.request(Vec::new()).activate();
+    assert!(matches!(
+      request.next().await,
+      Some(Err(RelayOperationError::InvalidInput(Nip01EncodeError(_))))
+    ));
+    assert!(request.next().await.is_none());
+    assert_eq!(socket.view_calls.load(Ordering::Relaxed), 0);
+    assert!(socket.sends.lock().unwrap().is_empty());
+    assert!(socket.close_ids.lock().unwrap().is_empty());
+  }
+
+  #[tokio::test]
+  async fn legacy_req_empty_filters_is_typed_and_inert() {
+    let (socket, _events) = finite_socket();
+    let mut request = Relay::new(socket.clone()).req(Vec::new());
+    assert!(matches!(
+      request.next().await,
+      Some(ReqEvent::InvalidInput(Nip01EncodeError(_)))
+    ));
+    assert!(request.next().await.is_none());
+    assert_eq!(socket.view_calls.load(Ordering::Relaxed), 0);
+    assert!(socket.sends.lock().unwrap().is_empty());
+    assert!(socket.close_ids.lock().unwrap().is_empty());
+  }
+
+  #[tokio::test]
+  async fn typed_socket_send_req_rejects_zero_filters_before_transport() {
+    let (socket, _events) = finite_socket();
+    let direct = socket
+      .send_req("direct".into(), Vec::new(), ReqMode::Request)
+      .await;
+    assert!(matches!(
+      direct,
+      Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(_)))
+    ));
+    let multiplex = Multiplex::new(socket.clone())
+      .send_req("multiplex".into(), Vec::new(), ReqMode::Request)
+      .await;
+    assert!(matches!(
+      multiplex,
+      Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(_)))
+    ));
+    assert!(socket.sends.lock().unwrap().is_empty());
+  }
+
+  #[test]
+  fn client_req_rejects_zero_filters() {
+    let result = (ClientMessage::Req {
+      id: "empty".into(),
+      filters: Vec::new(),
+    })
+    .to_json();
+    assert!(matches!(result, Err(Nip01EncodeError(_))));
+    assert_eq!(
+      ClientMessage::Req {
+        id: "valid".into(),
+        filters: vec![Filter::default()],
+      }
+      .to_json()
+      .unwrap(),
+      r#"["REQ","valid",{}]"#
+    );
+  }
+
+  #[tokio::test]
+  async fn public_request_cleans_up_before_eose_is_observed() {
+    let (socket, events) = finite_socket();
+    let mut request = Relay::new(socket.clone())
+      .request(vec![Filter::default()])
+      .activate();
+    activate_until_pending(&mut request).await;
+    let id = socket.sends.lock().unwrap()[0].clone();
+    events
+      .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
+      .await
+      .unwrap();
+    assert!(matches!(request.next().await, Some(Ok(RequestEvent::Eose))));
+    assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
+  }
+
+  #[tokio::test]
+  async fn admitted_subscribe_exhaustion_is_typed_terminal() {
+    let (socket, events) = finite_socket();
+    let mut subscription = Relay::new(socket)
+      .subscribe(vec![Filter::default()])
+      .activate();
+    activate_until_pending(&mut subscription).await;
+    drop(events);
+    assert!(matches!(
+      subscription.next().await,
+      Some(Err(RelayOperationError::ReplyViewExhausted))
+    ));
+    assert!(subscription.next().await.is_none());
+  }
+
+  #[tokio::test]
+  async fn admitted_request_exhaustion_is_typed_terminal() {
+    let (socket, events) = finite_socket();
+    let mut request = Relay::new(socket.clone())
+      .request(vec![Filter::default()])
+      .activate();
+    activate_until_pending(&mut request).await;
+    drop(events);
+    assert!(matches!(
+      request.next().await,
+      Some(Err(RelayOperationError::ReplyViewExhausted))
+    ));
+    assert_eq!(socket.close_ids.lock().unwrap().len(), 1);
+    assert!(request.next().await.is_none());
+  }
+
+  #[tokio::test]
+  async fn admitted_publish_exhaustion_is_indeterminate() {
+    let (socket, events) = finite_socket();
+    let mut publish = Relay::new(socket)
+      .publish_attempt(event("exhausted"))
+      .activate();
+    activate_until_pending(&mut publish).await;
+    drop(events);
+    assert!(matches!(
+      publish.next().await,
+      Some(Err(PublishError::Indeterminate {
+        cause: PublishIndeterminateCause::ReplyViewExhausted
+      }))
+    ));
+    assert!(publish.next().await.is_none());
   }
 
   #[test]

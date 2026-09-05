@@ -122,10 +122,14 @@ operation is first polled. Every activation is atomic to the transport session
 that admitted its `REQ` or `EVENT`; reconnecting does not silently reconstruct it.
 
 A live subscription emits `SubscriptionEvent::Eose` and keeps listening. A finite
-request emits `RequestEvent::Eose` and completes. Relay `CLOSED` is a final normal
+request attempts its best-effort `CLOSE` and releases activation-local demand
+before emitting `RequestEvent::Eose`, then completes. It is therefore safe to
+break on EOSE while retaining the stream binding. Relay `CLOSED` is a final normal
 value carrying the relay's untrusted reason string. Dropping either operation
 cancels its local demand and makes one best-effort `CLOSE` only after admission.
-Timeouts cover the whole activation and are not reset by incoming events.
+Empty filter lists fail as typed invalid input before a reply view, request ID, or
+transport demand is allocated. Timeouts cover the whole activation and are not
+reset by incoming events.
 
 ```rust,no_run
 use futures_util::StreamExt;
