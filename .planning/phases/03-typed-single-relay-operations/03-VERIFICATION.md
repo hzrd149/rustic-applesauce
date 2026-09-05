@@ -1,8 +1,8 @@
 ---
 phase: 03-typed-single-relay-operations
-verified: 2026-09-04T17:45:45Z
-status: gaps_found
-score: 5/9 must-haves verified
+verified: 2026-09-05T15:08:27Z
+status: passed
+score: 9/9 must-haves verified
 behavior_unverified: 0
 overrides_applied: 1
 overrides:
@@ -12,61 +12,23 @@ overrides:
     accepted_at: "2026-09-04T00:00:00Z"
 re_verification:
   previous_status: gaps_found
-  previous_score: 7/8
+  previous_score: 5/9
   gaps_closed:
-    - "Stale epoch-resend contract reconciled to D-06/D-09; accepted override applied."
+    - "Empty-filter operations fail before view, ID, demand, or transport allocation."
+    - "ClientMessage::Req rejects zero-filter encoding."
+    - "Finite requests attempt CLOSE and release their reply view before EOSE is observable."
+    - "Admitted subscribe/request/publish exhaustion emits typed terminal outcomes."
   gaps_remaining: []
-  regressions:
-    - "Public subscribe/request send invalid empty-filter REQs."
-    - "Public finite-request cleanup is deferred past EOSE delivery."
-    - "Admitted operations silently complete when their reply view ends abnormally."
+  regressions: []
 decision_coverage: { honored: 22, total: 22, not_honored: [] }
-gaps:
-  - truth: "Public typed subscription/request APIs only send structurally valid NIP-01 REQ messages."
-    status: failed
-    reason: "Empty filters serialize and send as [REQ,id], although the decoder rejects this shape."
-    artifacts:
-      - path: "src/relay/protocol.rs"
-        issue: "to_json (135-141), subscribe (839-857), and request_attempt (940-955) do not reject empty filters."
-    missing:
-      - "Return a concrete typed invalid-input error before view/demand allocation."
-      - "Prevent ClientMessage::Req from encoding zero filters and test all public paths."
-  - truth: "A finite request attempts CLOSE and releases demand as part of delivering terminal EOSE."
-    status: failed
-    reason: "The public generator yields EOSE before returning, retaining CloseReqOnDrop and demand until another poll or drop."
-    artifacts:
-      - path: "src/relay/protocol.rs"
-        issue: "Lines 993-995 defer cleanup across yield; the immediate-CLOSE test uses test-only legacy_request."
-      - path: "README.md"
-        issue: "The documented request loop breaks on EOSE while retaining the request binding."
-    missing:
-      - "Perform terminal cleanup before exposing EOSE."
-      - "Test Relay::request immediately after the EOSE poll, without next() or drop."
-  - truth: "Admitted subscription, request, and publish operations never turn abnormal reply-view closure into successful completion."
-    status: failed
-    reason: "All three public loops fall through when relay_events() returns None; admitted publish can complete normally without OK or a typed indeterminate outcome."
-    artifacts:
-      - path: "src/relay/protocol.rs"
-        issue: "Loops at 876, 973, and 1137 emit no error after event-view exhaustion."
-    missing:
-      - "Represent unexpected event-view exhaustion as a typed terminal error."
-      - "Map post-admission publish exhaustion to indeterminate and test all three operations."
-  - truth: "Dropping or completing a REQ operation promptly releases demand and attempts best-effort CLOSE."
-    status: failed
-    reason: "Drop cleanup works, but normal public finite-request EOSE completion depends on an extra poll/drop."
-    artifacts:
-      - path: "src/relay/protocol.rs"
-        issue: "CloseReqOnDrop remains alive across RequestEvent::Eose delivery."
-    missing:
-      - "Complete cleanup before returning the terminal public EOSE item."
 ---
 
 # Phase 3: Typed Single-Relay Operations Verification Report
 
 **Phase Goal:** Consumers can subscribe, make finite requests, and publish against one relay with typed routing, completion, retry, and cancellation semantics.
-**Verified:** 2026-09-04T17:45:45Z
-**Status:** gaps_found
-**Re-verification:** Yes — prior contract gap closed; runtime regressions found
+**Verified:** 2026-09-05T15:08:27Z
+**Status:** passed
+**Re-verification:** Yes — after 03-05 gap closure and commit `261f9f9`
 
 ## Goal Achievement
 
@@ -74,95 +36,96 @@ gaps:
 
 | # | Truth | Status | Evidence |
 |---|---|---|---|
-| 1 | Required client messages encode valid NIP-01 and typed relay messages decode/route correctly. | ✗ FAILED | Valid forms work, but public typed APIs accept zero filters and emit an invalid `['REQ', id]` shape rejected by their own decoder. |
-| 2 | Historical automatic epoch resend is superseded by atomic activation and explicit reconstruction. | PASSED (override) | D-06/D-09 override accepted by the user; ROADMAP and NIP1-03 now carry the reconciled contract. |
-| 3 | Current atomic live subscriptions use fresh IDs, exact routing, typed transport termination, and explicit reconstruction. | ✓ VERIFIED | `subscribe` is view-before-send and exact-ID filtered; concurrent activation and fresh-retry tests pass. |
-| 4 | Finite requests complete at EOSE/timeout with prompt cleanup. | ✗ FAILED | Deadline behavior passes, but public EOSE delivery precedes CLOSE and lease release. |
-| 5 | Publish yields correlated typed success/failure without ambiguous convenience replay. | ✗ FAILED | OK/parent paths work, but reply-view exhaustion after admission silently completes instead of yielding indeterminate. |
-| 6 | Dropping or completing REQ operations promptly releases their tree and attempts one CLOSE. | ✗ FAILED | Drop works; public finite EOSE retains cleanup until another poll/drop. |
-| 7 | Factories are inert/reusable and retry/repeat construct fresh attempts while preserving values. | ✓ VERIFIED | Public operator implementation and behavioral tests pass. |
-| 8 | Shared execution is bounded, exposes lag, shares one overlapping child, and cancels on final drop. | ✓ VERIFIED | Focused sharing lifecycle test passes. |
-| 9 | Public exports/docs expose typed operations, timeouts, diagnostics, cancellation, and replay risk. | ✓ VERIFIED | Canonical exports and four doctests pass; legacy public `req` remains a warning. |
+| 1 | Required client messages encode valid NIP-01 and typed relay messages decode/route correctly. | ✓ VERIFIED | Shared filter validation covers encoding, public factories, legacy REQ, and typed socket admission; focused tests pass. |
+| 2 | Historical automatic epoch resend is superseded by atomic activation and explicit reconstruction. | PASSED (override) | D-06/D-09 override accepted; ROADMAP criterion 2 and NIP1-03 carry the reconciled contract. |
+| 3 | Atomic live subscriptions use fresh IDs, exact routing, typed terminal loss, and explicit reconstruction. | ✓ VERIFIED | View-before-send and exact-ID matching are implemented; concurrent activation and retry tests pass. |
+| 4 | Finite requests complete at EOSE/timeout with prompt cleanup. | ✓ VERIFIED | EOSE calls `attempt_close`, drops `events`, then yields; the retained-binding regression proves cleanup precedes observation. |
+| 5 | Publish yields correlated typed success/failure without ambiguous convenience replay. | ✓ VERIFIED | Exact event-ID OK routing and distinct timeout/cancellation/transport/indeterminate outcomes are tested. |
+| 6 | Dropping or completing REQ operations promptly releases their tree and attempts one CLOSE. | ✓ VERIFIED | Once-only cleanup, saturation, EOSE, drop, and exhaustion regressions pass. |
+| 7 | Factories are inert/reusable and retry/repeat construct fresh attempts while preserving values. | ✓ VERIFIED | `OperationSpec` and operator lifecycle tests pass. |
+| 8 | Shared execution is bounded, exposes lag, shares one overlapping child, and cancels on final drop. | ✓ VERIFIED | Bounded shared-operation lifecycle and lag tests pass. |
+| 9 | Public exports/docs expose typed operations, timeouts, diagnostics, cancellation, exhaustion, and replay risk. | ✓ VERIFIED | Canonical exports compile; README matches implementation; four doctests pass. |
 
-**Score:** 5/9 truths verified (includes 1 override; 0 behavior-unverified)
+**Score:** 9/9 truths verified (includes 1 override; 0 behavior-unverified)
 
 ### Required Artifacts
 
 | Artifact | Status | Details |
 |---|---|---|
-| `src/relay/protocol.rs` | ⚠️ PARTIAL | Substantive/wired, but contains all three blocking input/terminal defects. |
-| `src/streams/operation.rs` | ✓ VERIFIED | Lazy first-poll activation and lease ownership are substantive. |
+| `src/relay/protocol.rs` | ✓ VERIFIED | Substantive, wired codec and operation state machines with behavioral tests. |
+| `src/streams/operation.rs` | ✓ VERIFIED | Lazy first-poll activation and lease ownership are used by all factories. |
 | `src/streams/operators.rs` | ✓ VERIFIED | Timeout/retry/repeat/tap/share are wired and tested. |
-| `src/streams/read.rs` | ✓ VERIFIED | Substantive bounded-source/factory documentation. |
-| `src/relay/mod.rs`, `src/streams/mod.rs`, `src/lib.rs` | ✓ VERIFIED | Canonical APIs are exported and compile. |
-| `README.md` | ⚠️ PARTIAL | Substantial, but break-on-EOSE usage exposes delayed cleanup. |
-
-The artifact query mis-parses bracketed `exports` arrays as one symbol; manual public-symbol inspection supersedes those false negatives.
+| `src/streams/read.rs` | ✓ VERIFIED | Substantive bounded-source/factory contracts. |
+| `src/relay/mod.rs`, `src/streams/mod.rs`, `src/lib.rs` | ✓ VERIFIED | Typed APIs are exported through canonical modules. |
+| `README.md` | ✓ VERIFIED | Lifecycle and typed-terminal guidance matches code. |
 
 ### Key Links and Data Flow
 
 | Link | Status | Evidence |
 |---|---|---|
-| subscribe → event view/send_req | ✓ WIRED | View opened before admission; fresh exact ID filtering. |
-| CloseReqOnDrop → close_req | ⚠️ PARTIAL | Once-only drop wiring works; public EOSE sequencing is late. |
-| request → whole-operation timeout | ✓ WIRED | Activation-scoped timeout does not reset on EVENT. |
-| retry/repeat → fresh activate | ✓ WIRED | Distinct state verified behaviorally. |
-| share → bounded active child | ✓ WIRED | Lag and final-drop behavior tested. |
-| publish → correlated OK | ⚠️ PARTIAL | Real OK data flows; source exhaustion bypasses typed termination. |
-| README retry warning → operator | ✓ WIRED | Compiling explicit opt-in example warns of duplicates. |
+| public REQ paths → validation → transport | ✓ WIRED | Validation precedes ID/view/guard allocation and transport send. |
+| subscribe → reply view/send_req | ✓ WIRED | View opens before admission; exact activation ID controls emitted data. |
+| request EOSE → CLOSE/view release → terminal item | ✓ WIRED | `attempt_close` and `drop(events)` precede EOSE yield. |
+| exhausted view → typed terminal | ✓ WIRED | Subscribe/request use `ReplyViewExhausted`; publish uses indeterminate exhaustion cause. |
+| publish → correlated OK | ✓ WIRED | Decoded OK flows only for a matching immutable event ID. |
+| operators → fresh/bounded activation | ✓ WIRED | Tests prove reconstruction, retained values, lag, and final-demand cancellation. |
 
-### Behavioral Spot-Checks / Quality Gates
+### Behavioral Spot-Checks
 
-| Command | Result | Status |
+| Behavior | Result | Status |
 |---|---|---|
-| `cargo test --all-targets` | 100 passed; 0 failed/ignored | ✓ PASS |
+| Five focused gap regressions | 5/5 passed | ✓ PASS |
+| `cargo test --all-targets` | 108 passed; 0 failed/ignored | ✓ PASS |
 | `cargo test --doc` | 4 passed | ✓ PASS |
 | `cargo fmt --all -- --check` | exit 0 | ✓ PASS |
 | `cargo clippy --all-targets -- -D warnings` | exit 0 | ✓ PASS |
 
-No Phase 3 probes are declared.
+### Probe Execution
+
+No Phase 3 shell probes are declared; named Rust tests provide behavioral verification.
 
 ### Requirements Coverage
 
-| Requirement | Status | Evidence |
-|---|---|---|
-| NIP1-01 | ✗ BLOCKED | Public typed paths permit an invalid zero-filter REQ. |
-| NIP1-02 | ✓ SATISFIED | Exact routing and relay diagnostics work. |
-| NIP1-03 | ✓ SATISFIED (override) | Atomic activation contract is implemented and reconciled. |
-| NIP1-04 | ✗ BLOCKED | EOSE does not complete/release resources as part of delivery. |
-| NIP1-05 | ✗ BLOCKED | Reply-view exhaustion can erase an admitted publish outcome. |
-| NIP1-06 | ✗ BLOCKED | Drop cleanup works; EOSE completion cleanup is not prompt. |
-| NIP1-07 | ✓ SATISFIED | Convenience publish never retries; explicit retry is risk-documented. |
+| Requirement | Source Plans | Status | Evidence |
+|---|---|---|---|
+| NIP1-01 | 03-01, 03-05 | ✓ SATISFIED | Typed codec and fail-closed empty-filter validation across every public/admission boundary. |
+| NIP1-02 | 03-01, 03-05 | ✓ SATISFIED | Exact routing, relay diagnostics, and typed subscription exhaustion. |
+| NIP1-03 | 03-01, 03-02, 03-05 | ✓ SATISFIED (override) | One REQ per atomic activation, typed termination, explicit reconstruction, normal CLOSED. |
+| NIP1-04 | 03-02, 03-05 | ✓ SATISFIED | Events, EOSE, timeout, cleanup-before-EOSE, and typed exhaustion. |
+| NIP1-05 | 03-03, 03-05 | ✓ SATISFIED | Correlated acknowledgement and distinct typed failure phases. |
+| NIP1-06 | 03-01, 03-02, 03-05 | ✓ SATISFIED | Once-only CLOSE, prompt release, and stale-view disposal. |
+| NIP1-07 | 03-03, 03-05 | ✓ SATISFIED | Convenience publish is single-attempt; explicit retry is risk-documented. |
 
-All NIP1-01 through NIP1-07 appear in phase PLAN frontmatter; none are orphaned.
+All NIP1-01 through NIP1-07 occur in PLAN frontmatter and REQUIREMENTS.md maps exactly those IDs to Phase 3; none are orphaned.
 
 ### Test Quality Audit
 
-| Area | Active/Skipped | Assertion | Verdict |
+| Area | Active/Skipped | Assertion Level | Verdict |
 |---|---|---|---|
-| Codec/routing | active / 0 | behavioral/value | Missing empty public REQ cases |
-| Finite completion | active / 0 | behavioral | Misleading immediate-CLOSE test targets `legacy_request`; public test performs the extra poll |
-| Publish outcomes | active / 0 | behavioral/value | Missing reply-view exhaustion case |
-| Factory operators | active / 0 | behavioral/lifecycle | Strong |
+| Codec/input boundaries | active / 0 | value + allocation counters | Strong |
+| Subscription/request lifecycle | active / 0 | behavioral ordering + exact variants | Strong |
+| Publish outcomes | active / 0 | behavioral + exact variants | Strong |
+| Operators/sharing | active / 0 | behavioral lifecycle | Strong |
 
-No disabled tests or circular fixture generation were found. The green suite does not exercise the three failing paths.
+No disabled requirement tests, circular expected-value generation, or weak status-only assertions were found. Plan 03's must-not-replay prohibition is enforced by `convenience_publish_never_replays_but_explicit_retry_can` (one convenience send versus two explicitly retried sends); its old `verification: null` does not leave an untested judgment dependency.
 
-### Anti-Patterns, Decisions, and Human Verification
+### Anti-Patterns Found
 
-- 🛑 Invalid empty public REQ encoding/admission.
-- 🛑 Cleanup sequenced after yielded EOSE.
-- 🛑 Reply-view exhaustion treated as successful completion.
-- ⚠️ Public `Relay::req`/`ReqEvent` retain a weaker legacy contract.
-- No unreferenced `TBD`, `FIXME`, or `XXX` markers found.
-- Decision coverage gate: 22/22 CONTEXT decisions honored (advisory).
-- Human verification: none; this foundation phase and its failures are deterministically testable.
-- Deferred items: none; later phases do not specifically own these single-relay correctness defects.
+No unreferenced `TBD`, `FIXME`, or `XXX` markers, stubs, hollow paths, or orphaned required exports were found.
+
+### Decision Coverage
+
+All 22 trackable CONTEXT.md decisions are honored by shipped artifacts. This advisory gate does not affect status.
+
+### Human Verification Required
+
+N/A — core library phase with no visual user flow. Every lifecycle invariant in scope has a passing behavioral regression.
 
 ### Gaps Summary
 
-The D-06/D-09 contract mismatch is closed and its accepted override is applied. Phase 3 still misses its goal because public operations admit invalid empty REQs, delay finite EOSE cleanup past the terminal value, and silently complete admitted operations when their reply view ends. These block NIP1-01, NIP1-04, NIP1-05, and NIP1-06 despite all current quality gates passing.
+None. All four prior runtime gaps are closed; focused regressions and full quality gates pass. No later-phase deferral is needed.
 
 ---
 
-_Verified: 2026-09-04T17:45:45Z_
+_Verified: 2026-09-05T15:08:27Z_
 _Verifier: the agent (gsd-verifier)_
