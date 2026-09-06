@@ -37,10 +37,10 @@ Requirements for the first publishable release. Each requirement maps to exactly
 
 ### Relay Pool
 
-- [ ] **POOL-01**: A consumer can parse and normalize relay URLs into a documented stable identity before any background work starts
-- [ ] **POOL-02**: Concurrent requests for equivalent normalized relay URLs return one shared logical relay backed by one managed connection
-- [ ] **POOL-03**: A consumer can use pool-level defaults for connection, retry, timeout, capacity, and keep-alive behavior without losing per-operation control
-- [ ] **POOL-04**: A consumer can remove relays and shut down the whole pool without leaking connections, drivers, timers, or operation demand
+- [x] **POOL-01**: A consumer can parse and normalize relay URLs into a documented stable identity before any background work starts
+- [x] **POOL-02**: Concurrent requests for equivalent normalized relay URLs return one shared logical relay backed by one managed connection
+- [x] **POOL-03**: A consumer can use pool-level defaults for connection, retry, timeout, capacity, and keep-alive behavior without losing per-operation control
+- [x] **POOL-04**: A consumer can remove relays and shut down the whole pool without leaking connections, drivers, timers, or operation demand
 
 ### Relay Groups
 
@@ -113,10 +113,10 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 | NIP1-05 | Phase 3 | Complete |
 | NIP1-06 | Phase 3 | Complete |
 | NIP1-07 | Phase 3 | Complete |
-| POOL-01 | Phase 4 | Pending |
-| POOL-02 | Phase 4 | Pending |
-| POOL-03 | Phase 4 | Pending |
-| POOL-04 | Phase 4 | Pending |
+| POOL-01 | Phase 4 | Complete |
+| POOL-02 | Phase 4 | Complete |
+| POOL-03 | Phase 4 | Complete |
+| POOL-04 | Phase 4 | Complete |
 | GRUP-01 | Phase 4 | Pending |
 | GRUP-02 | Phase 4 | Pending |
 | GRUP-03 | Phase 4 | Pending |

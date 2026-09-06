@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 04
 current_phase_name: Pool and Multi-Relay Composition
 status: executing
-stopped_at: Phase 4 context gathered
-last_updated: "2026-09-06T18:23:41.848Z"
-last_activity: 2026-09-05
-last_activity_desc: Phase 03 complete, transitioned to Phase 2
-state_head: ebafa153224068c27a7ef7d2612c9a2bbeb249a6
+stopped_at: Completed 04-01-PLAN.md
+last_updated: "2026-09-06T18:51:56.642Z"
+last_activity: 2026-09-06
+last_activity_desc: Phase 04 execution started
+state_head: 1e00ae1e53c49d4a85267e9753c8294ca09ed1db
 progress:
   total_phases: 5
   completed_phases: 3
   total_plans: 34
-  completed_plans: 31
+  completed_plans: 32
   percent: 60
 ---
 
@@ -24,14 +24,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-08-29)
 
 **Core value:** Rust developers can compose reliable Nostr relay operations as lazy streams whose demand, connection lifetime, reconnection, cancellation, and backpressure behavior are explicit and predictable.
-**Current focus:** Phase 03 — Typed Single-Relay Operations
+**Current focus:** Phase 04 — Pool and Multi-Relay Composition
 
 ## Current Position
 
-Phase: 04 (Pool and Multi-Relay Composition) — READY TO EXECUTE
-Plan: Not started
+Phase: 04 (Pool and Multi-Relay Composition) — EXECUTING
+Plan: 2 of 3
 Status: Ready to execute
-Last activity: 2026-09-05 — Phase 03 complete, transitioned to Phase 2
+Last activity: 2026-09-06 — Phase 04 execution started
 
 Progress: [██████░░░░] 60%
 
@@ -81,6 +81,7 @@ Progress: [██████░░░░] 60%
 | Phase 03 P03 | 5min | 2 tasks | 6 files |
 | Phase 03 P04 | 3 min | 2 tasks | 3 files |
 | Phase 03 P05 | 6min | 2 tasks | 3 files |
+| Phase 04 P01 | 8min | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -134,6 +135,8 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 03]: REQ validation is shared by encoding, operation factories, legacy streams, and typed socket admission.
 - [Phase 03]: Finite request EOSE attempts CLOSE before the terminal value is observable.
 - [Phase 03]: Reply-view exhaustion is terminal for admitted REQs and indeterminate for admitted EVENTs.
+- [Phase 04]: Relay identity preserves path/query spelling while normalizing only structural WebSocket URL fields.
+- [Phase 04]: PoolDriver uses an explicit aggregate waker so pending children and map changes cannot spin or orphan drivers.
 
 ### Pending Todos
 
@@ -152,6 +155,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-06T17:34:50.654Z
-Stopped at: Phase 4 context gathered
-Resume file: .planning/phases/04-pool-and-multi-relay-composition/04-CONTEXT.md
+Last session: 2026-09-06T18:51:56.535Z
+Stopped at: Completed 04-01-PLAN.md
+Resume file: None
