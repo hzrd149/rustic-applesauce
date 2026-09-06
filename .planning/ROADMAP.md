@@ -186,7 +186,7 @@ Plans:
   4. Finite group requests and empty-group operations complete deterministically without waiting forever, while partial relay availability or publish success stays visible.
   5. A changing relay-set stream starts additions once, cancels removals once, leaves unchanged members running, and treats reordered, repeated, or normalization-equivalent URLs as the same membership.
 
-**Plans**: 2/3 plans executed
+**Plans**: 3/3 plans executed
 
 Plans:
 **Wave 1**
@@ -199,7 +199,7 @@ Plans:
 
 **Wave 3** *(blocked on Wave 2 completion)*
 
-- [ ] 04-03-PLAN.md — Compose fixed and dynamic relay groups with tagged partial outcomes, deterministic completion, churn, timeout, cancellation, and empty behavior.
+- [x] 04-03-PLAN.md — Compose fixed and dynamic relay groups with tagged partial outcomes, deterministic completion, churn, timeout, cancellation, and empty behavior.
 
 ### Phase 5: v0.1.0 Release Validation
 
@@ -223,5 +223,5 @@ Plans:
 | 1. Stream Contracts and Client Surface | 17/17 | Complete    | 2026-09-01 |
 | 2. Demand-Driven WebSocket Lifecycle | 9/9 | In Progress|  |
 | 3. Typed Single-Relay Operations | 5/5 | Complete    | 2026-09-05 |
-| 4. Pool and Multi-Relay Composition | 2/3 | In Progress|  |
+| 4. Pool and Multi-Relay Composition | 3/3 | In Progress|  |
 | 5. v0.1.0 Release Validation | 0/TBD | Not started | - |

@@ -3,17 +3,17 @@ gsd_state_version: "1.0"
 milestone: v0.1.0
 current_phase: 04
 current_phase_name: Pool and Multi-Relay Composition
-status: executing
-stopped_at: Completed 04-02-PLAN.md
-last_updated: "2026-09-06T19:02:41.732Z"
+status: verifying
+stopped_at: Completed 04-03-PLAN.md
+last_updated: "2026-09-06T19:18:07.457Z"
 last_activity: 2026-09-06
 last_activity_desc: Phase 04 execution started
-state_head: a8ba85f05535bf58071d7489902c69ba81d8a039
+state_head: a71d0a12654aac8166b6587dd5a85e7c35e4c5d8
 progress:
   total_phases: 5
   completed_phases: 3
   total_plans: 34
-  completed_plans: 33
+  completed_plans: 34
   percent: 60
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 
 Phase: 04 (Pool and Multi-Relay Composition) — EXECUTING
 Plan: 3 of 3
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-09-06 — Phase 04 execution started
 
 Progress: [██████░░░░] 60%
@@ -83,6 +83,7 @@ Progress: [██████░░░░] 60%
 | Phase 03 P05 | 6min | 2 tasks | 3 files |
 | Phase 04 P01 | 8min | 2 tasks | 5 files |
 | Phase 04 P02 | 10min | 2 tasks | 4 files |
+| Phase 04 P03 | 14min | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -141,6 +142,9 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 04]: complete_when owns two views of one immediate-reset Shared generation and exposes ShareError at its boundary.
 - [Phase 04]: Replay-latest is an opt-in ShareConfig mode whose snapshot and live receiver are established under one generation lock.
 - [Phase 04]: TaggedMerge uses StreamMap and dedup_lru_by accepts a caller-controlled optional-key extractor.
+- [Phase 04]: Group values retain RelayIdentity before merge and deduplication.
+- [Phase 04]: Dynamic membership shares replay-latest demand while each operation owns its child tree.
+- [Phase 04]: Whole request deadlines emit one group-level timeout instead of synthetic per-relay cancellations.
 
 ### Pending Todos
 
@@ -159,6 +163,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-06T19:02:41.641Z
-Stopped at: Completed 04-02-PLAN.md
+Last session: 2026-09-06T19:18:07.338Z
+Stopped at: Completed 04-03-PLAN.md
 Resume file: None
