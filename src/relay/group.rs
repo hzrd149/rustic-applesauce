@@ -788,7 +788,9 @@ where
 
 #[cfg(test)]
 mod tests {
-  use super::{DynamicRelayGroup, GroupConfig, RelayGroup};
+  use super::{
+    DynamicRelayGroup, GroupConfig, GroupRequestCondition, RelayGroup, all_conditions,
+  };
   use crate::relay::identity::RelayIdentity;
   use crate::relay::pool::{PoolConfig, RelayFactory, RelayPool};
   use crate::relay::protocol::{
@@ -866,6 +868,29 @@ mod tests {
       .collect::<Vec<_>>()
       .await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+  }
+
+  #[test]
+  fn all_condition_latches_predicates_across_distinct_events() {
+    let first = RelayIdentity::try_new("wss://first.example").unwrap();
+    let second = RelayIdentity::try_new("wss://second.example").unwrap();
+    let condition = all_conditions([
+      GroupRequestCondition::Predicate(Arc::new({
+        let first = first.clone();
+        move |relay, event| relay == &first && matches!(event, super::RequestEvent::Eose)
+      })),
+      GroupRequestCondition::Predicate(Arc::new({
+        let second = second.clone();
+        move |relay, event| relay == &second && matches!(event, super::RequestEvent::Eose)
+      })),
+    ]);
+    let mut state = condition.activate(2);
+
+    assert!(!state.observe(&first, &super::RequestEvent::Eose));
+    assert!(state.observe(&second, &super::RequestEvent::Eose));
+
+    let mut fresh = condition.activate(2);
+    assert!(!fresh.observe(&second, &super::RequestEvent::Eose));
   }
   #[test]
   fn merge_retains_relay_tag_and_terminal_outcome() {
