@@ -980,6 +980,35 @@ mod tests {
     assert_eq!(drivers.load(Ordering::SeqCst), 1);
   }
 
+  #[tokio::test]
+  async fn operation_capacity_bounds_delivery_and_reports_lag() {
+    let factory = FakeFactory {
+      calls: Arc::new(AtomicUsize::new(0)),
+      drivers: Arc::new(AtomicUsize::new(0)),
+      shutdowns: Arc::new(AtomicUsize::new(0)),
+      cleanups: Arc::new(AtomicUsize::new(0)),
+    };
+    let (pool, _driver) = RelayPool::new(
+      factory,
+      PoolConfig::default().with_operation_capacity(1),
+    )
+    .unwrap();
+    let pooled = pool.relay("wss://relay.example").unwrap();
+    let source = crate::streams::OperationSpec::new(|| {
+      Ok((
+        (),
+        Box::pin(futures_util::stream::iter((0_u8..4).map(Ok)))
+          as crate::streams::BoxStream<Result<u8, Infallible>>,
+      ))
+    });
+    let mut operation = pooled.guard(source).activate();
+
+    assert!(
+      matches!(operation.next().await, Some(Err(_))),
+      "capacity-one pooled delivery should report explicit lag before a retained value"
+    );
+  }
+
   #[test]
   fn defaults_are_immutable_and_overridable() {
     let defaults = PoolConfig::default();
