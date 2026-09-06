@@ -9,6 +9,8 @@
 //! Fixed relay groups are built with [`relay::RelayGroup`]; they keep every
 //! per-relay result attached to its [`relay::RelayIdentity`] and require the
 //! application to spawn or await the pool driver it owns.
+//! [`relay::DynamicRelayGroup`] adds a replay-latest membership source while
+//! retaining one operation-local child tree per consumer.
 
 /// Core Nostr event and filter value types.
 pub mod event;

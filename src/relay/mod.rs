@@ -61,9 +61,9 @@ pub mod pool;
 pub mod protocol;
 
 pub use group::{
-  GroupConfig, GroupConfigError, GroupOperationError, GroupRelayError, GroupRequestCondition,
-  GroupRequestOptions, RelayGroup, RelayTagged, WebSocketRelayGroup, all_conditions,
-  all_current_relays_settled, any_condition, complete_after_first_eose,
+  DynamicRelayGroup, GroupConfig, GroupConfigError, GroupOperationError, GroupRelayError,
+  GroupRequestCondition, GroupRequestOptions, RelayGroup, RelayTagged, WebSocketRelayGroup,
+  all_conditions, all_current_relays_settled, any_condition, complete_after_first_eose,
 };
 pub use identity::{RelayIdentity, RelayIdentityError};
 pub use pool::{
