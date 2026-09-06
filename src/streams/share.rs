@@ -27,6 +27,7 @@ pub enum ResetPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShareConfig {
   capacity: Capacity,
+  replay_latest: bool,
   reset_on_error: ResetPolicy,
   reset_on_complete: ResetPolicy,
   reset_on_ref_count_zero: ResetPolicy,
@@ -44,6 +45,7 @@ impl ShareConfig {
   pub fn try_new(capacity: usize) -> Result<Self, CapacityError> {
     Ok(Self {
       capacity: Capacity::new(capacity)?,
+      replay_latest: false,
       reset_on_error: ResetPolicy::Immediate,
       reset_on_complete: ResetPolicy::Immediate,
       reset_on_ref_count_zero: ResetPolicy::Delayed(Duration::from_secs(60)),
@@ -75,6 +77,16 @@ impl ShareConfig {
   /// Sets the policy applied when the final live view is dropped.
   pub fn with_ref_count_reset(mut self, policy: ResetPolicy) -> Self {
     self.reset_on_ref_count_zero = policy;
+    self
+  }
+
+  /// Replays the most recent value from the live generation to each joining
+  /// view before that view receives later live values.
+  ///
+  /// Replay remains bounded to one value and is cleared when its generation is
+  /// discarded by one of the configured reset policies.
+  pub fn with_replay_latest(mut self) -> Self {
+    self.replay_latest = true;
     self
   }
 }
@@ -119,6 +131,7 @@ struct Generation<T, E> {
   reset_token: u64,
   refs: usize,
   sender: broadcast::Sender<Fanout<T, E>>,
+  latest: Option<T>,
   terminal: Option<Terminal<E>>,
   source_task: Option<JoinHandle<()>>,
   reset_task: Option<JoinHandle<()>>,
@@ -214,6 +227,7 @@ enum ViewState<T, E> {
   Cold,
   Live {
     receiver: BroadcastStream<Fanout<T, E>>,
+    pending_replay: Option<T>,
     initial_terminal: Option<Terminal<E>>,
   },
   Done,
@@ -251,6 +265,12 @@ where
       }
       self.state = ViewState::Live {
         receiver: BroadcastStream::new(generation.sender.subscribe()),
+        pending_replay: self
+          .inner
+          .config
+          .replay_latest
+          .then(|| generation.latest.clone())
+          .flatten(),
         initial_terminal: generation.terminal.clone(),
       };
       self.lease_generation = Some(generation.id);
@@ -265,22 +285,19 @@ where
     let receiver = sender.subscribe();
     let source = (self.inner.factory)();
     let inner = Arc::clone(&self.inner);
-    let source_sender = sender.clone();
     let task = tokio::spawn(async move {
       let mut source = source;
       while let Some(item) = source.next().await {
         match item {
-          Ok(value) => {
-            let _ = source_sender.send(Fanout::Item(value));
-          }
+          Ok(value) => Inner::fanout_item(&inner, id, value),
           Err(error) => {
-            let _ = source_sender.send(Fanout::Error(error.clone()));
+            Inner::fanout_terminal(&inner, id, Fanout::Error(error.clone()));
             Inner::terminal(&inner, id, Terminal::Error(error));
             return;
           }
         }
       }
-      let _ = source_sender.send(Fanout::Complete);
+      Inner::fanout_terminal(&inner, id, Fanout::Complete);
       Inner::terminal(&inner, id, Terminal::Complete);
     });
     state.generation = Some(Generation {
@@ -288,12 +305,14 @@ where
       reset_token: 0,
       refs: 1,
       sender,
+      latest: None,
       terminal: None,
       source_task: Some(task),
       reset_task: None,
     });
     self.state = ViewState::Live {
       receiver: BroadcastStream::new(receiver),
+      pending_replay: None,
       initial_terminal: None,
     };
     self.lease_generation = Some(id);
@@ -316,6 +335,7 @@ where
     }
     let ViewState::Live {
       receiver,
+      pending_replay,
       initial_terminal,
       ..
     } = &mut this.state
@@ -328,6 +348,9 @@ where
         Terminal::Error(error) => Poll::Ready(Some(Err(ShareError::Source(error)))),
         Terminal::Complete => Poll::Ready(None),
       };
+    }
+    if let Some(value) = pending_replay.take() {
+      return Poll::Ready(Some(Ok(value)));
     }
     match Pin::new(receiver).poll_next(cx) {
       Poll::Ready(Some(Ok(Fanout::Item(value)))) => Poll::Ready(Some(Ok(value))),
@@ -360,6 +383,24 @@ where
   T: Clone + Send + 'static,
   E: Clone + Send + 'static,
 {
+  fn fanout_item(inner: &Arc<Self>, id: u64, value: T) {
+    let mut state = inner.state.lock().expect("share state poisoned");
+    let Some(generation) = state.generation.as_mut().filter(|value| value.id == id) else {
+      return;
+    };
+    if inner.config.replay_latest {
+      generation.latest = Some(value.clone());
+    }
+    let _ = generation.sender.send(Fanout::Item(value));
+  }
+
+  fn fanout_terminal(inner: &Arc<Self>, id: u64, value: Fanout<T, E>) {
+    let state = inner.state.lock().expect("share state poisoned");
+    if let Some(generation) = state.generation.as_ref().filter(|value| value.id == id) {
+      let _ = generation.sender.send(value);
+    }
+  }
+
   fn terminal(inner: &Arc<Self>, id: u64, terminal: Terminal<E>) {
     let policy = {
       let mut state = inner.state.lock().expect("share state poisoned");
@@ -512,7 +553,9 @@ mod tests {
         *observed_sender.lock().unwrap() = Some(tx);
         Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)) as BoxStream<_>
       },
-      ShareConfig::new(8).with_ref_count_reset(ResetPolicy::Immediate),
+      ShareConfig::new(8)
+        .with_replay_latest()
+        .with_ref_count_reset(ResetPolicy::Immediate),
     )
     .unwrap();
 

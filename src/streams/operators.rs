@@ -13,8 +13,8 @@
 //! that for you.
 
 use super::{
-  BoxStream, Driver, Multicast, OperationSpec, Replay, ResetPolicy, ShareConfig, Shared,
-  SharedView, StreamError,
+  BoxStream, Driver, Multicast, OperationSpec, Replay, ResetPolicy, ShareConfig, ShareError,
+  Shared, SharedView, StreamError,
 };
 use async_stream::stream;
 use futures_util::{Stream, StreamExt, pin_mut, stream::iter};
@@ -22,6 +22,62 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+
+/// Shares one operation activation with a completion observer.
+///
+/// `condition` receives a bounded view of the same cold source forwarded to
+/// downstream. Its first successful item completes the returned operation and
+/// drops both views and the source lease. A condition that completes without
+/// an item leaves the source running.
+pub fn factory_complete_when<T, E, L, C, S, Signal>(
+  factory: OperationSpec<T, E, L>,
+  condition: C,
+) -> OperationSpec<T, ShareError<E>, ()>
+where
+  T: Clone + Send + 'static,
+  E: Clone + Send + 'static,
+  L: Send + 'static,
+  C: Fn(SharedView<T, E>) -> S + Send + Sync + 'static,
+  S: Stream<Item = Result<Signal, ShareError<E>>> + Send + 'static,
+  Signal: Send + 'static,
+{
+  OperationSpec::new(move || {
+    let source = factory.clone();
+    let config = ShareConfig::new(64)
+      .with_error_reset(ResetPolicy::Immediate)
+      .with_complete_reset(ResetPolicy::Immediate)
+      .with_ref_count_reset(ResetPolicy::Immediate);
+    let shared = Shared::new(move || Box::pin(source.activate()), config)
+      .expect("constant complete_when share capacity is non-zero");
+    let mut downstream = Box::pin(shared.events());
+    let mut completion = Box::pin(condition(shared.events()));
+    let values = stream! {
+      let mut completion_open = true;
+      loop {
+        tokio::select! {
+          biased;
+          item = downstream.next() => match item {
+            Some(Ok(value)) => yield Ok(value),
+            Some(Err(error)) => {
+              yield Err(error);
+              return;
+            }
+            None => return,
+          },
+          item = completion.next(), if completion_open => match item {
+            Some(Ok(_)) => return,
+            Some(Err(error)) => {
+              yield Err(error);
+              return;
+            }
+            None => completion_open = false,
+          },
+        }
+      }
+    };
+    Ok(((), Box::pin(values)))
+  })
+}
 
 /// Applies an activation-scoped deadline to an operation factory.
 pub fn factory_timeout<T, E, L>(
@@ -563,25 +619,29 @@ mod tests {
   #[tokio::test]
   async fn complete_when_drops_one_shared_tree() {
     let drops = Arc::new(AtomicUsize::new(0));
+    let sender = Arc::new(std::sync::Mutex::new(None));
     let released = Arc::clone(&drops);
+    let captured = Arc::clone(&sender);
     let source = crate::streams::OperationSpec::new(move || {
+      let (tx, rx) = mpsc::unbounded_channel::<Result<u8, &'static str>>();
+      *captured.lock().unwrap() = Some(tx);
       Ok((
         Lease(Arc::clone(&released)),
-        Box::pin(futures_util::stream::pending())
+        Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
           as crate::streams::BoxStream<Result<u8, &'static str>>,
       ))
     });
-    let shared = source.share(8);
-    let mut downstream = shared.activate();
-    let mut condition = shared.activate();
+    let wrapped = source.complete_when(|view| view.map(|item| item.map(|_| ())));
+    let mut downstream = wrapped.activate();
 
     assert!(downstream.next().now_or_never().is_none());
-    assert!(condition.next().now_or_never().is_none());
     tokio::task::yield_now().await;
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
-
-    // A completion observer must own and tear down the full shared tree when
-    // it receives its first signal; merely observing its view must be enough.
+    assert!(downstream.next().now_or_never().is_none());
+    let tx = sender.lock().unwrap().as_ref().unwrap().clone();
+    tx.send(Ok(7)).unwrap();
+    assert_eq!(downstream.next().await, Some(Ok(7)));
+    assert_eq!(downstream.next().await, None);
+    tokio::task::yield_now().await;
     assert_eq!(drops.load(Ordering::SeqCst), 1);
   }
 

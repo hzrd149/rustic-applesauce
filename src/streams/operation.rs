@@ -123,6 +123,23 @@ impl<T, E, L> OperationSpec<T, E, L> {
   {
     SharedOperationSpec::new(self, capacity)
   }
+
+  /// Completes an execution when a condition observing the same shared source
+  /// emits its first successful item.
+  pub fn complete_when<C, S, Signal>(
+    self,
+    condition: C,
+  ) -> OperationSpec<T, crate::streams::ShareError<E>, ()>
+  where
+    T: Clone + Send + 'static,
+    E: Clone + Send + 'static,
+    L: Send + 'static,
+    C: Fn(crate::streams::SharedView<T, E>) -> S + Send + Sync + 'static,
+    S: Stream<Item = Result<Signal, crate::streams::ShareError<E>>> + Send + 'static,
+    Signal: Send + 'static,
+  {
+    crate::streams::operators::factory_complete_when(self, condition)
+  }
 }
 
 /// A lazy, single-consumer operation stream.
