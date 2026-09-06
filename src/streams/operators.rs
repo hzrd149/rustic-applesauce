@@ -13,15 +13,19 @@
 //! that for you.
 
 use super::{
-  BoxStream, Driver, Multicast, OperationSpec, Replay, ResetPolicy, ShareConfig, ShareError,
-  Shared, SharedView, StreamError,
+  BoxStream, Capacity, Driver, Multicast, OperationSpec, Replay, ResetPolicy, ShareConfig,
+  ShareError, Shared, SharedView, StreamError,
 };
 use async_stream::stream;
 use futures_util::{Stream, StreamExt, pin_mut, stream::iter};
+use lru::LruCache;
+use std::hash::Hash;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio_stream::StreamMap;
 
 /// Shares one operation activation with a completion observer.
 ///
@@ -77,6 +81,109 @@ where
     };
     Ok(((), Box::pin(values)))
   })
+}
+
+/// A value emitted by a keyed child stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tagged<K, T> {
+  /// The identity of the child that emitted [`value`](Self::value).
+  pub key: K,
+  /// The child stream's original value.
+  pub value: T,
+}
+
+/// Dynamically merges keyed child streams in observed readiness order.
+///
+/// Each child's internal order is preserved. Replacing or removing a key drops
+/// its previous child synchronously, and dropping the merge drops every
+/// remaining child.
+pub struct TaggedMerge<K, T> {
+  children: StreamMap<K, BoxStream<T>>,
+}
+
+impl<K, T> TaggedMerge<K, T>
+where
+  K: Eq + Hash,
+{
+  /// Creates an empty keyed merge.
+  pub fn new() -> Self {
+    Self {
+      children: StreamMap::new(),
+    }
+  }
+
+  /// Inserts a child stream, synchronously dropping a previous child at `key`.
+  pub fn insert<S>(&mut self, key: K, stream: S)
+  where
+    S: Stream<Item = T> + Send + 'static,
+  {
+    let _ = self.children.insert(key, Box::pin(stream));
+  }
+
+  /// Removes and drops the child at `key`, returning whether one was present.
+  pub fn remove(&mut self, key: &K) -> bool {
+    self.children.remove(key).is_some()
+  }
+
+  /// Returns whether there are no active child streams.
+  pub fn is_empty(&self) -> bool {
+    self.children.is_empty()
+  }
+}
+
+impl<K, T> Default for TaggedMerge<K, T>
+where
+  K: Eq + Hash,
+{
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl<K, T> Stream for TaggedMerge<K, T>
+where
+  K: Clone + Eq + Hash + Unpin,
+{
+  type Item = Tagged<K, T>;
+
+  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.as_mut().get_mut();
+    match Pin::new(&mut this.children).poll_next(cx) {
+      Poll::Ready(Some((key, value))) => Poll::Ready(Some(Tagged { key, value })),
+      Poll::Ready(None) => Poll::Ready(None),
+      Poll::Pending => Poll::Pending,
+    }
+  }
+}
+
+/// Suppresses repeated caller-selected keys with activation-local bounded LRU
+/// state while forwarding items without an extracted key unchanged.
+pub fn dedup_lru_by<S, K, F>(
+  source: S,
+  capacity: Capacity,
+  mut extract: F,
+) -> impl Stream<Item = S::Item>
+where
+  S: Stream,
+  K: Eq + Hash,
+  F: FnMut(&S::Item) -> Option<K>,
+{
+  stream! {
+    let mut source = Box::pin(source);
+    let mut seen = LruCache::new(
+      NonZeroUsize::new(capacity.get()).expect("Capacity is validated non-zero"),
+    );
+    while let Some(item) = source.next().await {
+      match extract(&item) {
+        Some(key) if seen.get(&key).is_some() => {}
+        Some(key) => {
+          seen.put(key, ());
+          yield item;
+        }
+        None => yield item,
+      }
+    }
+  }
 }
 
 /// Applies an activation-scoped deadline to an operation factory.
@@ -593,8 +700,8 @@ where
 mod tests {
   use super::super::Multicast;
   use super::{
-    combine_latest, distinct_until_changed, retry, share, share_replay, start_with, switch_map,
-    tap, with_latest_from,
+    Tagged, TaggedMerge, combine_latest, dedup_lru_by, distinct_until_changed, retry, share,
+    share_replay, start_with, switch_map, tap, with_latest_from,
   };
   use futures_util::{FutureExt, Stream, StreamExt, stream::iter};
   use std::sync::Arc;
@@ -650,30 +757,71 @@ mod tests {
     let (left_tx, left_rx) = mpsc::unbounded_channel();
     let (right_tx, right_rx) = mpsc::unbounded_channel();
     let mut merged = TaggedMerge::new();
-    merged.insert("left", tokio_stream::wrappers::UnboundedReceiverStream::new(left_rx));
-    merged.insert("right", tokio_stream::wrappers::UnboundedReceiverStream::new(right_rx));
+    merged.insert(
+      "left",
+      tokio_stream::wrappers::UnboundedReceiverStream::new(left_rx),
+    );
+    merged.insert(
+      "right",
+      tokio_stream::wrappers::UnboundedReceiverStream::new(right_rx),
+    );
 
     right_tx.send(10).unwrap();
-    left_tx.send(1).unwrap();
-    left_tx.send(2).unwrap();
-
     assert_eq!(
-      merged.collect::<Vec<_>>().await,
-      vec![
-        Tagged {
-          key: "right",
-          value: 10,
-        },
-        Tagged {
-          key: "left",
-          value: 1,
-        },
-        Tagged {
-          key: "left",
-          value: 2,
-        },
-      ]
+      merged.next().await,
+      Some(Tagged {
+        key: "right",
+        value: 10,
+      })
     );
+    left_tx.send(1).unwrap();
+    assert_eq!(
+      merged.next().await,
+      Some(Tagged {
+        key: "left",
+        value: 1,
+      })
+    );
+    left_tx.send(2).unwrap();
+    assert_eq!(
+      merged.next().await,
+      Some(Tagged {
+        key: "left",
+        value: 2,
+      })
+    );
+    drop(left_tx);
+    drop(right_tx);
+    assert_eq!(merged.next().await, None);
+  }
+
+  #[test]
+  fn tagged_merge_replaces_removes_and_drops_children() {
+    struct TrackedStream(Arc<AtomicUsize>);
+    impl Stream for TrackedStream {
+      type Item = u8;
+
+      fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+      ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Pending
+      }
+    }
+    impl Drop for TrackedStream {
+      fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut merged = TaggedMerge::new();
+    merged.insert("relay", TrackedStream(Arc::clone(&drops)));
+    merged.insert("relay", TrackedStream(Arc::clone(&drops)));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(merged.remove(&"relay"));
+    assert!(!merged.remove(&"relay"));
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
   }
 
   #[tokio::test]
@@ -706,9 +854,11 @@ mod tests {
     ]);
 
     assert_eq!(
-      dedup_lru_by(items, crate::streams::Capacity::new(2).unwrap(), |item| item.value)
-        .collect::<Vec<_>>()
-        .await,
+      dedup_lru_by(items, crate::streams::Capacity::new(2).unwrap(), |item| {
+        item.value
+      })
+      .collect::<Vec<_>>()
+      .await,
       vec![
         Tagged {
           key: "alpha",
@@ -732,6 +882,21 @@ mod tests {
         },
       ]
     );
+  }
+
+  #[tokio::test]
+  async fn dedup_lru_by_keeps_empty_single_and_independent_activations() {
+    let capacity = crate::streams::Capacity::new(1).unwrap();
+    assert!(
+      dedup_lru_by(iter::<[u8; 0]>([]), capacity, |_| Some(0u8))
+        .collect::<Vec<_>>()
+        .await
+        .is_empty()
+    );
+    let first = dedup_lru_by(iter([1u8]), capacity, |value| Some(*value));
+    let second = dedup_lru_by(iter([1u8]), capacity, |value| Some(*value));
+    assert_eq!(first.collect::<Vec<_>>().await, vec![1]);
+    assert_eq!(second.collect::<Vec<_>>().await, vec![1]);
   }
 
   async fn collect<S: Stream>(source: S) -> Vec<S::Item> {
