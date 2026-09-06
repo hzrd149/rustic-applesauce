@@ -645,6 +645,95 @@ mod tests {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
   }
 
+  #[tokio::test]
+  async fn tagged_merge_preserves_child_order_and_ready_arrival() {
+    let (left_tx, left_rx) = mpsc::unbounded_channel();
+    let (right_tx, right_rx) = mpsc::unbounded_channel();
+    let mut merged = TaggedMerge::new();
+    merged.insert("left", tokio_stream::wrappers::UnboundedReceiverStream::new(left_rx));
+    merged.insert("right", tokio_stream::wrappers::UnboundedReceiverStream::new(right_rx));
+
+    right_tx.send(10).unwrap();
+    left_tx.send(1).unwrap();
+    left_tx.send(2).unwrap();
+
+    assert_eq!(
+      merged.collect::<Vec<_>>().await,
+      vec![
+        Tagged {
+          key: "right",
+          value: 10,
+        },
+        Tagged {
+          key: "left",
+          value: 1,
+        },
+        Tagged {
+          key: "left",
+          value: 2,
+        },
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn dedup_preserves_first_tag_and_reemits_after_eviction() {
+    let items = iter([
+      Tagged {
+        key: "alpha",
+        value: Some("a"),
+      },
+      Tagged {
+        key: "status",
+        value: None,
+      },
+      Tagged {
+        key: "beta",
+        value: Some("a"),
+      },
+      Tagged {
+        key: "gamma",
+        value: Some("b"),
+      },
+      Tagged {
+        key: "delta",
+        value: Some("c"),
+      },
+      Tagged {
+        key: "epsilon",
+        value: Some("a"),
+      },
+    ]);
+
+    assert_eq!(
+      dedup_lru_by(items, crate::streams::Capacity::new(2).unwrap(), |item| item.value)
+        .collect::<Vec<_>>()
+        .await,
+      vec![
+        Tagged {
+          key: "alpha",
+          value: Some("a"),
+        },
+        Tagged {
+          key: "status",
+          value: None,
+        },
+        Tagged {
+          key: "gamma",
+          value: Some("b"),
+        },
+        Tagged {
+          key: "delta",
+          value: Some("c"),
+        },
+        Tagged {
+          key: "epsilon",
+          value: Some("a"),
+        },
+      ]
+    );
+  }
+
   async fn collect<S: Stream>(source: S) -> Vec<S::Item> {
     Box::pin(source).collect().await
   }
