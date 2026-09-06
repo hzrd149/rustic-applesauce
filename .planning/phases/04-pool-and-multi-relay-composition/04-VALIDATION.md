@@ -45,6 +45,9 @@ created: "2026-09-06"
 | 04-02-02 | 02 | 2 | GRUP-02 | T-04-08, T-04-09 | Bounded first-seen deduplication and provenance | integration unit | `cargo test --test phase04_nyquist group_deduplication_keeps_first_provenance_and_reemits_after_bounded_eviction -- --exact --nocapture` | ✅ `tests/phase04_nyquist.rs` | ✅ green |
 | 04-03-01 | 03 | 3 | GRUP-01, GRUP-02, GRUP-03, GRUP-04, GRUP-07 | T-04-12, T-04-13, T-04-14 | Cold normalized fan-out, tagged partial outcomes, grace, empty-pending behavior, and whole-timeout teardown | integration + paused-time async | `cargo test --test phase04_nyquist fixed_group_is_cold_deduplicates_members_and_activations_stay_independent -- --exact --nocapture && cargo test --test phase04_nyquist fixed_request_keeps_partial_failure_provenance_and_finishes_after_grace -- --exact --nocapture && cargo test --test phase04_nyquist dynamic_all_silent_request_times_out_at_group_boundary_and_tears_down_once -- --exact --nocapture` | ✅ `tests/phase04_nyquist.rs` | ✅ green |
 | 04-03-02 | 03 | 3 | GRUP-05, GRUP-06, GRUP-07 | T-04-11, T-04-15 | Open-empty transition, exact removal, normalized membership, fused timeout, and competing terminal schedules | integration + paused-time async | `cargo test --test phase04_nyquist dynamic_open_empty_membership_waits_then_starts_exactly_one_child -- --exact --nocapture && cargo test --test phase04_nyquist dynamic_membership_removal_cancels_only_the_removed_live_child -- --exact --nocapture && cargo test --test phase04_nyquist dynamic_request_timeout_is_one_group_terminal_outcome -- --exact --nocapture && cargo test --test phase04_nyquist dynamic_request_competing_terminal_schedules_fuse_one_outcome_and_cleanup_once -- --exact --nocapture && cargo test --test phase04_nyquist dynamic_request_completion_membership_change_child_terminal_and_drop_are_single_terminal_paths -- --exact --nocapture` | ✅ `tests/phase04_nyquist.rs` | ✅ green |
+| 04-04-01 | 04 | 4 | POOL-03 | T-04-03, T-04-04 | Capacity controls activation-local bounded delivery; overflow is observable and teardown is structural | async unit + integration | `cargo test --lib relay::pool::tests::operation_capacity_bounds_delivery_and_reports_lag -- --exact --nocapture && cargo test --test phase04_nyquist pool_operation_capacity_is_runtime_effective_and_overridable -- --exact --nocapture` | ✅ `src/relay/pool.rs`, `tests/phase04_nyquist.rs` | ✅ green |
+| 04-04-02 | 04 | 4 | GRUP-04 | T-04-06 | A queued completion signal cannot starve behind a continually ready source and drops one shared tree | async unit | `cargo test --lib streams::operators::tests::complete_when_ready_condition_cannot_starve_behind_ready_downstream -- --exact --nocapture && cargo test --lib streams::operators::tests::complete_when_drops_one_shared_tree -- --exact --nocapture` | ✅ `src/streams/operators.rs` | ✅ green |
+| 04-04-03 | 04 | 4 | GRUP-04 | T-04-14, T-04-15 | Distinct-event and nested completion latches are activation-local; group timeout remains a fused group-level outcome | async unit + paused-time integration | `cargo test --lib relay::group::tests::all_condition_latches_predicates_across_distinct_events -- --exact --nocapture && cargo test --test phase04_nyquist group_requests_use_complete_when_before_outer_timeout -- --exact --nocapture && cargo test --test phase04_nyquist group_all_condition_is_activation_local_across_separate_events -- --exact --nocapture` | ✅ `src/relay/group.rs`, `tests/phase04_nyquist.rs` | ✅ green |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -57,7 +60,7 @@ created: "2026-09-06"
 - [x] Phase-owned implementation tests executed during Plan 04 completion.
 - [x] Nyquist integration fixture added in `tests/phase04_nyquist.rs` for the previously partial requirements.
 
-Dependency chain: `04-01 Task 1 → 04-01 Task 2 → 04-02 Task 1 → 04-02 Task 2 → 04-03 Task 1 → 04-03 Task 2`. The plan frontmatter enforces the cross-plan edges; XML task order plus each plan's `<wave_0_validation_gate>` enforces the intra-plan edges.
+Dependency chain: `04-01 Task 1 → 04-01 Task 2 → 04-02 Task 1 → 04-02 Task 2 → 04-03 Task 1 → 04-03 Task 2 → 04-04 Tasks 1–3`. The plan frontmatter enforces the cross-plan edges; XML task order plus each plan's `<wave_0_validation_gate>` enforces the intra-plan edges.
 
 ---
 
@@ -69,7 +72,7 @@ All phase behaviors have automated verification.
 
 ## Validation Sign-Off
 
-- [x] All six implementation tasks have a runnable `<automated>` verify and a named RED-first Wave 0 owner
+- [x] All nine implementation tasks have a runnable `<automated>` verify and a named RED-first Wave 0 owner
 - [x] Sampling continuity: every task ends with focused automated verification
 - [x] Wave 0 planning covers all five missing fixture locations with explicit owners and dependency gates
 - [x] No watch-mode flags
@@ -108,3 +111,13 @@ All phase behaviors have automated verification.
 | Gaps found | 2 |
 | Resolved | 2 |
 | Escalated | 0 |
+
+## Validation Audit 2026-09-06 (Post-04-04 Coverage Re-audit)
+
+| Metric | Count |
+|--------|-------|
+| Gaps found | 0 behavioral / 3 traceability entries |
+| Resolved | 3 |
+| Escalated | 0 |
+
+All 04-04 behavioral requirements already had passing adversarial tests. This re-audit added their omitted task-level verification-map entries and reran the relevant test suites and full quality gate.
