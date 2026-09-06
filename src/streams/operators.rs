@@ -753,6 +753,29 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn complete_when_ready_condition_cannot_starve_behind_ready_downstream() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let released = Arc::clone(&drops);
+    let source = crate::streams::OperationSpec::new(move || {
+      let ready = futures_util::stream::iter((0_u8..64).map(Ok));
+      let pending = futures_util::stream::pending::<Result<u8, &'static str>>();
+      Ok((
+        Lease(Arc::clone(&released)),
+        Box::pin(ready.chain(pending)) as crate::streams::BoxStream<_>,
+      ))
+    });
+    let wrapped = source.complete_when(|view| view.map(|item| item.map(|_| ())));
+    let values = wrapped.activate().collect::<Vec<_>>().await;
+
+    assert!(
+      values.len() <= 2,
+      "a queued completion signal must win within bounded downstream polls"
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
   async fn tagged_merge_preserves_child_order_and_ready_arrival() {
     let (left_tx, left_rx) = mpsc::unbounded_channel();
     let (right_tx, right_rx) = mpsc::unbounded_channel();
