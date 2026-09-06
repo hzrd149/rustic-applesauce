@@ -180,6 +180,8 @@ pub enum GroupRequestCondition {
   All(Vec<GroupRequestCondition>),
 }
 
+type RequestPredicate = dyn Fn(&RelayIdentity, &RequestEvent) -> bool + Send + Sync + 'static;
+
 impl GroupRequestCondition {
   fn activate(&self, members: usize) -> ActiveGroupRequestCondition {
     match self {
@@ -224,7 +226,7 @@ enum ActiveGroupRequestCondition {
     settled: BTreeSet<RelayIdentity>,
   },
   Predicate {
-    predicate: Arc<dyn Fn(&RelayIdentity, &RequestEvent) -> bool + Send + Sync + 'static>,
+    predicate: Arc<RequestPredicate>,
     matched: bool,
   },
   Any(Vec<ActiveGroupRequestCondition>),
@@ -511,9 +513,14 @@ where
               _ = &mut deadline => { yield Err(GroupOperationError::Timeout { duration: options.timeout }); return; }
               item = merged.next() => match item {
                 Some(item) => {
-                  if let Ok(event) = &item.value.outcome {
-                    if condition.observe(&item.value.relay, event) {
-                      if options.condition.uses_eose_grace() { grace = Some(Box::pin(tokio::time::sleep(options.eose_grace))); } else { yield Ok(item.value); return; }
+                  if let Ok(event) = &item.value.outcome
+                    && condition.observe(&item.value.relay, event)
+                  {
+                    if options.condition.uses_eose_grace() {
+                      grace = Some(Box::pin(tokio::time::sleep(options.eose_grace)));
+                    } else {
+                      yield Ok(item.value);
+                      return;
                     }
                   }
                   yield Ok(item.value);
