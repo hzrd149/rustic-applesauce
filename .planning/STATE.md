@@ -4,16 +4,16 @@ milestone: v0.1.0
 current_phase: 04
 current_phase_name: Pool and Multi-Relay Composition
 status: executing
-stopped_at: Completed 04-01-PLAN.md
-last_updated: "2026-09-06T18:51:56.642Z"
+stopped_at: Completed 04-02-PLAN.md
+last_updated: "2026-09-06T19:02:41.732Z"
 last_activity: 2026-09-06
 last_activity_desc: Phase 04 execution started
-state_head: 1e00ae1e53c49d4a85267e9753c8294ca09ed1db
+state_head: a8ba85f05535bf58071d7489902c69ba81d8a039
 progress:
   total_phases: 5
   completed_phases: 3
   total_plans: 34
-  completed_plans: 32
+  completed_plans: 33
   percent: 60
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 ## Current Position
 
 Phase: 04 (Pool and Multi-Relay Composition) — EXECUTING
-Plan: 2 of 3
+Plan: 3 of 3
 Status: Ready to execute
 Last activity: 2026-09-06 — Phase 04 execution started
 
@@ -82,6 +82,7 @@ Progress: [██████░░░░] 60%
 | Phase 03 P04 | 3 min | 2 tasks | 3 files |
 | Phase 03 P05 | 6min | 2 tasks | 3 files |
 | Phase 04 P01 | 8min | 2 tasks | 5 files |
+| Phase 04 P02 | 10min | 2 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -137,6 +138,9 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 03]: Reply-view exhaustion is terminal for admitted REQs and indeterminate for admitted EVENTs.
 - [Phase 04]: Relay identity preserves path/query spelling while normalizing only structural WebSocket URL fields.
 - [Phase 04]: PoolDriver uses an explicit aggregate waker so pending children and map changes cannot spin or orphan drivers.
+- [Phase 04]: complete_when owns two views of one immediate-reset Shared generation and exposes ShareError at its boundary.
+- [Phase 04]: Replay-latest is an opt-in ShareConfig mode whose snapshot and live receiver are established under one generation lock.
+- [Phase 04]: TaggedMerge uses StreamMap and dedup_lru_by accepts a caller-controlled optional-key extractor.
 
 ### Pending Todos
 
@@ -155,6 +159,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-06T18:51:56.535Z
-Stopped at: Completed 04-01-PLAN.md
+Last session: 2026-09-06T19:02:41.641Z
+Stopped at: Completed 04-02-PLAN.md
 Resume file: None

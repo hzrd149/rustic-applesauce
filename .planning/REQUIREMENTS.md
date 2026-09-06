@@ -45,10 +45,10 @@ Requirements for the first publishable release. Each requirement maps to exactly
 ### Relay Groups
 
 - [ ] **GRUP-01**: A consumer can create a fixed relay group and run subscription, finite request, and publish operations across all members
-- [ ] **GRUP-02**: Group request and subscription streams merge events from available relays and emit each event ID at most once within a documented bounded deduplication scope
+- [x] **GRUP-02**: Group request and subscription streams merge events from available relays and emit each event ID at most once within a documented bounded deduplication scope
 - [ ] **GRUP-03**: Group operations preserve relay provenance and per-relay terminal outcomes so partial availability and partial publish success remain visible
-- [ ] **GRUP-04**: A finite group request completes deterministically under a documented policy without waiting forever for silent relays
-- [ ] **GRUP-05**: A consumer can drive group membership from a changing relay-set stream; additions start once, removals cancel once, and unchanged relays are not restarted
+- [x] **GRUP-04**: A finite group request completes deterministically under a documented policy without waiting forever for silent relays
+- [x] **GRUP-05**: A consumer can drive group membership from a changing relay-set stream; additions start once, removals cancel once, and unchanged relays are not restarted
 - [ ] **GRUP-06**: Reordered, repeated, or normalization-equivalent relay URLs do not duplicate group operations or physical connections
 - [ ] **GRUP-07**: Empty-group behavior is documented and deterministic for subscriptions, requests, and publishing
 
@@ -118,10 +118,10 @@ Deferred to the next semantic-version milestone and intentionally absent from th
 | POOL-03 | Phase 4 | Complete |
 | POOL-04 | Phase 4 | Complete |
 | GRUP-01 | Phase 4 | Pending |
-| GRUP-02 | Phase 4 | Pending |
+| GRUP-02 | Phase 4 | Complete |
 | GRUP-03 | Phase 4 | Pending |
-| GRUP-04 | Phase 4 | Pending |
-| GRUP-05 | Phase 4 | Pending |
+| GRUP-04 | Phase 4 | Complete |
+| GRUP-05 | Phase 4 | Complete |
 | GRUP-06 | Phase 4 | Pending |
 | GRUP-07 | Phase 4 | Pending |
 | REL-01 | Phase 1 | Complete |
