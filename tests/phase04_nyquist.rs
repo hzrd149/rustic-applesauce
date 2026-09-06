@@ -23,6 +23,7 @@ impl rustic_applesauce::relay::ParentSignal for Parent {}
 struct TestSocket {
   events: broadcast::Sender<RelayEvent<Parent>>,
   requests: Arc<AtomicUsize>,
+  closes: Arc<AtomicUsize>,
   send_eose: bool,
 }
 
@@ -55,6 +56,7 @@ impl TypedRelaySocket for TestSocket {
   }
 
   fn close_req(&self, _: String) -> Result<(), SendError> {
+    self.closes.fetch_add(1, Ordering::SeqCst);
     Ok(())
   }
   fn send_event(&self, _: Event) -> BoxFuture<'static, Result<(), SendError>> {
@@ -70,6 +72,7 @@ impl TypedRelaySocket for TestSocket {
 struct TestFactory {
   creates: Arc<AtomicUsize>,
   requests: Arc<AtomicUsize>,
+  closes: Arc<AtomicUsize>,
   fail: Option<RelayIdentity>,
   silent: Option<RelayIdentity>,
 }
@@ -101,6 +104,7 @@ impl RelayFactory for TestFactory {
       Relay::new(TestSocket {
         events,
         requests: Arc::clone(&self.requests),
+        closes: Arc::clone(&self.closes),
         send_eose: self.silent.as_ref() != Some(identity),
       }),
       Box::pin(async { Ok(()) }),
@@ -113,10 +117,12 @@ fn pool(
 ) -> (RelayPool<TestFactory>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
   let creates = Arc::new(AtomicUsize::new(0));
   let requests = Arc::new(AtomicUsize::new(0));
+  let closes = Arc::new(AtomicUsize::new(0));
   let (pool, _driver) = RelayPool::new(
     TestFactory {
       creates: Arc::clone(&creates),
       requests: Arc::clone(&requests),
+      closes,
       fail,
       silent: None,
     },
@@ -229,6 +235,7 @@ async fn fixed_request_keeps_partial_failure_provenance_and_finishes_after_grace
     TestFactory {
       creates,
       requests,
+      closes: Arc::new(AtomicUsize::new(0)),
       fail: Some(rejected.clone()),
       silent: Some(silent.clone()),
     },
@@ -300,6 +307,58 @@ async fn dynamic_open_empty_membership_waits_then_starts_exactly_one_child() {
     "duplicate membership identities must create one child"
   );
   assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn dynamic_membership_removal_cancels_only_the_removed_live_child() {
+  let relay = RelayIdentity::try_new("wss://removed.example").unwrap();
+  let creates = Arc::new(AtomicUsize::new(0));
+  let requests = Arc::new(AtomicUsize::new(0));
+  let closes = Arc::new(AtomicUsize::new(0));
+  let (pool, _) = RelayPool::new(
+    TestFactory {
+      creates: Arc::clone(&creates),
+      requests,
+      closes: Arc::clone(&closes),
+      fail: None,
+      silent: None,
+    },
+    Default::default(),
+  )
+  .unwrap();
+  let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+  let receiver = Arc::new(std::sync::Mutex::new(Some(rx)));
+  let membership: OperationSpec<Vec<RelayIdentity>, Infallible, ()> =
+    OperationSpec::new(move || {
+      let rx = receiver
+        .lock()
+        .unwrap()
+        .take()
+        .expect("test membership activates once");
+      Ok((
+        (),
+        Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)),
+      ))
+    });
+  let group = DynamicRelayGroup::new(pool, membership, GroupConfig::default());
+  let mut operation = group.subscribe(vec![Filter::default()]).activate();
+
+  tx.send(Ok(vec![relay])).unwrap();
+  assert!(
+    matches!(operation.next().await, Some(Ok(tagged)) if matches!(tagged.outcome, Ok(rustic_applesauce::relay::SubscriptionEvent::Eose)))
+  );
+  assert_eq!(creates.load(Ordering::SeqCst), 1);
+  tx.send(Ok(vec![])).unwrap();
+  assert!(
+    tokio::time::timeout(Duration::from_millis(10), operation.next())
+      .await
+      .is_err()
+  );
+  assert_eq!(
+    closes.load(Ordering::SeqCst),
+    1,
+    "removing one member must drop its live child once"
+  );
 }
 
 #[tokio::test(start_paused = true)]
