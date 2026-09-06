@@ -57,25 +57,39 @@ where
     let mut completion = Box::pin(condition(shared.events()));
     let values = stream! {
       let mut completion_open = true;
+      let mut downstream_has_progressed = false;
       loop {
-        tokio::select! {
-          biased;
-          item = downstream.next() => match item {
-            Some(Ok(value)) => yield Ok(value),
-            Some(Err(error)) => {
-              yield Err(error);
-              return;
-            }
-            None => return,
-          },
-          item = completion.next(), if completion_open => match item {
-            Some(Ok(_)) => return,
-            Some(Err(error)) => {
-              yield Err(error);
-              return;
-            }
-            None => completion_open = false,
-          },
+        if downstream_has_progressed {
+          tokio::select! {
+            biased;
+            item = completion.next(), if completion_open => match item {
+              Some(Ok(_)) => return,
+              Some(Err(error)) => { yield Err(error); return; }
+              None => completion_open = false,
+            },
+            item = downstream.next() => match item {
+              Some(Ok(value)) => yield Ok(value),
+              Some(Err(error)) => { yield Err(error); return; }
+              None => return,
+            },
+          }
+        } else {
+          tokio::select! {
+            biased;
+            item = downstream.next() => match item {
+              Some(Ok(value)) => {
+                downstream_has_progressed = true;
+                yield Ok(value);
+              }
+              Some(Err(error)) => { yield Err(error); return; }
+              None => return,
+            },
+            item = completion.next(), if completion_open => match item {
+              Some(Ok(_)) => return,
+              Some(Err(error)) => { yield Err(error); return; }
+              None => completion_open = false,
+            },
+          }
         }
       }
     };
