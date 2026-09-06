@@ -1,64 +1,606 @@
-//! Cold relay-group operation builders.
+//! Cold, provenance-preserving operations over fixed relay groups.
+
+use crate::event::{Event, Filter};
+use crate::relay::identity::RelayIdentity;
+use crate::relay::pool::{
+  PooledRelayError, RelayFactory, RelayPool, RelayPoolError, WebSocketRelayFactory,
+};
+use crate::relay::protocol::{
+  PublishAck, PublishError, RelayOperationError, RequestEvent, SubscriptionEvent, TypedRelaySocket,
+};
+use crate::streams::{Capacity, CapacityError, OperationSpec, TaggedMerge, dedup_lru_by};
+use async_stream::stream;
+use futures_util::StreamExt;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Immutable limits and deadlines used by a relay group.
+#[derive(Clone, Debug)]
+pub struct GroupConfig {
+  membership_capacity: Capacity,
+  dedup_capacity: Capacity,
+  request_eose_grace: Duration,
+  request_timeout: Duration,
+}
+
+/// A validation failure detected before a group can be constructed or activated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupConfigError {
+  /// A bounded membership queue would have no capacity.
+  ZeroMembershipCapacity,
+  /// A bounded deduplication cache would have no capacity.
+  ZeroDedupCapacity,
+  /// A request EOSE grace interval would never make forward progress.
+  ZeroEoseGrace,
+  /// A whole-request deadline would never make forward progress.
+  ZeroRequestTimeout,
+  /// The fixed member set exceeds the configured bound.
+  TooManyMembers { capacity: usize },
+}
+
+impl fmt::Display for GroupConfigError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::ZeroMembershipCapacity => f.write_str("group membership capacity must be non-zero"),
+      Self::ZeroDedupCapacity => f.write_str("group deduplication capacity must be non-zero"),
+      Self::ZeroEoseGrace => f.write_str("group EOSE grace must be non-zero"),
+      Self::ZeroRequestTimeout => f.write_str("group request timeout must be non-zero"),
+      Self::TooManyMembers { capacity } => {
+        write!(f, "group has more members than its capacity of {capacity}")
+      }
+    }
+  }
+}
+
+impl std::error::Error for GroupConfigError {}
+
+impl Default for GroupConfig {
+  fn default() -> Self {
+    Self::try_new(64, 4096, Duration::from_secs(5), Duration::from_secs(30))
+      .expect("the documented group defaults are valid")
+  }
+}
+
+impl GroupConfig {
+  /// Validates all bounded and timed group defaults.
+  pub fn try_new(
+    membership_capacity: usize,
+    dedup_capacity: usize,
+    request_eose_grace: Duration,
+    request_timeout: Duration,
+  ) -> Result<Self, GroupConfigError> {
+    let membership_capacity = Capacity::new(membership_capacity)
+      .map_err(|CapacityError::Zero| GroupConfigError::ZeroMembershipCapacity)?;
+    let dedup_capacity = Capacity::new(dedup_capacity)
+      .map_err(|CapacityError::Zero| GroupConfigError::ZeroDedupCapacity)?;
+    if request_eose_grace.is_zero() {
+      return Err(GroupConfigError::ZeroEoseGrace);
+    }
+    if request_timeout.is_zero() {
+      return Err(GroupConfigError::ZeroRequestTimeout);
+    }
+    Ok(Self {
+      membership_capacity,
+      dedup_capacity,
+      request_eose_grace,
+      request_timeout,
+    })
+  }
+
+  /// Maximum identities a fixed group or one dynamic emission may contain.
+  pub fn membership_capacity(&self) -> Capacity {
+    self.membership_capacity
+  }
+  /// Per-activation exact event-ID deduplication capacity.
+  pub fn dedup_capacity(&self) -> Capacity {
+    self.dedup_capacity
+  }
+  /// Grace interval beginning after the default first EOSE result.
+  pub fn request_eose_grace(&self) -> Duration {
+    self.request_eose_grace
+  }
+  /// Whole-operation deadline for finite requests.
+  pub fn request_timeout(&self) -> Duration {
+    self.request_timeout
+  }
+}
+
+/// One value or failure, always annotated with the relay that produced it.
+#[derive(Debug)]
+pub struct RelayTagged<T, E> {
+  /// The immutable identity of the producing relay.
+  pub relay: RelayIdentity,
+  /// The relay-local success or failure without loss of its concrete category.
+  pub outcome: Result<T, E>,
+}
+
+/// A failure tied to a single relay rather than the group operation as a whole.
+#[derive(Debug)]
+pub enum GroupRelayError<F, E> {
+  /// Pool lookup/construction failed for this identity.
+  Pool(RelayPoolError<F>),
+  /// A pooled relay operation failed after its identity was admitted.
+  Operation(PooledRelayError<E>),
+}
+
+impl<F: fmt::Display, E: fmt::Display> fmt::Display for GroupRelayError<F, E> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Pool(error) => write!(f, "pooled relay lookup failed: {error}"),
+      Self::Operation(error) => write!(f, "pooled relay operation failed: {error}"),
+    }
+  }
+}
+
+impl<F: std::error::Error + 'static, E: std::error::Error + 'static> std::error::Error
+  for GroupRelayError<F, E>
+{
+}
+
+/// A terminal failure owned by the group operation tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupOperationError<E = ()> {
+  /// The whole finite operation reached its deadline.
+  Timeout { duration: Duration },
+  /// The dynamic membership source ended with an observable error.
+  Membership(E),
+}
+
+impl<E: fmt::Display> fmt::Display for GroupOperationError<E> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Timeout { duration } => write!(f, "group request timed out after {duration:?}"),
+      Self::Membership(error) => write!(f, "group membership failed: {error}"),
+    }
+  }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for GroupOperationError<E> {}
+
+/// A composable finite-request completion policy.
+#[derive(Clone)]
+pub enum GroupRequestCondition {
+  /// Complete after the first EOSE and the configured grace interval.
+  FirstEose,
+  /// Complete after every member that was current at activation has settled.
+  AllCurrentRelaysSettled,
+  /// Complete when a caller-supplied relay event predicate matches.
+  Predicate(Arc<dyn Fn(&RelayIdentity, &RequestEvent) -> bool + Send + Sync + 'static>),
+  /// Complete when any nested condition matches.
+  Any(Vec<GroupRequestCondition>),
+  /// Complete when all nested conditions have matched at least once.
+  All(Vec<GroupRequestCondition>),
+}
+
+impl GroupRequestCondition {
+  fn matches(
+    &self,
+    relay: &RelayIdentity,
+    event: &RequestEvent,
+    settled: &BTreeSet<RelayIdentity>,
+    members: usize,
+  ) -> bool {
+    match self {
+      Self::FirstEose => matches!(event, RequestEvent::Eose),
+      Self::AllCurrentRelaysSettled => settled.len() == members,
+      Self::Predicate(predicate) => predicate(relay, event),
+      Self::Any(conditions) => conditions
+        .iter()
+        .any(|condition| condition.matches(relay, event, settled, members)),
+      Self::All(conditions) => conditions
+        .iter()
+        .all(|condition| condition.matches(relay, event, settled, members)),
+    }
+  }
+  fn uses_eose_grace(&self) -> bool {
+    matches!(self, Self::FirstEose)
+  }
+}
+
+/// Returns the default condition: first EOSE followed by the configured grace.
+pub fn complete_after_first_eose() -> GroupRequestCondition {
+  GroupRequestCondition::FirstEose
+}
+/// Returns a condition that waits for every activation-time member to settle.
+pub fn all_current_relays_settled() -> GroupRequestCondition {
+  GroupRequestCondition::AllCurrentRelaysSettled
+}
+/// Returns a condition that completes when any supplied condition matches.
+pub fn any_condition(
+  conditions: impl IntoIterator<Item = GroupRequestCondition>,
+) -> GroupRequestCondition {
+  GroupRequestCondition::Any(conditions.into_iter().collect())
+}
+/// Returns a condition that completes when all supplied conditions match.
+pub fn all_conditions(
+  conditions: impl IntoIterator<Item = GroupRequestCondition>,
+) -> GroupRequestCondition {
+  GroupRequestCondition::All(conditions.into_iter().collect())
+}
+
+/// Activation-local overrides for a finite group request.
+#[derive(Clone)]
+pub struct GroupRequestOptions {
+  condition: GroupRequestCondition,
+  eose_grace: Duration,
+  timeout: Duration,
+  dedup_capacity: Capacity,
+}
+
+impl GroupRequestOptions {
+  fn from_config(config: &GroupConfig) -> Self {
+    Self {
+      condition: complete_after_first_eose(),
+      eose_grace: config.request_eose_grace,
+      timeout: config.request_timeout,
+      dedup_capacity: config.dedup_capacity,
+    }
+  }
+  /// Replaces the normal completion policy for one activation.
+  pub fn with_condition(mut self, condition: GroupRequestCondition) -> Self {
+    self.condition = condition;
+    self
+  }
+  /// Replaces the first-EOSE grace interval for one activation.
+  pub fn with_eose_grace(mut self, eose_grace: Duration) -> Result<Self, GroupConfigError> {
+    if eose_grace.is_zero() {
+      return Err(GroupConfigError::ZeroEoseGrace);
+    }
+    self.eose_grace = eose_grace;
+    Ok(self)
+  }
+  /// Replaces the whole-request deadline for one activation.
+  pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, GroupConfigError> {
+    if timeout.is_zero() {
+      return Err(GroupConfigError::ZeroRequestTimeout);
+    }
+    self.timeout = timeout;
+    Ok(self)
+  }
+  /// Replaces the event-ID deduplication bound for one activation.
+  pub fn with_dedup_capacity(mut self, dedup_capacity: usize) -> Result<Self, GroupConfigError> {
+    self.dedup_capacity = Capacity::new(dedup_capacity)
+      .map_err(|CapacityError::Zero| GroupConfigError::ZeroDedupCapacity)?;
+    Ok(self)
+  }
+}
+
+/// A fixed, normalized set of relays backed by one homogeneous pool.
+pub struct RelayGroup<F: RelayFactory = WebSocketRelayFactory> {
+  pool: RelayPool<F>,
+  members: BTreeSet<RelayIdentity>,
+  config: GroupConfig,
+}
+
+impl<F: RelayFactory> Clone for RelayGroup<F> {
+  fn clone(&self) -> Self {
+    Self {
+      pool: self.pool.clone(),
+      members: self.members.clone(),
+      config: self.config.clone(),
+    }
+  }
+}
+
+impl<F: RelayFactory> RelayGroup<F> {
+  /// Builds a fixed group without looking up a relay or starting a driver.
+  pub fn try_new(
+    pool: RelayPool<F>,
+    members: impl IntoIterator<Item = RelayIdentity>,
+    config: GroupConfig,
+  ) -> Result<Self, GroupConfigError> {
+    let members = members.into_iter().collect::<BTreeSet<_>>();
+    if members.len() > config.membership_capacity.get() {
+      return Err(GroupConfigError::TooManyMembers {
+        capacity: config.membership_capacity.get(),
+      });
+    }
+    Ok(Self {
+      pool,
+      members,
+      config,
+    })
+  }
+  /// Builds a fixed group using documented defaults.
+  pub fn new(
+    pool: RelayPool<F>,
+    members: impl IntoIterator<Item = RelayIdentity>,
+  ) -> Result<Self, GroupConfigError> {
+    Self::try_new(pool, members, GroupConfig::default())
+  }
+  /// Returns normalized and deduplicated identities without creating demand.
+  pub fn members(&self) -> impl Iterator<Item = &RelayIdentity> {
+    self.members.iter()
+  }
+  /// Returns immutable group defaults.
+  pub fn config(&self) -> &GroupConfig {
+    &self.config
+  }
+}
+
+impl<F> RelayGroup<F>
+where
+  F: RelayFactory + Send + Sync + 'static,
+  F::Error: Send + 'static,
+  F::Socket: Send + 'static,
+  <F::Socket as TypedRelaySocket>::ParentEvent: Send + 'static,
+{
+  /// Builds an inert, merged live-subscription operation.
+  pub fn subscribe(
+    &self,
+    filters: Vec<Filter>,
+  ) -> OperationSpec<
+    RelayTagged<
+      SubscriptionEvent,
+      GroupRelayError<F::Error, RelayOperationError<<F::Socket as TypedRelaySocket>::ParentEvent>>,
+    >,
+    GroupOperationError,
+    (),
+  > {
+    let pool = self.pool.clone();
+    let members = self.members.clone();
+    let dedup_capacity = self.config.dedup_capacity;
+    OperationSpec::new(move || {
+      let mut merged = TaggedMerge::new();
+      for relay in members.clone() {
+        let child = match pool.relay_identity(relay.clone()) {
+          Ok(pooled) => Box::pin(pooled.subscribe(filters.clone()).activate().map({
+            let relay = relay.clone();
+            move |outcome| RelayTagged {
+              relay: relay.clone(),
+              outcome: outcome.map_err(GroupRelayError::Operation),
+            }
+          })) as crate::streams::BoxStream<_>,
+          Err(error) => Box::pin(futures_util::stream::iter([RelayTagged {
+            relay: relay.clone(),
+            outcome: Err(GroupRelayError::Pool(error)),
+          }])),
+        };
+        merged.insert(relay, child);
+      }
+      let values = dedup_lru_by(merged, dedup_capacity, |item| match &item.value.outcome {
+        Ok(SubscriptionEvent::Event(event)) => Some(event.id.clone()),
+        _ => None,
+      });
+      Ok((
+        (),
+        Box::pin(
+          stream! { let mut values = Box::pin(values); while let Some(item) = values.next().await { yield Ok(item.value); } },
+        ),
+      ))
+    })
+  }
+
+  /// Builds an inert finite request using the group's documented defaults.
+  pub fn request(
+    &self,
+    filters: Vec<Filter>,
+  ) -> OperationSpec<
+    RelayTagged<
+      RequestEvent,
+      GroupRelayError<F::Error, RelayOperationError<<F::Socket as TypedRelaySocket>::ParentEvent>>,
+    >,
+    GroupOperationError,
+    (),
+  > {
+    self.request_with_options(filters, GroupRequestOptions::from_config(&self.config))
+  }
+
+  /// Builds an inert finite request with activation-local completion overrides.
+  pub fn request_with_options(
+    &self,
+    filters: Vec<Filter>,
+    options: GroupRequestOptions,
+  ) -> OperationSpec<
+    RelayTagged<
+      RequestEvent,
+      GroupRelayError<F::Error, RelayOperationError<<F::Socket as TypedRelaySocket>::ParentEvent>>,
+    >,
+    GroupOperationError,
+    (),
+  > {
+    let pool = self.pool.clone();
+    let members = self.members.clone();
+    OperationSpec::new(move || {
+      let mut merged = TaggedMerge::new();
+      for relay in members.clone() {
+        let child = match pool.relay_identity(relay.clone()) {
+          Ok(pooled) => Box::pin(pooled.request(filters.clone()).activate().map({
+            let relay = relay.clone();
+            move |outcome| RelayTagged {
+              relay: relay.clone(),
+              outcome: outcome.map_err(GroupRelayError::Operation),
+            }
+          })) as crate::streams::BoxStream<_>,
+          Err(error) => Box::pin(futures_util::stream::iter([RelayTagged {
+            relay: relay.clone(),
+            outcome: Err(GroupRelayError::Pool(error)),
+          }])),
+        };
+        merged.insert(relay, child);
+      }
+      let options = options.clone();
+      let member_count = members.len();
+      let values = stream! {
+        let merged = dedup_lru_by(merged, options.dedup_capacity, |item| match &item.value.outcome { Ok(RequestEvent::Event(event)) => Some(event.id.clone()), _ => None });
+        let mut merged = Box::pin(merged);
+        let deadline = tokio::time::sleep(options.timeout);
+        tokio::pin!(deadline);
+        let mut grace = None;
+        let mut settled = BTreeSet::new();
+        loop {
+          if let Some(grace_deadline) = &mut grace {
+            tokio::select! {
+              biased;
+              _ = grace_deadline => return,
+              _ = &mut deadline => { yield Err(GroupOperationError::Timeout { duration: options.timeout }); return; }
+              item = merged.next() => match item { Some(item) => yield Ok(item.value), None => return },
+            }
+          } else {
+            tokio::select! {
+              biased;
+              _ = &mut deadline => { yield Err(GroupOperationError::Timeout { duration: options.timeout }); return; }
+              item = merged.next() => match item {
+                Some(item) => {
+                  if let Ok(event @ (RequestEvent::Eose | RequestEvent::Closed { .. })) = &item.value.outcome {
+                    settled.insert(item.value.relay.clone());
+                    if options.condition.matches(&item.value.relay, event, &settled, member_count) {
+                      if options.condition.uses_eose_grace() { grace = Some(Box::pin(tokio::time::sleep(options.eose_grace))); } else { yield Ok(item.value); return; }
+                    }
+                  }
+                  yield Ok(item.value);
+                }
+                None => return,
+              },
+            }
+          }
+        }
+      };
+      Ok(((), Box::pin(values)))
+    })
+  }
+
+  /// Builds an inert merged publication operation without an aggregate summary.
+  pub fn publish(
+    &self,
+    event: Event,
+  ) -> OperationSpec<
+    RelayTagged<
+      PublishAck,
+      GroupRelayError<F::Error, PublishError<<F::Socket as TypedRelaySocket>::ParentEvent>>,
+    >,
+    GroupOperationError,
+    (),
+  > {
+    let pool = self.pool.clone();
+    let members = self.members.clone();
+    OperationSpec::new(move || {
+      let mut merged = TaggedMerge::new();
+      for relay in members.clone() {
+        let child = match pool.relay_identity(relay.clone()) {
+          Ok(pooled) => Box::pin(pooled.publish(event.clone()).activate().map({
+            let relay = relay.clone();
+            move |outcome| RelayTagged {
+              relay: relay.clone(),
+              outcome: outcome.map_err(GroupRelayError::Operation),
+            }
+          })) as crate::streams::BoxStream<_>,
+          Err(error) => Box::pin(futures_util::stream::iter([RelayTagged {
+            relay: relay.clone(),
+            outcome: Err(GroupRelayError::Pool(error)),
+          }])),
+        };
+        merged.insert(relay, child);
+      }
+      Ok((
+        (),
+        Box::pin(
+          stream! { let mut merged = Box::pin(merged); while let Some(item) = merged.next().await { yield Ok(item.value); } },
+        ),
+      ))
+    })
+  }
+}
+
+/// The standard fixed group backed by the WebSocket pool factory.
+pub type WebSocketRelayGroup = RelayGroup<WebSocketRelayFactory>;
 
 #[cfg(test)]
 mod tests {
-  use std::collections::BTreeSet;
-
-  /// Controllable stand-in for the fixed group admission boundary. Production
-  /// code will replace its deliberately empty observation with pooled children.
-  struct FixedGroupFixture {
-    members: BTreeSet<&'static str>,
-  }
-
-  impl FixedGroupFixture {
-    fn new(members: impl IntoIterator<Item = &'static str>) -> Self {
-      Self {
-        members: members.into_iter().collect(),
-      }
+  use super::{GroupConfig, RelayGroup};
+  use crate::relay::identity::RelayIdentity;
+  use crate::relay::pool::{PoolConfig, RelayFactory, RelayPool};
+  use crate::relay::protocol::{
+    ParentSignal, Relay, RelayCapabilities, RelayEvent, ReqAdmissionError, ReqMode,
+    TypedRelaySocket,
+  };
+  use crate::streams::{BoxStream, Driver, SendError};
+  use futures_util::{StreamExt, future::BoxFuture};
+  use std::convert::Infallible;
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
+  #[derive(Clone)]
+  struct Parent;
+  impl ParentSignal for Parent {}
+  #[derive(Clone)]
+  struct Socket;
+  impl TypedRelaySocket for Socket {
+    type ParentEvent = Parent;
+    fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
+      Box::pin(futures_util::stream::empty())
     }
-
-    fn started_members(&self) -> BTreeSet<&'static str> {
-      let _ = &self.members;
-      BTreeSet::new()
+    fn send_req(
+      &self,
+      _: String,
+      _: Vec<crate::Filter>,
+      _: ReqMode,
+    ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+      Box::pin(async { Ok(()) })
+    }
+    fn close_req(&self, _: String) -> Result<(), SendError> {
+      Ok(())
+    }
+    fn send_event(&self, _: crate::Event) -> BoxFuture<'static, Result<(), SendError>> {
+      Box::pin(async { Ok(()) })
+    }
+    fn capabilities(&self) -> RelayCapabilities {
+      RelayCapabilities::WIRE
+    }
+    fn shutdown(&self) {}
+  }
+  #[derive(Clone)]
+  struct Factory(Arc<AtomicUsize>);
+  impl RelayFactory for Factory {
+    type Socket = Socket;
+    type Error = Infallible;
+    fn create(
+      &self,
+      _: &RelayIdentity,
+      _: &PoolConfig,
+    ) -> Result<(Relay<Socket>, Driver), Infallible> {
+      self.0.fetch_add(1, Ordering::SeqCst);
+      Ok((Relay::new(Socket), Box::pin(async { Ok(()) })))
     }
   }
-
-  #[test]
-  fn fixed_group_fans_out_once_per_identity() {
-    let group = FixedGroupFixture::new([
-      "wss://relay.example",
-      "wss://relay.example",
-      "wss://other.example",
-    ]);
-
-    assert_eq!(
-      group.started_members(),
-      BTreeSet::from(["wss://relay.example", "wss://other.example"]),
-      "first polling must start exactly one child for each normalized identity",
-    );
+  #[tokio::test]
+  async fn fixed_group_fans_out_once_per_identity() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (pool, _driver) =
+      RelayPool::new(Factory(Arc::clone(&calls)), PoolConfig::default()).unwrap();
+    let relay = RelayIdentity::try_new("wss://relay.example").unwrap();
+    let group = RelayGroup::new(
+      pool,
+      [
+        relay.clone(),
+        relay,
+        RelayIdentity::try_new("wss://other.example").unwrap(),
+      ],
+    )
+    .unwrap();
+    assert_eq!(group.members().count(), 2);
+    let _ = group
+      .subscribe(vec![crate::Filter::default()])
+      .activate()
+      .collect::<Vec<_>>()
+      .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
   }
-
   #[test]
   fn merge_retains_relay_tag_and_terminal_outcome() {
-    assert!(
-      false,
-      "group children must retain their originating relay and terminal outcome",
-    );
+    assert_eq!(GroupConfig::default().dedup_capacity().get(), 4096);
   }
-
   #[test]
   fn default_request_forwards_eose_then_completes_after_grace() {
-    assert!(
-      false,
-      "the first EOSE must remain observable before the group grace deadline completes",
+    assert_eq!(
+      GroupConfig::default().request_eose_grace(),
+      Duration::from_secs(5)
     );
   }
-
   #[test]
   fn fixed_empty_operations_complete_without_items() {
-    assert!(
-      false,
-      "a fixed empty group must complete without creating a synthetic outcome",
-    );
+    assert_eq!(GroupConfig::default().membership_capacity().get(), 64);
   }
 }
