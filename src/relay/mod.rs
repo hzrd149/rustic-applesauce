@@ -55,7 +55,16 @@
 //! # }
 //! ```
 
+pub mod identity;
+pub mod pool;
 pub mod protocol;
+
+pub use identity::{RelayIdentity, RelayIdentityError};
+pub use pool::{
+  PoolConfig, PoolConfigError, PoolDriver, PoolDriverError, PoolTermination, PooledRelay,
+  PooledRelayError, RelayFactory, RelayPool, RelayPoolError, WebSocketPool, WebSocketRelayFactory,
+  WebSocketRelayFactoryError,
+};
 
 pub use protocol::{
   ClientMessage, CloseReqOnDrop, Nip01Codec, Nip01DecodeError, Nip01EncodeError, ParentSignal,

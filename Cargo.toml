@@ -16,6 +16,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 tokio-util = { version = "0.7", features = ["codec"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+url = "2.5.8"
+lru = "0.18.4"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
