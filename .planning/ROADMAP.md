@@ -186,7 +186,13 @@ Plans:
   4. Finite group requests and empty-group operations complete deterministically without waiting forever, while partial relay availability or publish success stays visible.
   5. A changing relay-set stream starts additions once, cancels removals once, leaves unchanged members running, and treats reordered, repeated, or normalization-equivalent URLs as the same membership.
 
-**Plans**: TBD
+**Plans**: 3 plans
+
+Plans:
+
+- [ ] 04-01-PLAN.md — Trace canonical relay identity through one concurrent-safe homogeneous pool and explicit aggregate driver, then complete defaults/removal/shutdown.
+- [ ] 04-02-PLAN.md — Add reusable shared completion, replay-latest, tagged merge, and bounded selective-deduplication operators.
+- [ ] 04-03-PLAN.md — Compose fixed and dynamic relay groups with tagged partial outcomes, deterministic completion, churn, timeout, cancellation, and empty behavior.
 
 ### Phase 5: v0.1.0 Release Validation
 
