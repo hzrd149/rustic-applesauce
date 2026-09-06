@@ -108,6 +108,87 @@ struct SilentFactory {
   send_eose: bool,
 }
 
+#[derive(Clone)]
+struct BurstFactory {
+  event_count: usize,
+}
+
+impl RelayFactory for BurstFactory {
+  type Socket = BurstSocket;
+  type Error = Infallible;
+
+  fn create(
+    &self,
+    _: &RelayIdentity,
+    _: &rustic_applesauce::relay::PoolConfig,
+  ) -> Result<(Relay<BurstSocket>, Driver), Infallible> {
+    let (events, _) = broadcast::channel(64);
+    Ok((
+      Relay::new(BurstSocket {
+        events,
+        event_count: self.event_count,
+      }),
+      Box::pin(async { Ok(()) }),
+    ))
+  }
+}
+
+#[derive(Clone)]
+struct BurstSocket {
+  events: broadcast::Sender<RelayEvent<Parent>>,
+  event_count: usize,
+}
+
+impl TypedRelaySocket for BurstSocket {
+  type ParentEvent = Parent;
+
+  fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
+    Box::pin(
+      BroadcastStream::new(self.events.subscribe()).filter_map(|item| async move { item.ok() }),
+    )
+  }
+
+  fn send_req(
+    &self,
+    id: String,
+    _: Vec<Filter>,
+    _: ReqMode,
+  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+    let events = self.events.clone();
+    let event_count = self.event_count;
+    Box::pin(async move {
+      tokio::task::yield_now().await;
+      for _ in 0..event_count {
+        let _ = events.send(RelayEvent::Message(RelayMessage::Event {
+          id: id.clone(),
+          event: Event {
+            id: "duplicate-event".into(),
+            pubkey: "author".into(),
+            created_at: 1,
+            kind: 1,
+            tags: vec![],
+            content: "burst".into(),
+            sig: "signature".into(),
+          },
+        }));
+      }
+      let _ = events.send(RelayEvent::Message(RelayMessage::Eose { id }));
+      Ok(())
+    })
+  }
+
+  fn close_req(&self, _: String) -> Result<(), SendError> {
+    Ok(())
+  }
+  fn send_event(&self, _: Event) -> BoxFuture<'static, Result<(), SendError>> {
+    Box::pin(async { Ok(()) })
+  }
+  fn capabilities(&self) -> RelayCapabilities {
+    RelayCapabilities::WIRE
+  }
+  fn shutdown(&self) {}
+}
+
 impl RelayFactory for SilentFactory {
   type Socket = TestSocket;
   type Error = FactoryError;
@@ -226,17 +307,95 @@ fn pool_defaults_remain_immutable_across_independent_overrides() {
   assert_eq!(second.operation_capacity(), 11);
 }
 
-#[test]
-fn pool_operation_capacity_is_runtime_effective_and_overridable() {
+#[tokio::test]
+async fn pool_operation_capacity_is_runtime_effective_and_overridable() {
   let defaults = rustic_applesauce::relay::PoolConfig::default().with_operation_capacity(1);
-  let (pool, _, _) = pool(None);
+  let (pool, _) = RelayPool::new(BurstFactory { event_count: 4 }, defaults.clone()).unwrap();
   let pooled = pool.relay("wss://relay.example").unwrap();
   let overridden = pooled.clone().with_operation_capacity(8).unwrap();
 
   assert_eq!(defaults.operation_capacity(), 1);
-  assert_eq!(pooled.operation_capacity(), 256);
+  assert_eq!(pooled.operation_capacity(), 1);
   assert_eq!(overridden.operation_capacity(), 8);
   assert!(pooled.with_operation_capacity(0).is_err());
+
+  let constrained = pool
+    .relay("wss://relay.example")
+    .unwrap()
+    .request(vec![Filter::default()])
+    .activate()
+    .collect::<Vec<_>>()
+    .await;
+  assert!(constrained.iter().any(|item| matches!(
+    item,
+    Err(rustic_applesauce::relay::PooledRelayError::Lagged { .. })
+  )));
+
+  let roomy = overridden
+    .request(vec![Filter::default()])
+    .activate()
+    .collect::<Vec<_>>()
+    .await;
+  assert!(!roomy.iter().any(|item| matches!(
+    item,
+    Err(rustic_applesauce::relay::PooledRelayError::Lagged { .. })
+  )));
+  assert_eq!(
+    roomy
+      .iter()
+      .filter(|item| matches!(item, Ok(RequestEvent::Event(_))))
+      .count(),
+    4
+  );
+}
+
+#[tokio::test]
+async fn dynamic_request_options_deduplicate_before_composite_completion() {
+  let first = RelayIdentity::try_new("wss://dynamic-one.example").unwrap();
+  let second = RelayIdentity::try_new("wss://dynamic-two.example").unwrap();
+  let (pool, _) = RelayPool::new(BurstFactory { event_count: 1 }, Default::default()).unwrap();
+  let membership: OperationSpec<Vec<RelayIdentity>, Infallible, ()> = OperationSpec::new({
+    let first = first.clone();
+    let second = second.clone();
+    move || {
+      Ok((
+        (),
+        Box::pin(futures_util::stream::iter([Ok(vec![
+          first.clone(),
+          second.clone(),
+        ])])),
+      ))
+    }
+  });
+  let config =
+    GroupConfig::try_new(64, 1, Duration::from_millis(1), Duration::from_secs(1)).unwrap();
+  let options = GroupRequestOptions::from_config(&config)
+    .with_condition(rustic_applesauce::relay::all_current_relays_settled());
+  let group = DynamicRelayGroup::new(pool, membership, config);
+  let values = group
+    .request_with_options(vec![Filter::default()], options)
+    .activate()
+    .collect::<Vec<_>>()
+    .await;
+
+  assert_eq!(
+    values
+      .iter()
+      .filter(
+        |item| matches!(item, Ok(tagged) if matches!(tagged.outcome, Ok(RequestEvent::Event(_))))
+      )
+      .count(),
+    1,
+    "dynamic request dedup retains only the first relay provenance"
+  );
+  assert_eq!(
+    values
+      .iter()
+      .filter(|item| matches!(item, Ok(tagged) if matches!(tagged.outcome, Ok(RequestEvent::Eose))))
+      .count(),
+    2,
+    "all-current completion observes both activation-time members"
+  );
 }
 
 #[tokio::test(start_paused = true)]
