@@ -88,7 +88,7 @@
 
 Phase 4 should add a small relay-layer identity/pool boundary and a stream-layer composition kernel, rather than introducing a second connection supervisor or a group actor. `OperationSpec` already has the needed factory/execution distinction: its source declares `pub struct OperationSpec<T, E, L>`, and construction of a fresh execution is `pub fn activate(&self) -> Operation<T, E, L>`. [VERIFIED: src/streams/operation.rs:13-20,33-35,45-65] Each current typed relay operation already emits structured success/error values and releases protocol state by dropping its execution; group code should own and drop those child executions structurally. [VERIFIED: src/relay/protocol.rs:378-477,978-1079,1173-1263]
 
-Use a validated `RelayIdentity` as the only identity/key type from URL parsing through the pool map, membership-set normalization, stale-handle checks, and provenance tags. Add `url` for the structural URL parser and use its parsed record to validate an absolute URL, inspect credentials/fragment/host, and get default-port behavior; constrain the final canonical formatter with exact regression tests for D-01 through D-04 rather than treating parser serialization as an undocumented product policy. The official `url` API provides `Url::parse`, lower-cased scheme access, parsed host access, port default handling for `ws`/`wss`, percent-encoded path/query accessors, and fragment/credential accessors. [CITED: https://docs.rs/url/latest/url/struct.Url.html]
+Use a validated `RelayIdentity` as the only identity/key type from URL parsing through the pool map, membership-set normalization, stale-handle checks, and provenance tags. Add `url` for structural validation and parsed authority components, but do not use its whole-URL serialization as the identity contract. The resolved formatter rebuilds the canonical URL from the parsed lower-case scheme/host and non-default port, plus raw input path/query components; it normalizes only literal `.`/`..` path segments and an empty root while preserving every surviving segment's percent-encoding spelling and case and preserving the query byte-for-byte. Exact regression tests for D-01 through D-04 are the executable contract. [CITED: https://docs.rs/url/latest/url/struct.Url.html] [VERIFIED: .planning/phases/04-pool-and-multi-relay-composition/04-CONTEXT.md]
 
 Make a pool factory construct homogeneous `(relay, driver)` pairs and make the pool aggregate driver the sole owner/awaiter of child drivers. Group APIs then create only cold, operation-local dependency trees: tag each child before merging, deduplicate only `Event` payloads after the merge, and leave all typed status/error/cancellation values intact. `futures_util::stream::select_all` yields items as underlying children become ready and accepts dynamically inserted streams, so it fits arrival-order merging without timestamp ordering. [CITED: https://docs.rs/futures-util/latest/futures_util/stream/fn.select_all.html]
 
@@ -201,13 +201,15 @@ The file names are planner discretion; the dependency direction is not: stream p
 
 **What:** Construct the public immutable identity before factory construction. It must own the canonical URL string and derive/hash/equality from that single string; all maps, membership diffs, handle generation checks, and provenance use that same value. URL parse failures, wrong schemes, credentials, fragments, missing host, and invalid capacity inputs return typed construction errors before a driver or operation exists. [CITED: https://docs.rs/url/latest/url/struct.Url.html] [VERIFIED: src/transport/connection.rs:109-132,414-458,879-972]
 
-**Planning rule:** Write the canonicalization matrix first. It must prove case normalization, default-port removal, root equivalence, `ws`/`wss` distinction, non-root/query preservation, parser-approved host/IP/dot-segment normalization, credentials/fragment rejection, duplicate query retention, and percent-encoding-case preservation. The latter two are locked semantics; make a failing table test force the selected formatter rather than assuming `Url::as_str()` happens to satisfy them. [VERIFIED: .planning/phases/04-pool-and-multi-relay-composition/04-CONTEXT.md]
+**Planning rule:** Write the canonicalization matrix first. Parse once with `url::Url` to validate an absolute `ws`/`wss` URL and obtain its normalized scheme/host/IP plus explicit port; reject credentials/fragments through parsed accessors. Separately slice the original authority/path/query boundary, normalize literal dot segments without decoding or rewriting surviving path segments, preserve the original query substring exactly, remove only the scheme's default port, and emit `/` for an empty root. The table must prove case normalization, default-port removal, root equivalence, `ws`/`wss` distinction, non-root/query preservation, host/IP/literal-dot normalization, credentials/fragment rejection, duplicate query retention, and percent-encoding-case preservation. Do not delegate final identity formatting to `Url::as_str()`. [VERIFIED: .planning/phases/04-pool-and-multi-relay-composition/04-CONTEXT.md]
 
 ### Pattern 2: Linearized Pair Construction and Explicit Aggregate Ownership
 
 **What:** Hold one authoritative pool state map keyed by `RelayIdentity`, with an entry generation/tombstone. The successful get-or-create transition registers the only matched relay/driver pair; every handle validates its identity/generation before admitting new work. Removal marks the entry stale before it signals the relay shutdown, and the aggregate driver awaits the unique child driver's cleanup. This retains the existing explicit driver model, whose source declares `pub struct SocketDriver` and returns `Result<(ManagedSocket, SocketDriver), ManagedSocketSetupError>` from the constructor. [VERIFIED: src/transport/connection.rs:864-972]
 
-**When to use:** Every pool lookup, removal, and whole-pool shutdown. Never await or perform network work while the pool state lock is held. [CITED: https://docs.rs/tokio/latest/tokio/macro.select.html]
+**Resolved admission mechanism:** Shared `PoolState` contains both the identity lookup map and a generation-keyed driver registry. Each registered entry contains the relay generation and `Option<Driver>` until the aggregate driver takes ownership. Lookup constructs the inert pair and installs the same entry in both indexes during one mutex-linearized absent-to-entry transition, then calls `Notify::notify_one` after releasing the lock. Removing an identity deletes only its lookup-map binding and marks/signals that entry; its registry record remains until `PoolDriver` takes and joins the child, so remove-before-first-driver-poll cannot lose ownership. `PoolDriver` registers `notified()` before each synchronous re-check, takes every registry `Option<Driver>` into its local `FuturesUnordered<TaggedDriver>`, removes registry records only after the tagged child finishes, and selects only between owned child completion, notification, and permanent shutdown. Removal/shutdown and admission linearize through the same state lock; shutdown rejects later inserts, drains all drivers admitted before the shutdown transition, signals their relay handles outside the lock, and resolves only when both the registry and local driver set are empty. This adds no detached task or message backlog: registry records correspond exactly to admitted child drivers not yet joined. [CITED: https://docs.rs/tokio/latest/tokio/sync/struct.Notify.html] [CITED: https://docs.rs/futures-util/latest/futures_util/stream/struct.FuturesUnordered.html]
+
+**When to use:** Every pool lookup, removal, and whole-pool shutdown. Never await, poll a driver, or signal network shutdown while the pool state lock is held. [CITED: https://docs.rs/tokio/latest/tokio/macro.select.html]
 
 ### Pattern 3: Dynamic Group as a Diffing Outer Stream
 
@@ -331,22 +333,17 @@ The exact group-item type/name is planner discretion, but it must preserve the q
 
 | # | Claim | Section | Risk if Wrong |
 |---|-------|---------|---------------|
-| A1 | Extend the existing `Shared` implementation (or add a sibling primitive) to deliver replay-one plus ref-count reset semantics. | Architecture Patterns | Medium — exact integration may require a different in-crate internal representation, but D-16 behavior is fixed. |
-| A2 | A pool state mutex can safely linearize construction because the factory is synchronous and inert; if factory re-entrancy must be supported, use a pending-entry/notification state instead. | Pool pattern | Medium — determines exact synchronization internals. |
+| A1 | Extend the existing `Shared` generation with disabled-by-default replay-latest state and the established ref-count reset semantics. | Architecture Patterns | Low — Task 04-02-01 fixes this integration point and tests attach/reset races directly. |
+| A2 | `RelayFactory::create` is a synchronous inert constructor and must not re-enter the same pool; the public contract documents this precondition. | Pool pattern | Low — violating the factory contract would deadlock any mutex-linearized one-pair construction strategy. |
 | A3 | Add direct `url` and `lru` dependencies rather than reusing a transitive URL parser or hand-rolling bounded eviction. | Standard Stack | Low — planner can replace only with equally verified libraries while preserving locked behavior. |
 | A4 | The shown generic group adaptation comment compiles after the planner selects concrete group item/error names. | Code Examples | Low — names are explicitly discretionary. |
 
-## Open Questions
+## Resolved Planning Decisions
 
-1. **Exact canonical formatter implementation for D-04**
-   - What we know: the user locked the transformations and explicitly preserves percent-encoding/query order/duplicates/path case.
-   - What's unclear: whether the selected `url` serialization preserves every spelling that the contract treats as identity-bearing.
-   - Recommendation: Wave 0 starts with the canonicalization table; implement a selective formatter only if the parser serialization fails a locked case. Do not change the behavior contract. [VERIFIED: .planning/phases/04-pool-and-multi-relay-composition/04-CONTEXT.md]
+1. **D-04 canonical formatter:** `url::Url` owns syntax validation and normalized scheme/host/IP extraction. `RelayIdentity` owns a selective formatter that reconstructs those authority components, removes only the scheme-default port, normalizes empty root and literal dot segments, and copies surviving raw path segments plus the raw query without percent-decoding, re-encoding, sorting, or case folding. The Wave 0 table is verification of this selected mechanism, not a decision point.
+2. **Aggregate driver admission:** shared `PoolState` owns an identity lookup index, a generation-keyed registry with one pending `Option<Driver>` per admitted child, and one `Notify`; the explicit `PoolDriver` uses register-then-recheck draining into a local `FuturesUnordered<TaggedDriver>`. Identity removal leaves the registry record alive until the child is joined. The same mutex linearizes admission/removal/shutdown, and no lock is held across await, driver polling, or relay shutdown signaling. This mechanism admits entries created after driver polling begins, survives remove-before-first-poll, and makes permanent shutdown wait for every pre-shutdown admitted child.
 
-2. **Aggregate driver admission when new entries arrive after it is running**
-   - What we know: the pool must own unique child drivers and expose exactly one aggregate driver, with bounded resource behavior.
-   - What's unclear: the final internal registry/notification representation.
-   - Recommendation: choose a `FuturesUnordered`/notification loop or equivalent owned registry that never spawns hidden tasks, never awaits under a state lock, and waits for all children after shutdown. [CITED: https://docs.rs/futures-util/latest/futures_util/stream/fn.select_all.html] [ASSUMED]
+No implementation question remains open for planning. Generic names and concrete trait bounds remain executor-level choices only where CONTEXT.md explicitly grants planner discretion; they do not alter the selected formatter or aggregate ownership mechanism.
 
 ## Environment Availability
 
@@ -440,15 +437,15 @@ The exact group-item type/name is planner discretion, but it must preserve the q
 
 ### Tertiary (LOW confidence)
 
-- None; implementation mechanics explicitly marked `[ASSUMED]` where the locked behavior does not select an internal representation.
+- None. The two former planning uncertainties are resolved above; remaining low-risk assumptions are recorded in the Assumptions Log and do not defer an implementation decision.
 
 ## Metadata
 
 **Confidence breakdown:**
 
-- Standard stack: MEDIUM — official docs and registry/legitimacy checks cover the two additions; final canonical formatter is test-gated.
+- Standard stack: MEDIUM — official docs and registry/legitimacy checks cover the two additions; the selected raw-component canonical formatter is test-gated.
 - Architecture: HIGH — directly constrained by Phase 4 decisions and verified existing factory/share/driver code.
-- Pitfalls: MEDIUM — concurrency/cancellation guidance is from official Tokio docs, while concrete aggregate-driver mechanics remain discretionary.
+- Pitfalls: MEDIUM — concurrency/cancellation guidance is from official Tokio docs and the concrete aggregate-driver admission loop is now fixed for planning.
 
 **Research date:** 2026-09-06
 
