@@ -181,27 +181,84 @@ pub enum GroupRequestCondition {
 }
 
 impl GroupRequestCondition {
-  fn matches(
-    &self,
-    relay: &RelayIdentity,
-    event: &RequestEvent,
-    settled: &BTreeSet<RelayIdentity>,
-    members: usize,
-  ) -> bool {
+  fn activate(&self, members: usize) -> ActiveGroupRequestCondition {
     match self {
-      Self::FirstEose => matches!(event, RequestEvent::Eose),
-      Self::AllCurrentRelaysSettled => settled.len() == members,
-      Self::Predicate(predicate) => predicate(relay, event),
-      Self::Any(conditions) => conditions
-        .iter()
-        .any(|condition| condition.matches(relay, event, settled, members)),
-      Self::All(conditions) => conditions
-        .iter()
-        .all(|condition| condition.matches(relay, event, settled, members)),
+      Self::FirstEose => ActiveGroupRequestCondition::FirstEose { matched: false },
+      Self::AllCurrentRelaysSettled => ActiveGroupRequestCondition::AllCurrentRelaysSettled {
+        members,
+        settled: BTreeSet::new(),
+      },
+      Self::Predicate(predicate) => ActiveGroupRequestCondition::Predicate {
+        predicate: Arc::clone(predicate),
+        matched: false,
+      },
+      Self::Any(conditions) => ActiveGroupRequestCondition::Any(
+        conditions
+          .iter()
+          .map(|condition| condition.activate(members))
+          .collect(),
+      ),
+      Self::All(conditions) => ActiveGroupRequestCondition::All(
+        conditions
+          .iter()
+          .map(|condition| condition.activate(members))
+          .collect(),
+      ),
     }
   }
   fn uses_eose_grace(&self) -> bool {
-    matches!(self, Self::FirstEose)
+    match self {
+      Self::FirstEose => true,
+      Self::Any(conditions) | Self::All(conditions) => conditions.iter().any(Self::uses_eose_grace),
+      _ => false,
+    }
+  }
+}
+
+enum ActiveGroupRequestCondition {
+  FirstEose {
+    matched: bool,
+  },
+  AllCurrentRelaysSettled {
+    members: usize,
+    settled: BTreeSet<RelayIdentity>,
+  },
+  Predicate {
+    predicate: Arc<dyn Fn(&RelayIdentity, &RequestEvent) -> bool + Send + Sync + 'static>,
+    matched: bool,
+  },
+  Any(Vec<ActiveGroupRequestCondition>),
+  All(Vec<ActiveGroupRequestCondition>),
+}
+
+impl ActiveGroupRequestCondition {
+  fn observe(&mut self, relay: &RelayIdentity, event: &RequestEvent) -> bool {
+    match self {
+      Self::FirstEose { matched } => {
+        *matched |= matches!(event, RequestEvent::Eose);
+        *matched
+      }
+      Self::AllCurrentRelaysSettled { members, settled } => {
+        if matches!(event, RequestEvent::Eose | RequestEvent::Closed { .. }) {
+          settled.insert(relay.clone());
+        }
+        settled.len() >= *members
+      }
+      Self::Predicate { predicate, matched } => {
+        *matched |= predicate(relay, event);
+        *matched
+      }
+      Self::Any(conditions) => conditions
+        .iter_mut()
+        .any(|condition| condition.observe(relay, event)),
+      Self::All(conditions) => {
+        let mut all_matched = true;
+        for condition in conditions {
+          all_matched &= condition.observe(relay, event);
+        }
+        all_matched
+      }
+    }
   }
 }
 
@@ -236,7 +293,8 @@ pub struct GroupRequestOptions {
 }
 
 impl GroupRequestOptions {
-  fn from_config(config: &GroupConfig) -> Self {
+  /// Creates operation options from immutable group defaults.
+  pub fn from_config(config: &GroupConfig) -> Self {
     Self {
       condition: complete_after_first_eose(),
       eose_grace: config.request_eose_grace,
@@ -438,7 +496,7 @@ where
         let deadline = tokio::time::sleep(options.timeout);
         tokio::pin!(deadline);
         let mut grace = None;
-        let mut settled = BTreeSet::new();
+        let mut condition = options.condition.activate(member_count);
         loop {
           if let Some(grace_deadline) = &mut grace {
             tokio::select! {
@@ -453,9 +511,8 @@ where
               _ = &mut deadline => { yield Err(GroupOperationError::Timeout { duration: options.timeout }); return; }
               item = merged.next() => match item {
                 Some(item) => {
-                  if let Ok(event @ (RequestEvent::Eose | RequestEvent::Closed { .. })) = &item.value.outcome {
-                    settled.insert(item.value.relay.clone());
-                    if options.condition.matches(&item.value.relay, event, &settled, member_count) {
+                  if let Ok(event) = &item.value.outcome {
+                    if condition.observe(&item.value.relay, event) {
                       if options.condition.uses_eose_grace() { grace = Some(Box::pin(tokio::time::sleep(options.eose_grace))); } else { yield Ok(item.value); return; }
                     }
                   }
@@ -682,10 +739,41 @@ where
     GroupOperationError<ShareError<M>>,
     (),
   > {
+    let grace = self.config.request_eose_grace;
     let timeout = self.config.request_timeout;
-    self
-      .dynamic_operation(move |relay| relay.request(filters.clone()))
-      .timeout(timeout, GroupOperationError::Timeout { duration: timeout })
+    let source = self.dynamic_operation(move |relay| relay.request(filters.clone()));
+    let complete_when = OperationSpec::new(move || {
+      let mut source = Box::pin(source.clone().activate());
+      let values = stream! {
+        let mut grace_deadline = None;
+        loop {
+          if let Some(deadline) = &mut grace_deadline {
+            tokio::select! {
+              _ = deadline => return,
+              item = source.next() => match item {
+                Some(item) => yield item,
+                None => return,
+              },
+            }
+          } else {
+            match source.next().await {
+              Some(item) => {
+                if matches!(
+                  &item,
+                  Ok(RelayTagged { outcome: Ok(RequestEvent::Eose), .. })
+                ) {
+                  grace_deadline = Some(Box::pin(tokio::time::sleep(grace)));
+                }
+                yield item;
+              }
+              None => return,
+            }
+          }
+        }
+      };
+      Ok(((), Box::pin(values) as crate::streams::BoxStream<_>))
+    });
+    complete_when.timeout(timeout, GroupOperationError::Timeout { duration: timeout })
   }
 
   /// Builds an inert dynamic publication operation that forwards each tagged
@@ -788,9 +876,7 @@ where
 
 #[cfg(test)]
 mod tests {
-  use super::{
-    DynamicRelayGroup, GroupConfig, GroupRequestCondition, RelayGroup, all_conditions,
-  };
+  use super::{DynamicRelayGroup, GroupConfig, GroupRequestCondition, RelayGroup, all_conditions};
   use crate::relay::identity::RelayIdentity;
   use crate::relay::pool::{PoolConfig, RelayFactory, RelayPool};
   use crate::relay::protocol::{

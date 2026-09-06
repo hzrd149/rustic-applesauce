@@ -2,9 +2,10 @@
 
 use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 use rustic_applesauce::relay::{
-  DynamicRelayGroup, GroupConfig, GroupOperationError, GroupRelayError, Relay, RelayCapabilities,
-  RelayEvent, RelayFactory, RelayGroup, RelayIdentity, RelayMessage, RelayPool, ReqAdmissionError,
-  ReqMode, RequestEvent, TypedRelaySocket,
+  DynamicRelayGroup, GroupConfig, GroupOperationError, GroupRelayError, GroupRequestCondition,
+  GroupRequestOptions, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayGroup,
+  RelayIdentity, RelayMessage, RelayPool, ReqAdmissionError, ReqMode, RequestEvent,
+  TypedRelaySocket, all_conditions,
 };
 use rustic_applesauce::streams::{BoxStream, Driver, OperationSpec, SendError};
 use rustic_applesauce::{Event, Filter};
@@ -236,6 +237,80 @@ fn pool_operation_capacity_is_runtime_effective_and_overridable() {
   assert_eq!(pooled.operation_capacity(), 256);
   assert_eq!(overridden.operation_capacity(), 8);
   assert!(pooled.with_operation_capacity(0).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_requests_use_complete_when_before_outer_timeout() {
+  let relay = RelayIdentity::try_new("wss://complete.example").unwrap();
+  let config =
+    GroupConfig::try_new(64, 4096, Duration::from_secs(1), Duration::from_secs(10)).unwrap();
+  let (pool, _, _) = pool(None);
+  let fixed = RelayGroup::try_new(pool.clone(), [relay.clone()], config.clone()).unwrap();
+  let membership: OperationSpec<Vec<RelayIdentity>, Infallible, ()> = OperationSpec::new({
+    let relay = relay.clone();
+    move || {
+      Ok((
+        (),
+        Box::pin(futures_util::stream::iter([Ok(vec![relay.clone()])])),
+      ))
+    }
+  });
+  let dynamic = DynamicRelayGroup::new(pool, membership, config);
+
+  let mut fixed_request = fixed.request(vec![Filter::default()]).activate();
+  assert!(matches!(
+    fixed_request.next().await,
+    Some(Ok(tagged)) if matches!(tagged.outcome, Ok(RequestEvent::Eose))
+  ));
+  tokio::time::advance(Duration::from_secs(1)).await;
+  assert!(fixed_request.next().await.is_none());
+
+  let mut dynamic_request = dynamic.request(vec![Filter::default()]).activate();
+  assert!(matches!(
+    dynamic_request.next().await,
+    Some(Ok(tagged)) if matches!(tagged.outcome, Ok(RequestEvent::Eose))
+  ));
+  tokio::time::advance(Duration::from_secs(1)).await;
+  assert!(dynamic_request.next().await.is_none());
+}
+
+#[tokio::test]
+async fn group_all_condition_is_activation_local_across_separate_events() {
+  let first = RelayIdentity::try_new("wss://first-latch.example").unwrap();
+  let second = RelayIdentity::try_new("wss://second-latch.example").unwrap();
+  let (pool, _, _) = pool(None);
+  let config =
+    GroupConfig::try_new(64, 4096, Duration::from_millis(1), Duration::from_secs(1)).unwrap();
+  let group = RelayGroup::try_new(pool, [first.clone(), second.clone()], config.clone()).unwrap();
+  let condition = all_conditions([
+    GroupRequestCondition::Predicate(Arc::new({
+      let first = first.clone();
+      move |relay, event| relay == &first && matches!(event, RequestEvent::Eose)
+    })),
+    GroupRequestCondition::Predicate(Arc::new({
+      let second = second.clone();
+      move |relay, event| relay == &second && matches!(event, RequestEvent::Eose)
+    })),
+  ]);
+  let options = GroupRequestOptions::from_config(&config).with_condition(condition);
+
+  for _ in 0..2 {
+    let values = group
+      .request_with_options(vec![Filter::default()], options.clone())
+      .activate()
+      .collect::<Vec<_>>()
+      .await;
+    assert_eq!(
+      values
+        .iter()
+        .filter(
+          |item| matches!(item, Ok(tagged) if matches!(tagged.outcome, Ok(RequestEvent::Eose)))
+        )
+        .count(),
+      2,
+      "each activation must latch both distinct relay predicates afresh"
+    );
+  }
 }
 
 #[tokio::test]
