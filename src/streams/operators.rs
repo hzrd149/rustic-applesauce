@@ -560,6 +560,31 @@ mod tests {
     (tx, ReceiverStream::new(rx))
   }
 
+  #[tokio::test]
+  async fn complete_when_drops_one_shared_tree() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let released = Arc::clone(&drops);
+    let source = crate::streams::OperationSpec::new(move || {
+      Ok((
+        Lease(Arc::clone(&released)),
+        Box::pin(futures_util::stream::pending())
+          as crate::streams::BoxStream<Result<u8, &'static str>>,
+      ))
+    });
+    let shared = source.share(8);
+    let mut downstream = shared.activate();
+    let mut condition = shared.activate();
+
+    assert!(downstream.next().now_or_never().is_none());
+    assert!(condition.next().now_or_never().is_none());
+    tokio::task::yield_now().await;
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    // A completion observer must own and tear down the full shared tree when
+    // it receives its first signal; merely observing its view must be enough.
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+  }
+
   async fn collect<S: Stream>(source: S) -> Vec<S::Item> {
     Box::pin(source).collect().await
   }

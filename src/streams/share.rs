@@ -500,6 +500,46 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn replay_latest_is_ref_counted_atomic_and_resets() {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let sender = Arc::new(std::sync::Mutex::new(None));
+    let observed_opens = Arc::clone(&opens);
+    let observed_sender = Arc::clone(&sender);
+    let shared: Shared<u8, &'static str> = Shared::new(
+      move || {
+        observed_opens.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<u8, &'static str>>();
+        *observed_sender.lock().unwrap() = Some(tx);
+        Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)) as BoxStream<_>
+      },
+      ShareConfig::new(8).with_ref_count_reset(ResetPolicy::Immediate),
+    )
+    .unwrap();
+
+    let mut first = shared.events();
+    assert!(first.next().now_or_never().is_none());
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    sender
+      .lock()
+      .unwrap()
+      .as_ref()
+      .unwrap()
+      .send(Ok::<u8, &'static str>(7))
+      .unwrap();
+    assert_eq!(first.next().await, Some(Ok(7)));
+
+    let mut joining = shared.events();
+    assert_eq!(joining.next().now_or_never(), Some(Some(Ok(7))));
+
+    drop(first);
+    drop(joining);
+    tokio::task::yield_now().await;
+    let mut replacement = shared.events();
+    assert!(replacement.next().now_or_never().is_none());
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+  }
+
+  #[tokio::test]
   async fn final_view_immediate_reset_drops_session_tree_once() {
     struct Session(Arc<AtomicUsize>);
     impl Drop for Session {
