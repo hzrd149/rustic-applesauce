@@ -17,7 +17,7 @@ use super::{
   ShareError, Shared, SharedView, StreamError,
 };
 use async_stream::stream;
-use futures_util::{Stream, StreamExt, pin_mut, stream::iter};
+use futures_util::{FutureExt, Stream, StreamExt, pin_mut, stream::iter};
 use lru::LruCache;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
@@ -63,7 +63,12 @@ where
           tokio::select! {
             biased;
             item = completion.next(), if completion_open => match item {
-              Some(Ok(_)) => return,
+              Some(Ok(_)) => {
+                if let Some(item) = downstream.next().now_or_never().flatten() {
+                  yield item;
+                }
+                return;
+              }
               Some(Err(error)) => { yield Err(error); return; }
               None => completion_open = false,
             },
@@ -85,7 +90,12 @@ where
               None => return,
             },
             item = completion.next(), if completion_open => match item {
-              Some(Ok(_)) => return,
+              Some(Ok(_)) => {
+                if let Some(item) = downstream.next().now_or_never().flatten() {
+                  yield item;
+                }
+                return;
+              }
               Some(Err(error)) => { yield Err(error); return; }
               None => completion_open = false,
             },
