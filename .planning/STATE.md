@@ -4,11 +4,11 @@ milestone: v0.1.0
 current_phase: 04
 current_phase_name: Pool and Multi-Relay Composition
 status: verifying
-stopped_at: Completed 04-04-PLAN.md
-last_updated: "2026-09-06T20:42:25.646Z"
+stopped_at: Completed 04-04 post-execution audit remediation
+last_updated: "2026-09-06T20:54:32.935Z"
 last_activity: 2026-09-06
 last_activity_desc: Phase 04 execution started
-state_head: 52fdafc90a004f8b1d9c82083fd4a758b3af7d62
+state_head: 22922093488add2df5750d5ff93857ba4b870e8c
 progress:
   total_phases: 5
   completed_phases: 3
@@ -148,6 +148,7 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 04]: Whole request deadlines emit one group-level timeout instead of synthetic per-relay cancellations.
 - [Phase 04]: Each pooled handle captures its effective bounded operation capacity and validates derived overrides.
 - [Phase 04]: Group completion latches are activation-local and completion is applied before the outer request timeout.
+- [Phase 04]: Fixed and dynamic finite group requests compose tagged deduplication through OperationSpec::complete_when before the outer timeout.
 
 ### Pending Todos
 
@@ -166,6 +167,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-06T20:42:25.534Z
-Stopped at: Completed 04-04-PLAN.md
+Last session: 2026-09-06T20:54:32.823Z
+Stopped at: Completed 04-04 post-execution audit remediation
 Resume file: None

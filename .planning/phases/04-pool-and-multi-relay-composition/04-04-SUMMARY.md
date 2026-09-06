@@ -12,9 +12,9 @@ provides:
   - Activation-local nested group request completion and dynamic grace completion
 affects: [phase-04-verification, release-readiness]
 actuals:
-  tokens: 5766
+  tokens: 9898
   tasks: 3
-  commits: 7
+  commits: 11
 plan_head_before: 403bd208c6069fbe5de496359e1d1315cc053ab1
 tech-stack:
   added: []
@@ -85,6 +85,7 @@ status: complete
 - Made the pool's operation-capacity default operational at the common guard for all pooled operations, with validated per-handle overrides and typed lag.
 - Guaranteed prompt completion-view progress while retaining triggering downstream visibility and one shared source tree.
 - Added nested `Any`/`All` activation-local latches and completion-before-timeout behavior for fixed and dynamic finite requests.
+- Closed post-execution review gaps by routing both request types through `OperationSpec::complete_when`, adding dynamic options and event-ID deduplication, and exercising pool capacity against real protocol traffic.
 
 ## Task Commits
 
@@ -95,6 +96,8 @@ status: complete
 5. **Task 3 RED:** `b30f866`
 6. **Task 3 GREEN:** `f49ae20`
 7. **Quality-gate fix:** `52fdafc`
+8. **Audit RED coverage:** `2e84fca`
+9. **Audit remediation:** `2292209`
 
 ## Files Created/Modified
 
@@ -123,6 +126,13 @@ status: complete
 
 **Total deviations:** 1 auto-fixed (Rule 1)
 
+### Post-Execution Audit Remediation
+
+- Replaced both bespoke/manual request completion loops with actual `OperationSpec::complete_when` composition inside the outer timeout.
+- Added `DynamicRelayGroup::request_with_options`, activation-time membership observation for composite conditions, and bounded event-ID deduplication after relay tagging.
+- Strengthened the Nyquist pool capacity test to prove capacity-one typed lag and a larger override's lossless burst delivery through a real request.
+- Preserved triggering EOSE delivery by allowing the completion operator to forward a simultaneously queued downstream item before teardown.
+
 ## Issues Encountered
 
 The GSD RED-evidence checker parses TAP rather than Rust harness output; each genuine Rust assertion failure was normalized into an equivalent persisted TAP record before gate validation.
@@ -142,7 +152,7 @@ All passed.
 
 ## Self-Check: PASSED
 
-All four modified implementation/test files exist, all seven task commits are present, and the complete quality gate passes.
+All four modified implementation/test files exist, all task and audit-remediation commits are present, and the complete quality gate passes.
 
 ## Next Phase Readiness
 
