@@ -186,7 +186,7 @@ Plans:
   4. Finite group requests and empty-group operations complete deterministically without waiting forever, while partial relay availability or publish success stays visible.
   5. A changing relay-set stream starts additions once, cancels removals once, leaves unchanged members running, and treats reordered, repeated, or normalization-equivalent URLs as the same membership.
 
-**Plans**: 3/3 plans executed
+**Plans**: 3/4 plans executed
 
 Plans:
 **Wave 1**
@@ -200,6 +200,10 @@ Plans:
 **Wave 3** *(blocked on Wave 2 completion)*
 
 - [x] 04-03-PLAN.md — Compose fixed and dynamic relay groups with tagged partial outcomes, deterministic completion, churn, timeout, cancellation, and empty behavior.
+
+**Gap Closure** *(blocked on Wave 3 completion)*
+
+- [ ] 04-04-PLAN.md — Close the remaining Phase 04 runtime-contract gaps in bounded pool delivery and deterministic composable group-request completion.
 
 ### Phase 5: v0.1.0 Release Validation
 
