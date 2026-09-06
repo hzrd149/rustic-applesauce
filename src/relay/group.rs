@@ -914,28 +914,86 @@ mod tests {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
   }
 
-  #[test]
-  fn equivalent_membership_is_a_noop() {
+  #[tokio::test]
+  async fn equivalent_membership_is_a_noop() {
     let first = RelayIdentity::try_new("WSS://relay.example:443/").unwrap();
     let second = RelayIdentity::try_new("wss://relay.example").unwrap();
     assert_eq!(first, second);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (pool, _driver) =
+      RelayPool::new(Factory(Arc::clone(&calls)), PoolConfig::default()).unwrap();
+    let changes: crate::streams::OperationSpec<Vec<RelayIdentity>, (), ()> =
+      crate::streams::OperationSpec::new(move || {
+        Ok((
+          (),
+          Box::pin(futures_util::stream::iter([
+            Ok(vec![first.clone()]),
+            Ok(vec![second.clone(), second.clone()]),
+          ])),
+        ))
+      });
+    let group = DynamicRelayGroup::new(pool, changes, GroupConfig::default());
+    let _ = group
+      .subscribe(vec![crate::Filter::default()])
+      .activate()
+      .collect::<Vec<_>>()
+      .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
   }
 
-  #[test]
-  fn membership_completion_freezes_and_failure_drops_children_once() {
-    assert!(GroupConfig::default().request_timeout() > Duration::ZERO);
+  #[tokio::test]
+  async fn membership_completion_freezes_and_failure_drops_children_once() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (pool, _driver) =
+      RelayPool::new(Factory(Arc::clone(&calls)), PoolConfig::default()).unwrap();
+    let changes: crate::streams::OperationSpec<Vec<RelayIdentity>, (), ()> =
+      crate::streams::OperationSpec::new(|| Err(()));
+    let group = DynamicRelayGroup::new(pool, changes, GroupConfig::default());
+    let values = group
+      .subscribe(vec![crate::Filter::default()])
+      .activate()
+      .collect::<Vec<_>>()
+      .await;
+    assert_eq!(values.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
   }
 
-  #[test]
-  fn empty_group_behavior_is_documented_in_tests() {
-    assert_eq!(GroupConfig::default().dedup_capacity().get(), 4096);
-  }
-
-  #[test]
-  fn dynamic_request_timeout_fuses_and_drops_every_dependency() {
-    assert_eq!(
-      GroupConfig::default().request_eose_grace(),
-      Duration::from_secs(5)
+  #[tokio::test]
+  async fn empty_group_behavior_is_documented_in_tests() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (pool, _driver) =
+      RelayPool::new(Factory(Arc::clone(&calls)), PoolConfig::default()).unwrap();
+    let changes: crate::streams::OperationSpec<Vec<RelayIdentity>, (), ()> =
+      crate::streams::OperationSpec::new(|| Ok(((), Box::pin(futures_util::stream::pending()))));
+    let group = DynamicRelayGroup::new(pool, changes, GroupConfig::default());
+    let mut operation = group.subscribe(vec![crate::Filter::default()]).activate();
+    assert!(
+      tokio::time::timeout(Duration::from_millis(5), operation.next())
+        .await
+        .is_err()
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+  }
+
+  #[tokio::test]
+  async fn dynamic_request_timeout_fuses_and_drops_every_dependency() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (pool, _driver) =
+      RelayPool::new(Factory(Arc::clone(&calls)), PoolConfig::default()).unwrap();
+    let changes: crate::streams::OperationSpec<Vec<RelayIdentity>, (), ()> =
+      crate::streams::OperationSpec::new(|| Ok(((), Box::pin(futures_util::stream::pending()))));
+    let config =
+      GroupConfig::try_new(64, 4096, Duration::from_secs(5), Duration::from_millis(1)).unwrap();
+    let group = DynamicRelayGroup::new(pool, changes, config);
+    let values = group
+      .request(vec![crate::Filter::default()])
+      .activate()
+      .collect::<Vec<_>>()
+      .await;
+    assert!(matches!(
+      values.as_slice(),
+      [Err(super::GroupOperationError::Timeout { .. })]
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
   }
 }
