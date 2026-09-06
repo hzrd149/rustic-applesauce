@@ -10,6 +10,7 @@ use rustic_applesauce::streams::{BoxStream, Driver, OperationSpec, SendError};
 use rustic_applesauce::{Event, Filter};
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -75,6 +76,78 @@ struct TestFactory {
   closes: Arc<AtomicUsize>,
   fail: Option<RelayIdentity>,
   silent: Option<RelayIdentity>,
+}
+
+/// Test-only lease that makes membership-view cancellation observable without
+/// peeking into a group's private shared state.
+struct DropCounter(Arc<AtomicUsize>);
+
+impl Drop for DropCounter {
+  fn drop(&mut self) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+#[derive(Clone, Debug)]
+struct MembershipError;
+
+impl std::fmt::Display for MembershipError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("membership failed")
+  }
+}
+
+impl std::error::Error for MembershipError {}
+
+#[derive(Clone)]
+struct SilentFactory {
+  creates: Arc<AtomicUsize>,
+  requests: Arc<AtomicUsize>,
+  closes: Arc<AtomicUsize>,
+  send_eose: bool,
+}
+
+impl RelayFactory for SilentFactory {
+  type Socket = TestSocket;
+  type Error = FactoryError;
+
+  fn create(
+    &self,
+    _: &RelayIdentity,
+    _: &rustic_applesauce::relay::PoolConfig,
+  ) -> Result<(Relay<TestSocket>, Driver), FactoryError> {
+    self.creates.fetch_add(1, Ordering::SeqCst);
+    let (events, _) = broadcast::channel(16);
+    Ok((
+      Relay::new(TestSocket {
+        events,
+        requests: Arc::clone(&self.requests),
+        closes: Arc::clone(&self.closes),
+        send_eose: self.send_eose,
+      }),
+      Box::pin(async { Ok(()) }),
+    ))
+  }
+}
+
+fn tracked_membership(
+  receiver: tokio::sync::mpsc::UnboundedReceiver<Result<Vec<RelayIdentity>, MembershipError>>,
+  drops: Arc<AtomicUsize>,
+) -> OperationSpec<Vec<RelayIdentity>, MembershipError, DropCounter> {
+  let receiver = Arc::new(Mutex::new(Some(receiver)));
+  OperationSpec::new(move || {
+    let receiver = receiver
+      .lock()
+      .unwrap()
+      .take()
+      .expect("each test membership source activates once");
+    Ok((
+      DropCounter(Arc::clone(&drops)),
+      Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(
+        receiver,
+      )),
+    ))
+  })
 }
 
 #[derive(Debug)]
@@ -379,4 +452,308 @@ async fn dynamic_request_timeout_is_one_group_terminal_outcome() {
     operation.next().await.is_none(),
     "timeout must fuse the operation tree and emit no synthetic child results"
   );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dynamic_all_silent_request_times_out_at_group_boundary_and_tears_down_once() {
+  let first = RelayIdentity::try_new("wss://silent-one.example").unwrap();
+  let second = RelayIdentity::try_new("wss://silent-two.example").unwrap();
+  let creates = Arc::new(AtomicUsize::new(0));
+  let requests = Arc::new(AtomicUsize::new(0));
+  let closes = Arc::new(AtomicUsize::new(0));
+  let (pool, _) = RelayPool::new(
+    SilentFactory {
+      creates: Arc::clone(&creates),
+      requests: Arc::clone(&requests),
+      closes: Arc::clone(&closes),
+      send_eose: false,
+    },
+    Default::default(),
+  )
+  .unwrap();
+  let (membership_tx, membership_rx) = tokio::sync::mpsc::unbounded_channel();
+  let membership_drops = Arc::new(AtomicUsize::new(0));
+  let config =
+    GroupConfig::try_new(64, 4096, Duration::from_secs(5), Duration::from_secs(1)).unwrap();
+  let group = DynamicRelayGroup::new(
+    pool,
+    tracked_membership(membership_rx, Arc::clone(&membership_drops)),
+    config,
+  );
+  let mut operation = group.request(vec![Filter::default()]).activate();
+
+  membership_tx.send(Ok(vec![first, second])).unwrap();
+  for _ in 0..8 {
+    assert!(
+      operation.next().now_or_never().is_none(),
+      "all-silent children must leave the request pending before its whole deadline"
+    );
+    tokio::task::yield_now().await;
+    if creates.load(Ordering::SeqCst) == 2 {
+      break;
+    }
+  }
+  assert_eq!(creates.load(Ordering::SeqCst), 2);
+  assert_eq!(requests.load(Ordering::SeqCst), 2);
+  // `send_req` deliberately yields before arming its close-on-drop guard.
+  // Give both admitted children a deterministic poll turn before the deadline.
+  tokio::task::yield_now().await;
+  assert!(operation.next().now_or_never().is_none());
+
+  tokio::time::advance(Duration::from_secs(1)).await;
+  assert!(matches!(
+    operation.next().await,
+    Some(Err(GroupOperationError::Timeout { duration })) if duration == Duration::from_secs(1)
+  ));
+  assert!(
+    operation.next().await.is_none(),
+    "a whole timeout must fuse the group result"
+  );
+  drop(operation);
+  for _ in 0..4 {
+    tokio::task::yield_now().await;
+    if membership_drops.load(Ordering::SeqCst) == 1 {
+      break;
+    }
+  }
+
+  assert_eq!(
+    closes.load(Ordering::SeqCst),
+    2,
+    "the group boundary must cancel every active silent child exactly once"
+  );
+  assert_eq!(
+    membership_drops.load(Ordering::SeqCst),
+    1,
+    "the active membership dependency must be released exactly once"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dynamic_request_competing_terminal_schedules_fuse_one_outcome_and_cleanup_once() {
+  // These are deliberately scheduled at the same paused-clock boundary.  The
+  // public contract permits either winner, but never two terminal outcomes or
+  // repeated cancellation of the one active child/dependency tree.
+  for membership_error_first in [true, false] {
+    let relay = RelayIdentity::try_new("wss://race.example").unwrap();
+    let closes = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (pool, _) = RelayPool::new(
+      SilentFactory {
+        creates: Arc::new(AtomicUsize::new(0)),
+        requests: Arc::clone(&requests),
+        closes: Arc::clone(&closes),
+        send_eose: false,
+      },
+      Default::default(),
+    )
+    .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let membership_drops = Arc::new(AtomicUsize::new(0));
+    let config =
+      GroupConfig::try_new(64, 4096, Duration::from_secs(5), Duration::from_secs(1)).unwrap();
+    let group = DynamicRelayGroup::new(
+      pool,
+      tracked_membership(rx, Arc::clone(&membership_drops)),
+      config,
+    );
+    let mut operation = group.request(vec![Filter::default()]).activate();
+    tx.send(Ok(vec![relay])).unwrap();
+    for _ in 0..8 {
+      assert!(operation.next().now_or_never().is_none());
+      tokio::task::yield_now().await;
+      if requests.load(Ordering::SeqCst) == 1 {
+        break;
+      }
+    }
+    assert_eq!(
+      requests.load(Ordering::SeqCst),
+      1,
+      "the raced request has one active child"
+    );
+    tokio::task::yield_now().await;
+    assert!(operation.next().now_or_never().is_none());
+
+    if membership_error_first {
+      tx.send(Err(MembershipError)).unwrap();
+      tokio::time::advance(Duration::from_secs(1)).await;
+    } else {
+      tokio::time::advance(Duration::from_secs(1)).await;
+      tx.send(Err(MembershipError)).unwrap();
+    }
+    let terminal = operation.next().await;
+    assert!(
+      matches!(
+        terminal,
+        Some(Err(GroupOperationError::Membership(_)))
+          | Some(Err(GroupOperationError::Timeout { .. }))
+      ),
+      "membership failure and deadline must race to one typed group terminal result"
+    );
+    assert!(
+      operation.next().await.is_none(),
+      "a fused request cannot emit a second terminal result"
+    );
+    drop(operation);
+    for _ in 0..4 {
+      tokio::task::yield_now().await;
+      if membership_drops.load(Ordering::SeqCst) == 1 {
+        break;
+      }
+    }
+    assert_eq!(
+      closes.load(Ordering::SeqCst),
+      1,
+      "the raced child is cancelled at most once"
+    );
+    assert_eq!(
+      membership_drops.load(Ordering::SeqCst),
+      1,
+      "the raced membership view is dropped once"
+    );
+  }
+}
+
+#[tokio::test]
+async fn dynamic_request_completion_membership_change_child_terminal_and_drop_are_single_terminal_paths()
+ {
+  // Membership completion while empty: normal EOF is the sole terminal path.
+  let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+  let drops = Arc::new(AtomicUsize::new(0));
+  let (pool, _) = RelayPool::new(
+    SilentFactory {
+      creates: Arc::new(AtomicUsize::new(0)),
+      requests: Arc::new(AtomicUsize::new(0)),
+      closes: Arc::new(AtomicUsize::new(0)),
+      send_eose: false,
+    },
+    Default::default(),
+  )
+  .unwrap();
+  let group = DynamicRelayGroup::new(
+    pool,
+    tracked_membership(rx, Arc::clone(&drops)),
+    GroupConfig::default(),
+  );
+  let mut empty = group.request(vec![Filter::default()]).activate();
+  drop(tx);
+  assert!(empty.next().await.is_none());
+  assert!(empty.next().await.is_none(), "normal completion is fused");
+  for _ in 0..4 {
+    tokio::task::yield_now().await;
+  }
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+  // A membership removal then completion cancels its one former child once.
+  let relay = RelayIdentity::try_new("wss://changed.example").unwrap();
+  let closes = Arc::new(AtomicUsize::new(0));
+  let requests = Arc::new(AtomicUsize::new(0));
+  let drops = Arc::new(AtomicUsize::new(0));
+  let (pool, _) = RelayPool::new(
+    SilentFactory {
+      creates: Arc::new(AtomicUsize::new(0)),
+      requests: Arc::clone(&requests),
+      closes: Arc::clone(&closes),
+      send_eose: false,
+    },
+    Default::default(),
+  )
+  .unwrap();
+  let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+  let group = DynamicRelayGroup::new(
+    pool,
+    tracked_membership(rx, Arc::clone(&drops)),
+    GroupConfig::default(),
+  );
+  let mut changed = group.request(vec![Filter::default()]).activate();
+  tx.send(Ok(vec![relay])).unwrap();
+  for _ in 0..8 {
+    let _ = changed.next().now_or_never();
+    tokio::task::yield_now().await;
+    if requests.load(Ordering::SeqCst) == 1 {
+      break;
+    }
+  }
+  tx.send(Ok(vec![])).unwrap();
+  drop(tx);
+  assert!(changed.next().await.is_none());
+  assert!(changed.next().await.is_none());
+  for _ in 0..4 {
+    tokio::task::yield_now().await;
+  }
+  assert_eq!(closes.load(Ordering::SeqCst), 1);
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+  // A child EOSE plus membership completion also produces one normal EOF.
+  let relay = RelayIdentity::try_new("wss://terminal-child.example").unwrap();
+  let closes = Arc::new(AtomicUsize::new(0));
+  let drops = Arc::new(AtomicUsize::new(0));
+  let (pool, _) = RelayPool::new(
+    SilentFactory {
+      creates: Arc::new(AtomicUsize::new(0)),
+      requests: Arc::new(AtomicUsize::new(0)),
+      closes: Arc::clone(&closes),
+      send_eose: true,
+    },
+    Default::default(),
+  )
+  .unwrap();
+  let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+  let group = DynamicRelayGroup::new(
+    pool,
+    tracked_membership(rx, Arc::clone(&drops)),
+    GroupConfig::default(),
+  );
+  let mut child_terminal = group.request(vec![Filter::default()]).activate();
+  tx.send(Ok(vec![relay])).unwrap();
+  drop(tx);
+  assert!(
+    matches!(child_terminal.next().await, Some(Ok(tagged)) if matches!(tagged.outcome, Ok(RequestEvent::Eose)))
+  );
+  assert!(child_terminal.next().await.is_none());
+  assert!(child_terminal.next().await.is_none());
+  for _ in 0..4 {
+    tokio::task::yield_now().await;
+  }
+  assert_eq!(closes.load(Ordering::SeqCst), 1);
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+  // Caller cancellation emits no invented result and releases each dependency once.
+  let relay = RelayIdentity::try_new("wss://dropped.example").unwrap();
+  let closes = Arc::new(AtomicUsize::new(0));
+  let requests = Arc::new(AtomicUsize::new(0));
+  let drops = Arc::new(AtomicUsize::new(0));
+  let (pool, _) = RelayPool::new(
+    SilentFactory {
+      creates: Arc::new(AtomicUsize::new(0)),
+      requests: Arc::clone(&requests),
+      closes: Arc::clone(&closes),
+      send_eose: false,
+    },
+    Default::default(),
+  )
+  .unwrap();
+  let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+  let group = DynamicRelayGroup::new(
+    pool,
+    tracked_membership(rx, Arc::clone(&drops)),
+    GroupConfig::default(),
+  );
+  let mut cancelled = group.request(vec![Filter::default()]).activate();
+  tx.send(Ok(vec![relay])).unwrap();
+  for _ in 0..8 {
+    let _ = cancelled.next().now_or_never();
+    tokio::task::yield_now().await;
+    if requests.load(Ordering::SeqCst) == 1 {
+      break;
+    }
+  }
+  tokio::task::yield_now().await;
+  assert!(cancelled.next().now_or_never().is_none());
+  drop(cancelled);
+  for _ in 0..4 {
+    tokio::task::yield_now().await;
+  }
+  assert_eq!(closes.load(Ordering::SeqCst), 1);
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
