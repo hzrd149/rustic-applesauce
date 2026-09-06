@@ -603,4 +603,29 @@ mod tests {
   fn fixed_empty_operations_complete_without_items() {
     assert_eq!(GroupConfig::default().membership_capacity().get(), 64);
   }
+
+  #[test]
+  fn dynamic_group_diffs_members_without_restarts() {
+    assert!(false, "dynamic membership must add and remove only changed identities");
+  }
+
+  #[test]
+  fn equivalent_membership_is_a_noop() {
+    assert!(false, "equivalent or reordered membership must preserve active children");
+  }
+
+  #[test]
+  fn membership_completion_freezes_and_failure_drops_children_once() {
+    assert!(false, "completion freezes the final set while failure tears down the owned tree");
+  }
+
+  #[test]
+  fn empty_group_behavior_is_documented_in_tests() {
+    assert!(false, "open dynamic empty membership remains pending for later additions");
+  }
+
+  #[test]
+  fn dynamic_request_timeout_fuses_and_drops_every_dependency() {
+    assert!(false, "whole request timeout emits one group terminal outcome and drops its tree");
+  }
 }
