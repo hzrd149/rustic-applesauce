@@ -3,7 +3,8 @@
 use crate::event::Filter;
 use crate::relay::identity::{RelayIdentity, RelayIdentityError};
 use crate::relay::protocol::{
-  Nip01Codec, Relay, RelayConfig, RelayOperationError, SubscriptionEvent, TypedRelaySocket,
+  Nip01Codec, PublishAck, PublishError, Relay, RelayConfig, RelayOperationError, RequestEvent,
+  SubscriptionEvent, TypedRelaySocket,
 };
 use crate::streams::{BoxStream, Driver, DriverError, OperationSpec};
 use crate::transport::{ConnectionConfig, ConnectionConfigError, ManagedSocket, managed_socket};
@@ -11,6 +12,7 @@ use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::future::Future;
 use futures_util::stream::{FuturesUnordered, Stream};
+use futures_util::task::AtomicWaker;
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
@@ -66,6 +68,25 @@ impl Default for PoolConfig {
 }
 
 impl PoolConfig {
+  fn has_same_physical_settings(&self, other: &Self) -> bool {
+    let left = &self.connection;
+    let right = &other.connection;
+    left.idle_timeout == right.idle_timeout
+      && left.connect_timeout == right.connect_timeout
+      && left.command_capacity == right.command_capacity
+      && left.event_capacity == right.event_capacity
+      && left.backoff.initial_delay == right.backoff.initial_delay
+      && left.backoff.multiplier.to_bits() == right.backoff.multiplier.to_bits()
+      && left.backoff.max_delay == right.backoff.max_delay
+      && left.websocket.max_message_size == right.websocket.max_message_size
+      && left.websocket.max_frame_size == right.websocket.max_frame_size
+      && left.websocket.write_buffer_size == right.websocket.write_buffer_size
+      && left.websocket.max_write_buffer_size == right.websocket.max_write_buffer_size
+      && left.websocket.close_timeout == right.websocket.close_timeout
+      && left.stable_interval == right.stable_interval
+      && self.relay == other.relay
+  }
+
   /// Builds and validates a configuration before pool construction.
   pub fn try_new(
     connection: ConnectionConfig,
@@ -172,6 +193,13 @@ pub enum RelayPoolError<E> {
   Identity(RelayIdentityError),
   /// The factory could not construct an inert matched pair.
   Factory(E),
+  /// A per-relay configuration was invalid before allocation.
+  Config(PoolConfigError),
+  /// A live identity cannot be rebuilt with different physical settings.
+  ConfigurationConflict {
+    /// The existing canonical relay identity.
+    identity: RelayIdentity,
+  },
   /// The pool was permanently shut down.
   Shutdown,
 }
@@ -181,6 +209,13 @@ impl<E: fmt::Display> fmt::Display for RelayPoolError<E> {
     match self {
       Self::Identity(error) => write!(f, "invalid relay identity: {error}"),
       Self::Factory(error) => write!(f, "relay factory failed: {error}"),
+      Self::Config(error) => write!(f, "invalid relay pool configuration: {error}"),
+      Self::ConfigurationConflict { identity } => {
+        write!(
+          f,
+          "relay {identity} already has incompatible physical settings"
+        )
+      }
       Self::Shutdown => f.write_str("relay pool has been shut down"),
     }
   }
@@ -197,6 +232,15 @@ pub enum PoolTermination {
   PoolShutdown,
   /// The explicitly owned child driver stopped before the operation completed.
   DriverStopped,
+}
+
+/// Result of asking a pool to remove one canonical relay identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolRemoval {
+  /// A live identity binding was removed and its relay was signalled to stop.
+  Removed,
+  /// The identity was not currently bound to an entry.
+  NotPresent,
 }
 
 #[derive(Clone)]
@@ -254,6 +298,7 @@ impl EntryTermination {
 struct Entry<S: TypedRelaySocket> {
   generation: u64,
   relay: Relay<S>,
+  config: PoolConfig,
   termination: EntryTermination,
 }
 
@@ -267,7 +312,7 @@ struct PoolState<S: TypedRelaySocket> {
   drivers: HashMap<u64, RegisteredDriver<S>>,
   shutdown: bool,
   next_generation: u64,
-  changed: Arc<Notify>,
+  driver_waker: AtomicWaker,
 }
 
 /// Cloneable lookup handle for a homogeneous set of canonical relays.
@@ -299,7 +344,7 @@ impl<F: RelayFactory> RelayPool<F> {
       drivers: HashMap::new(),
       shutdown: false,
       next_generation: 1,
-      changed: Arc::new(Notify::new()),
+      driver_waker: AtomicWaker::new(),
     }));
     Ok((
       Self {
@@ -321,8 +366,22 @@ impl<F: RelayFactory> RelayPool<F> {
     &self,
     input: impl AsRef<str>,
   ) -> Result<PooledRelay<F::Socket>, RelayPoolError<F::Error>> {
+    self.relay_with_config(input, self.config.clone())
+  }
+
+  /// Looks up a relay using a derived per-relay configuration.
+  ///
+  /// The pool itself remains immutable. If the identity already exists, its
+  /// physical connection and typed-relay settings must match the first
+  /// construction; retry and delivery defaults remain handle-local.
+  pub fn relay_with_config(
+    &self,
+    input: impl AsRef<str>,
+    config: PoolConfig,
+  ) -> Result<PooledRelay<F::Socket>, RelayPoolError<F::Error>> {
+    config.validate().map_err(RelayPoolError::Config)?;
     let identity = RelayIdentity::try_new(input).map_err(RelayPoolError::Identity)?;
-    self.relay_identity(identity)
+    self.relay_identity_with_config(identity, config)
   }
 
   /// Looks up one already validated canonical identity.
@@ -330,14 +389,28 @@ impl<F: RelayFactory> RelayPool<F> {
     &self,
     identity: RelayIdentity,
   ) -> Result<PooledRelay<F::Socket>, RelayPoolError<F::Error>> {
+    self.relay_identity_with_config(identity, self.config.clone())
+  }
+
+  /// Looks up a validated identity using a derived per-relay configuration.
+  pub fn relay_identity_with_config(
+    &self,
+    identity: RelayIdentity,
+    config: PoolConfig,
+  ) -> Result<PooledRelay<F::Socket>, RelayPoolError<F::Error>> {
+    config.validate().map_err(RelayPoolError::Config)?;
     let mut state = self.state.lock().unwrap();
     if state.shutdown {
       return Err(RelayPoolError::Shutdown);
     }
     if let Some(entry) = state.entries.get(&identity) {
+      if !entry.config.has_same_physical_settings(&config) {
+        return Err(RelayPoolError::ConfigurationConflict { identity });
+      }
       return Ok(PooledRelay {
         identity,
         entry: Arc::clone(entry),
+        retry_attempts: config.retry_attempts,
       });
     }
 
@@ -345,13 +418,14 @@ impl<F: RelayFactory> RelayPool<F> {
     // the same critical section owns both entry and driver admission.
     let (relay, driver) = self
       .factory
-      .create(&identity, &self.config)
+      .create(&identity, &config)
       .map_err(RelayPoolError::Factory)?;
     let generation = state.next_generation;
     state.next_generation += 1;
     let entry = Arc::new(Entry {
       generation,
       relay,
+      config: config.clone(),
       termination: EntryTermination::new(),
     });
     state.entries.insert(identity.clone(), Arc::clone(&entry));
@@ -363,8 +437,64 @@ impl<F: RelayFactory> RelayPool<F> {
       },
     );
     drop(state);
-    self.state.lock().unwrap().changed.notify_waiters();
-    Ok(PooledRelay { identity, entry })
+    self.state.lock().unwrap().driver_waker.wake();
+    Ok(PooledRelay {
+      identity,
+      entry,
+      retry_attempts: config.retry_attempts,
+    })
+  }
+
+  /// Removes one identity and synchronously signals its relay to terminate.
+  pub fn remove(&self, input: impl AsRef<str>) -> Result<PoolRemoval, RelayIdentityError> {
+    let identity = RelayIdentity::try_new(input)?;
+    Ok(self.remove_identity(&identity))
+  }
+
+  /// Removes one validated identity and returns whether an entry was present.
+  pub fn remove_identity(&self, identity: &RelayIdentity) -> PoolRemoval {
+    let entry = {
+      let mut state = self.state.lock().unwrap();
+      let entry = state.entries.remove(identity);
+      if let Some(entry) = &entry {
+        entry.termination.terminate(PoolTermination::Removed);
+      }
+      entry
+    };
+    if let Some(entry) = entry {
+      entry.relay.shutdown();
+      self.state.lock().unwrap().driver_waker.wake();
+      PoolRemoval::Removed
+    } else {
+      PoolRemoval::NotPresent
+    }
+  }
+
+  /// Permanently closes the pool and every currently admitted relay.
+  ///
+  /// Returns true only for the call that performed the permanent transition.
+  pub fn shutdown(&self) -> bool {
+    let entries = {
+      let mut state = self.state.lock().unwrap();
+      if state.shutdown {
+        return false;
+      }
+      state.shutdown = true;
+      let entries = state
+        .entries
+        .drain()
+        .map(|(_, entry)| entry)
+        .collect::<Vec<_>>();
+      for entry in &entries {
+        entry.termination.terminate(PoolTermination::PoolShutdown);
+      }
+      entries
+    };
+    for entry in entries {
+      entry.relay.shutdown();
+    }
+    self.state.lock().unwrap().driver_waker.wake();
+    true
   }
 }
 
@@ -373,6 +503,7 @@ impl<F: RelayFactory> RelayPool<F> {
 pub struct PooledRelay<S: TypedRelaySocket> {
   identity: RelayIdentity,
   entry: Arc<Entry<S>>,
+  retry_attempts: usize,
 }
 
 /// A pooled operation error preserving child failures and explicit lifecycle causes.
@@ -412,22 +543,102 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
     self.entry.generation
   }
 
+  /// Returns the additional retry attempts applied to this derived handle.
+  pub fn retry_attempts(&self) -> usize {
+    self.retry_attempts
+  }
+
+  /// Derives a handle with an operation-local retry override.
+  pub fn with_retry_attempts(mut self, retry_attempts: usize) -> Self {
+    self.retry_attempts = retry_attempts;
+    self
+  }
+
   /// Creates a live-subscription operation that rejects stale activation.
   pub fn subscribe(
     &self,
     filters: Vec<Filter>,
   ) -> OperationSpec<SubscriptionEvent, PooledRelayError<RelayOperationError<S::ParentEvent>>, ()>
   {
+    let operation = self.guard(self.entry.relay.subscribe(filters));
+    self.with_configured_retry(operation)
+  }
+
+  /// Creates a finite request using this handle's immutable relay defaults.
+  pub fn request(
+    &self,
+    filters: Vec<Filter>,
+  ) -> OperationSpec<RequestEvent, PooledRelayError<RelayOperationError<S::ParentEvent>>, ()> {
+    let operation = self.guard(self.entry.relay.request(filters));
+    self.with_configured_retry(operation)
+  }
+
+  /// Creates a finite request with an activation-local deadline override.
+  pub fn request_with_timeout(
+    &self,
+    filters: Vec<Filter>,
+    timeout: std::time::Duration,
+  ) -> OperationSpec<RequestEvent, PooledRelayError<RelayOperationError<S::ParentEvent>>, ()> {
+    let operation = self.guard(self.entry.relay.request_with_timeout(filters, timeout));
+    self.with_configured_retry(operation)
+  }
+
+  /// Creates a publish operation using this handle's immutable relay defaults.
+  ///
+  /// Retrying publication is opt-in because a post-admission retry can emit a
+  /// duplicate EVENT when the previous attempt's outcome was indeterminate.
+  pub fn publish(
+    &self,
+    event: crate::event::Event,
+  ) -> OperationSpec<PublishAck, PooledRelayError<PublishError<S::ParentEvent>>, ()> {
+    let operation = self.guard(self.entry.relay.publish(event));
+    self.with_configured_retry(operation)
+  }
+
+  /// Creates a publish operation with an activation-local deadline override.
+  pub fn publish_with_timeout(
+    &self,
+    event: crate::event::Event,
+    timeout: std::time::Duration,
+  ) -> OperationSpec<PublishAck, PooledRelayError<PublishError<S::ParentEvent>>, ()> {
+    let operation = self.guard(self.entry.relay.publish_with_timeout(event, timeout));
+    self.with_configured_retry(operation)
+  }
+
+  fn with_configured_retry<T, E>(
+    &self,
+    operation: OperationSpec<T, PooledRelayError<E>, ()>,
+  ) -> OperationSpec<T, PooledRelayError<E>, ()>
+  where
+    T: Send + 'static,
+    E: Send + 'static,
+  {
+    if self.retry_attempts == 0 {
+      operation
+    } else {
+      operation.retry(self.retry_attempts, |error| {
+        matches!(error, PooledRelayError::Relay(_))
+      })
+    }
+  }
+
+  fn guard<T, E, L>(
+    &self,
+    operation: OperationSpec<T, E, L>,
+  ) -> OperationSpec<T, PooledRelayError<E>, ()>
+  where
+    T: Send + 'static,
+    E: Send + 'static,
+    L: Send + 'static,
+  {
     let entry = Arc::clone(&self.entry);
     OperationSpec::new(move || {
       if let Some(reason) = entry.termination.status() {
         return Err(PooledRelayError::from_termination(reason));
       }
-      let mut child = Box::pin(entry.relay.subscribe(filters.clone()).activate());
+      let mut child = Box::pin(operation.activate());
       let termination = entry.termination.clone();
-      let values: BoxStream<
-        Result<SubscriptionEvent, PooledRelayError<RelayOperationError<S::ParentEvent>>>,
-      > = Box::pin(stream! {
+      let values: BoxStream<Result<T, PooledRelayError<E>>> = Box::pin(stream! {
         loop {
           if let Some(reason) = termination.status() {
             yield Err(PooledRelayError::from_termination(reason));
@@ -546,7 +757,7 @@ impl<S: TypedRelaySocket> Future for PoolDriver<S> {
           if !state.shutdown {
             entry.termination.terminate(PoolTermination::DriverStopped);
           }
-          state.changed.notify_waiters();
+          state.driver_waker.wake();
           drop(state);
           if let Err(error) = result {
             self
@@ -561,19 +772,21 @@ impl<S: TypedRelaySocket> Future for PoolDriver<S> {
               None => Ok(()),
             });
           }
-          // Register the waiter before checking drivers again so a newly
-          // admitted pair cannot race between observation and sleeping.
-          let changed = Arc::clone(&self.state.lock().unwrap().changed);
-          let notified = changed.notified();
-          tokio::pin!(notified);
+          // Register before rechecking. Child futures wake this driver
+          // directly; map transitions wake this explicit aggregate waker.
+          self.state.lock().unwrap().driver_waker.register(cx.waker());
+          let child_count = self.children.len();
           self.take_pending();
-          if !self.children.is_empty() {
+          if self.children.len() > child_count {
             continue;
           }
-          return match notified.poll(cx) {
-            Poll::Ready(()) => continue,
-            Poll::Pending => Poll::Pending,
-          };
+          if self.is_drained_after_shutdown() {
+            return Poll::Ready(match self.first_error.take() {
+              Some(error) => Err(error),
+              None => Ok(()),
+            });
+          }
+          return Poll::Pending;
         }
       }
     }
@@ -626,22 +839,28 @@ pub type WebSocketPool = RelayPool<WebSocketRelayFactory>;
 
 #[cfg(test)]
 mod tests {
-  use super::{PoolConfig, RelayFactory, RelayPool};
+  use super::{PoolConfig, PoolRemoval, PooledRelayError, RelayFactory, RelayPool, RelayPoolError};
   use crate::event::{Event, Filter};
   use crate::relay::identity::RelayIdentity;
   use crate::relay::protocol::{
-    ParentSignal, Relay, RelayCapabilities, RelayEvent, ReqAdmissionError, ReqMode,
+    ParentSignal, Relay, RelayCapabilities, RelayConfig, RelayEvent, ReqAdmissionError, ReqMode,
     TypedRelaySocket,
   };
   use crate::streams::{BoxStream, Driver, SendError};
+  use futures_util::StreamExt;
   use futures_util::future::BoxFuture;
   use std::convert::Infallible;
   use std::sync::Arc;
-  use std::sync::atomic::{AtomicUsize, Ordering};
-  use tokio::sync::Barrier;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use tokio::sync::{Barrier, Notify};
+  use tokio::time::{Duration, timeout};
 
   #[derive(Clone)]
-  struct FakeSocket;
+  struct FakeSocket {
+    shutdowns: Arc<AtomicUsize>,
+    stopped: Arc<AtomicBool>,
+    changed: Arc<Notify>,
+  }
 
   #[derive(Clone)]
   struct FakeParent;
@@ -676,13 +895,20 @@ mod tests {
       RelayCapabilities::WIRE
     }
 
-    fn shutdown(&self) {}
+    fn shutdown(&self) {
+      if !self.stopped.swap(true, Ordering::AcqRel) {
+        self.shutdowns.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
+      }
+    }
   }
 
   #[derive(Clone)]
   struct FakeFactory {
     calls: Arc<AtomicUsize>,
     drivers: Arc<AtomicUsize>,
+    shutdowns: Arc<AtomicUsize>,
+    cleanups: Arc<AtomicUsize>,
   }
 
   impl RelayFactory for FakeFactory {
@@ -696,7 +922,29 @@ mod tests {
     ) -> Result<(Relay<Self::Socket>, Driver), Self::Error> {
       self.calls.fetch_add(1, Ordering::SeqCst);
       self.drivers.fetch_add(1, Ordering::SeqCst);
-      Ok((Relay::new(FakeSocket), Box::pin(std::future::pending())))
+      let stopped = Arc::new(AtomicBool::new(false));
+      let changed = Arc::new(Notify::new());
+      let socket = FakeSocket {
+        shutdowns: Arc::clone(&self.shutdowns),
+        stopped: Arc::clone(&stopped),
+        changed: Arc::clone(&changed),
+      };
+      let cleanups = Arc::clone(&self.cleanups);
+      let driver: Driver = Box::pin(async move {
+        loop {
+          if stopped.load(Ordering::Acquire) {
+            break;
+          }
+          let notified = changed.notified();
+          if stopped.load(Ordering::Acquire) {
+            break;
+          }
+          notified.await;
+        }
+        cleanups.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      });
+      Ok((Relay::new(socket), driver))
     }
   }
 
@@ -707,6 +955,8 @@ mod tests {
     let factory = FakeFactory {
       calls: Arc::clone(&calls),
       drivers: Arc::clone(&drivers),
+      shutdowns: Arc::new(AtomicUsize::new(0)),
+      cleanups: Arc::new(AtomicUsize::new(0)),
     };
     let (pool, _driver) = RelayPool::new(factory, PoolConfig::default()).unwrap();
     let barrier = Arc::new(Barrier::new(2));
@@ -728,5 +978,97 @@ mod tests {
     assert_eq!(first.generation(), second.generation());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(drivers.load(Ordering::SeqCst), 1);
+  }
+
+  #[test]
+  fn defaults_are_immutable_and_overridable() {
+    let defaults = PoolConfig::default();
+    let derived = defaults.clone().with_retry_attempts(2);
+    assert_eq!(defaults.retry_attempts(), 0);
+    assert_eq!(derived.retry_attempts(), 2);
+    assert_eq!(defaults.operation_capacity(), 256);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = FakeFactory {
+      calls: Arc::clone(&calls),
+      drivers: Arc::new(AtomicUsize::new(0)),
+      shutdowns: Arc::new(AtomicUsize::new(0)),
+      cleanups: Arc::new(AtomicUsize::new(0)),
+    };
+    let (pool, _driver) = RelayPool::new(factory, defaults).unwrap();
+    let pooled = pool.relay("wss://relay.example").unwrap();
+    assert_eq!(pooled.retry_attempts(), 0);
+    assert_eq!(pooled.with_retry_attempts(3).retry_attempts(), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let incompatible = PoolConfig::default()
+      .with_relay_config(RelayConfig::default().with_request_timeout(Duration::from_secs(1)));
+    assert!(matches!(
+      pool.relay_with_config("wss://relay.example", incompatible),
+      Err(RelayPoolError::ConfigurationConflict { .. })
+    ));
+  }
+
+  #[tokio::test]
+  async fn removal_stales_handles_and_recreation_gets_a_fresh_generation() {
+    let factory = FakeFactory {
+      calls: Arc::new(AtomicUsize::new(0)),
+      drivers: Arc::new(AtomicUsize::new(0)),
+      shutdowns: Arc::new(AtomicUsize::new(0)),
+      cleanups: Arc::new(AtomicUsize::new(0)),
+    };
+    let shutdowns = Arc::clone(&factory.shutdowns);
+    let (pool, _driver) = RelayPool::new(factory, PoolConfig::default()).unwrap();
+    let first = pool.relay("wss://relay.example").unwrap();
+
+    assert_eq!(
+      pool.remove("wss://relay.example").unwrap(),
+      PoolRemoval::Removed
+    );
+    assert_eq!(
+      pool.remove("wss://relay.example").unwrap(),
+      PoolRemoval::NotPresent
+    );
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+
+    let mut operation = first.subscribe(vec![]).activate();
+    assert!(matches!(
+      operation.next().await,
+      Some(Err(PooledRelayError::Removed))
+    ));
+
+    let recreated = pool.relay("wss://relay.example").unwrap();
+    assert_ne!(first.generation(), recreated.generation());
+  }
+
+  #[tokio::test]
+  async fn shutdown_waits_for_all_child_drivers() {
+    let factory = FakeFactory {
+      calls: Arc::new(AtomicUsize::new(0)),
+      drivers: Arc::new(AtomicUsize::new(0)),
+      shutdowns: Arc::new(AtomicUsize::new(0)),
+      cleanups: Arc::new(AtomicUsize::new(0)),
+    };
+    let shutdowns = Arc::clone(&factory.shutdowns);
+    let cleanups = Arc::clone(&factory.cleanups);
+    let (pool, driver) = RelayPool::new(factory, PoolConfig::default()).unwrap();
+    pool.relay("wss://one.example").unwrap();
+    pool.relay("wss://two.example").unwrap();
+    let driver = tokio::spawn(driver);
+    tokio::task::yield_now().await;
+
+    assert!(pool.shutdown());
+    assert!(!pool.shutdown());
+    assert!(matches!(
+      pool.relay("wss://three.example"),
+      Err(RelayPoolError::Shutdown)
+    ));
+    timeout(Duration::from_secs(1), driver)
+      .await
+      .expect("aggregate driver should finish after child shutdown")
+      .unwrap()
+      .unwrap();
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 2);
+    assert_eq!(cleanups.load(Ordering::SeqCst), 2);
   }
 }
