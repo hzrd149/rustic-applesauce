@@ -225,6 +225,19 @@ fn pool_defaults_remain_immutable_across_independent_overrides() {
   assert_eq!(second.operation_capacity(), 11);
 }
 
+#[test]
+fn pool_operation_capacity_is_runtime_effective_and_overridable() {
+  let defaults = rustic_applesauce::relay::PoolConfig::default().with_operation_capacity(1);
+  let (pool, _, _) = pool(None);
+  let pooled = pool.relay("wss://relay.example").unwrap();
+  let overridden = pooled.clone().with_operation_capacity(8).unwrap();
+
+  assert_eq!(defaults.operation_capacity(), 1);
+  assert_eq!(pooled.operation_capacity(), 256);
+  assert_eq!(overridden.operation_capacity(), 8);
+  assert!(pooled.with_operation_capacity(0).is_err());
+}
+
 #[tokio::test]
 async fn group_deduplication_keeps_first_provenance_and_reemits_after_bounded_eviction() {
   use rustic_applesauce::streams::{Capacity, Tagged, dedup_lru_by};

@@ -6,7 +6,10 @@ use crate::relay::protocol::{
   Nip01Codec, PublishAck, PublishError, Relay, RelayConfig, RelayOperationError, RequestEvent,
   SubscriptionEvent, TypedRelaySocket,
 };
-use crate::streams::{BoxStream, Driver, DriverError, OperationSpec};
+use crate::streams::{
+  BoxStream, Capacity, CapacityError, Driver, DriverError, OperationSpec, ResetPolicy, ShareConfig,
+  ShareError, Shared,
+};
 use crate::transport::{ConnectionConfig, ConnectionConfigError, ManagedSocket, managed_socket};
 use async_stream::stream;
 use futures_util::StreamExt;
@@ -410,6 +413,7 @@ impl<F: RelayFactory> RelayPool<F> {
       return Ok(PooledRelay {
         identity,
         entry: Arc::clone(entry),
+        operation_capacity: config.operation_capacity,
         retry_attempts: config.retry_attempts,
       });
     }
@@ -441,6 +445,7 @@ impl<F: RelayFactory> RelayPool<F> {
     Ok(PooledRelay {
       identity,
       entry,
+      operation_capacity: config.operation_capacity,
       retry_attempts: config.retry_attempts,
     })
   }
@@ -503,6 +508,7 @@ impl<F: RelayFactory> RelayPool<F> {
 pub struct PooledRelay<S: TypedRelaySocket> {
   identity: RelayIdentity,
   entry: Arc<Entry<S>>,
+  operation_capacity: usize,
   retry_attempts: usize,
 }
 
@@ -515,6 +521,11 @@ pub enum PooledRelayError<E> {
   PoolShutdown,
   /// The entry's aggregate-owned child driver stopped unexpectedly.
   DriverStopped,
+  /// This bounded operation view fell behind its child producer.
+  Lagged {
+    /// Number of values overwritten before this consumer observed them.
+    missed: u64,
+  },
   /// The underlying typed relay operation failed.
   Relay(E),
 }
@@ -525,6 +536,7 @@ impl<E: fmt::Display> fmt::Display for PooledRelayError<E> {
       Self::Removed => f.write_str("pooled relay was removed"),
       Self::PoolShutdown => f.write_str("relay pool was shut down"),
       Self::DriverStopped => f.write_str("pooled relay driver stopped"),
+      Self::Lagged { missed } => write!(f, "pooled operation lagged and missed {missed} values"),
       Self::Relay(error) => write!(f, "relay operation failed: {error}"),
     }
   }
@@ -546,6 +558,20 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
   /// Returns the additional retry attempts applied to this derived handle.
   pub fn retry_attempts(&self) -> usize {
     self.retry_attempts
+  }
+
+  /// Returns the bounded delivery capacity captured by this handle.
+  pub fn operation_capacity(&self) -> usize {
+    self.operation_capacity
+  }
+
+  /// Derives a handle with an operation-local bounded delivery override.
+  pub fn with_operation_capacity(
+    mut self,
+    operation_capacity: usize,
+  ) -> Result<Self, CapacityError> {
+    self.operation_capacity = Capacity::new(operation_capacity)?.get();
+    Ok(self)
   }
 
   /// Derives a handle with an operation-local retry override.
@@ -610,8 +636,8 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
     operation: OperationSpec<T, PooledRelayError<E>, ()>,
   ) -> OperationSpec<T, PooledRelayError<E>, ()>
   where
-    T: Send + 'static,
-    E: Send + 'static,
+    T: Clone + Send + 'static,
+    E: Clone + Send + 'static,
   {
     if self.retry_attempts == 0 {
       operation
@@ -627,18 +653,19 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
     operation: OperationSpec<T, E, L>,
   ) -> OperationSpec<T, PooledRelayError<E>, ()>
   where
-    T: Send + 'static,
-    E: Send + 'static,
+    T: Clone + Send + 'static,
+    E: Clone + Send + 'static,
     L: Send + 'static,
   {
     let entry = Arc::clone(&self.entry);
+    let operation_capacity = self.operation_capacity;
     OperationSpec::new(move || {
       if let Some(reason) = entry.termination.status() {
         return Err(PooledRelayError::from_termination(reason));
       }
       let mut child = Box::pin(operation.activate());
       let termination = entry.termination.clone();
-      let values: BoxStream<Result<T, PooledRelayError<E>>> = Box::pin(stream! {
+      let guarded: BoxStream<Result<T, PooledRelayError<E>>> = Box::pin(stream! {
         loop {
           if let Some(reason) = termination.status() {
             yield Err(PooledRelayError::from_termination(reason));
@@ -662,7 +689,29 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
           }
         }
       });
-      Ok(((), values))
+      let config = ShareConfig::new(operation_capacity)
+        .with_error_reset(ResetPolicy::Immediate)
+        .with_complete_reset(ResetPolicy::Immediate)
+        .with_ref_count_reset(ResetPolicy::Immediate);
+      let guarded = Arc::new(Mutex::new(Some(guarded)));
+      let source = Arc::clone(&guarded);
+      let shared = Shared::new(
+        move || {
+          source
+            .lock()
+            .expect("pooled operation source poisoned")
+            .take()
+            .expect("pooled operation source activates once")
+        },
+        config,
+      )
+      .expect("pooled operation capacity is validated non-zero");
+      let values = shared.events().map(|item| match item {
+        Ok(value) => Ok(value),
+        Err(ShareError::Source(error)) => Err(error),
+        Err(ShareError::Lagged { missed }) => Err(PooledRelayError::Lagged { missed }),
+      });
+      Ok(((), Box::pin(values) as BoxStream<_>))
     })
   }
 }
@@ -988,11 +1037,8 @@ mod tests {
       shutdowns: Arc::new(AtomicUsize::new(0)),
       cleanups: Arc::new(AtomicUsize::new(0)),
     };
-    let (pool, _driver) = RelayPool::new(
-      factory,
-      PoolConfig::default().with_operation_capacity(1),
-    )
-    .unwrap();
+    let (pool, _driver) =
+      RelayPool::new(factory, PoolConfig::default().with_operation_capacity(1)).unwrap();
     let pooled = pool.relay("wss://relay.example").unwrap();
     let source = crate::streams::OperationSpec::new(|| {
       Ok((
