@@ -41,6 +41,11 @@ created: "2026-09-06"
 | T-04-14 | Denial of Service | silent relay request | high | mitigate | Separate EOSE grace and whole timeout with paused-time active-child teardown proof | closed |
 | T-04-15 | Tampering / Denial of Service | terminal races | high | mitigate | Fused operation state and deterministic race matrix prove one terminal and at-most-once cleanup | closed |
 | T-04-16 | Information Disclosure / Spoofing | caller-selected relay destinations | medium | accept | Structural WebSocket validity is enforced; destination policy remains application-owned | closed |
+| T-04-G01 | Denial of Service | pooled operation delivery | high | mitigate | Every pooled operation crosses a bounded shared guard; overflow is a typed lag error and burst behavior is tested | closed |
+| T-04-G02 | Denial of Service | complete_when arbitration | high | mitigate | Fair completion arbitration prevents a continuously ready downstream from starving teardown | closed |
+| T-04-G03 | Tampering | composite request conditions | medium | mitigate | Immutable condition descriptions construct activation-local nested latch state | closed |
+| T-04-G04 | Denial of Service | group completion and timeout ordering | high | mitigate | Fixed and dynamic requests compose bounded dedup, complete_when, then one fused outer timeout | closed |
+| T-04-G05 | Repudiation | relay-tagged request outcomes | medium | mitigate | Relay provenance remains attached through deduplication and completion observation | closed |
 
 ## Accepted Risks Log
 
@@ -55,6 +60,7 @@ created: "2026-09-06"
 | Audit Date | Threats Total | Closed | Open | Run By |
 |------------|---------------|--------|------|--------|
 | 2026-09-06 | 17 | 17 | 0 | gsd-security-auditor |
+| 2026-09-06 | 22 | 22 | 0 | gsd-security-auditor (post-gap re-audit) |
 
 ## Sign-Off
 
