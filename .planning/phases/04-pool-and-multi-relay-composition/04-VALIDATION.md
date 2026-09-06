@@ -44,7 +44,7 @@ created: "2026-09-06"
 | 04-02-01 | 02 | 2 | GRUP-04, GRUP-05 | T-04-06, T-04-07 | Shared completion and replay-latest lifecycle | async + paused-time unit | `cargo test --lib streams::operators::tests::complete_when_drops_one_shared_tree -- --exact --nocapture && cargo test --lib streams::share::tests::replay_latest_is_ref_counted_atomic_and_resets -- --exact --nocapture` | ✅ | ✅ green |
 | 04-02-02 | 02 | 2 | GRUP-02 | T-04-08, T-04-09 | Bounded first-seen deduplication and provenance | integration unit | `cargo test --test phase04_nyquist group_deduplication_keeps_first_provenance_and_reemits_after_bounded_eviction -- --exact --nocapture` | ✅ `tests/phase04_nyquist.rs` | ✅ green |
 | 04-03-01 | 03 | 3 | GRUP-01, GRUP-02, GRUP-03, GRUP-04, GRUP-07 | T-04-12, T-04-13, T-04-14 | Cold normalized fan-out, tagged partial outcomes, grace, and empty-pending behavior | integration + paused-time async | `cargo test --test phase04_nyquist fixed_group_is_cold_deduplicates_members_and_activations_stay_independent -- --exact --nocapture && cargo test --test phase04_nyquist fixed_request_keeps_partial_failure_provenance_and_finishes_after_grace -- --exact --nocapture` | ✅ `tests/phase04_nyquist.rs` | ✅ green |
-| 04-03-02 | 03 | 3 | GRUP-05, GRUP-06, GRUP-07 | T-04-11, T-04-15 | Open-empty transition, normalized membership, and fused timeout | integration + paused-time async | `cargo test --test phase04_nyquist dynamic_open_empty_membership_waits_then_starts_exactly_one_child -- --exact --nocapture && cargo test --test phase04_nyquist dynamic_request_timeout_is_one_group_terminal_outcome -- --exact --nocapture` | ✅ `tests/phase04_nyquist.rs` | ✅ green |
+| 04-03-02 | 03 | 3 | GRUP-05, GRUP-06, GRUP-07 | T-04-11, T-04-15 | Open-empty transition, exact removal, normalized membership, and fused timeout | integration + paused-time async | `cargo test --test phase04_nyquist dynamic_open_empty_membership_waits_then_starts_exactly_one_child -- --exact --nocapture && cargo test --test phase04_nyquist dynamic_membership_removal_cancels_only_the_removed_live_child -- --exact --nocapture && cargo test --test phase04_nyquist dynamic_request_timeout_is_one_group_terminal_outcome -- --exact --nocapture` | ✅ `tests/phase04_nyquist.rs` | ✅ green |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -96,5 +96,5 @@ All phase behaviors have automated verification.
 | GRUP-02 | `group_deduplication_keeps_first_provenance_and_reemits_after_bounded_eviction` | green |
 | GRUP-03 | `fixed_request_keeps_partial_failure_provenance_and_finishes_after_grace` | green |
 | GRUP-04 | `fixed_request_keeps_partial_failure_provenance_and_finishes_after_grace` | green |
-| GRUP-05 | `dynamic_open_empty_membership_waits_then_starts_exactly_one_child` | green |
+| GRUP-05 | `dynamic_open_empty_membership_waits_then_starts_exactly_one_child`; `dynamic_membership_removal_cancels_only_the_removed_live_child` | green |
 | GRUP-07 | `dynamic_open_empty_membership_waits_then_starts_exactly_one_child`; `dynamic_request_timeout_is_one_group_terminal_outcome` | green |
