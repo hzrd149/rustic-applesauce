@@ -184,7 +184,20 @@ The most common names — `Event`, `Filter`, `Driver`, `Source`, and `StreamErro
 
 ## Try it
 
-Run `cargo run -- relay-websocket [url] [--publish]` to fetch a text note over a live WebSocket; the default relay is `wss://nos.lol`. Add `--publish` to republish the fetched, already-signed event to the same relay.
+Two demos ship with the crate:
+
+```sh
+# A live subscription that survives lost connections. Each transport session
+# sends its own REQ; when one drops, the subscription is re-established after
+# the connection layer's backoff. Runs until Ctrl-C.
+cargo run -- relay-websocket [url] [--seconds=N]
+
+# One request fanned out across relays discovered from NIP-66 kind 30166
+# events, completing on the first EOSE plus a five second grace.
+cargo run -- relay-group [monitor-url] [--count=N]
+```
+
+`relay-websocket` defaults to `wss://nos.lol`; `relay-group` defaults to the `wss://relay.nostr.watch` monitor and five relays.
 
 ## Development
 

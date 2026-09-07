@@ -1,58 +1,8 @@
 use futures_util::StreamExt;
-use rustic_applesauce::Event;
-use rustic_applesauce::relay::{PublishAck, RelayIdentity, RelayTagged, RequestEvent};
+use rustic_applesauce::relay::{RelayIdentity, RelayTagged, RequestEvent};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::time::{Duration, Instant};
-
-pub async fn print_request<S, E>(events: S) -> Option<Event>
-where
-  S: futures_util::Stream<Item = Result<RequestEvent, E>>,
-  E: Debug,
-{
-  let mut events = Box::pin(events);
-  let mut first = None;
-  while let Some(item) = events.next().await {
-    match item {
-      Ok(RequestEvent::Event(event)) => {
-        println!(
-          "[req] event kind={} id={} content={:?}",
-          event.kind,
-          short_id(&event.id),
-          event.snippet(72)
-        );
-        first.get_or_insert(event);
-      }
-      Ok(RequestEvent::Eose) => {
-        println!("[req] completed");
-        break;
-      }
-      Ok(RequestEvent::Closed { message }) => println!("[req] CLOSED: {message}"),
-      Err(error) => println!("[req] error: {error:?}"),
-    }
-  }
-  first
-}
-
-pub async fn print_publish<S, E>(events: S)
-where
-  S: futures_util::Stream<Item = Result<PublishAck, E>>,
-  E: Debug,
-{
-  let mut events = Box::pin(events);
-  while let Some(item) = events.next().await {
-    match item {
-      Ok(PublishAck { accepted, message }) => {
-        println!("[publish] OK accepted={accepted} message={message:?}")
-      }
-      Err(error) => println!("[publish] error: {error:?}"),
-    }
-  }
-}
-
-fn short_id(id: &str) -> &str {
-  id.get(..12).unwrap_or(id)
-}
 
 /// Aggregate observations collected while draining one finite group request.
 #[derive(Debug, Default)]
@@ -71,9 +21,9 @@ pub struct GroupRequestSummary {
 
 /// Prints every provenance-tagged value of a group request until it completes.
 ///
-/// Unlike [`print_request`], this never breaks on EOSE. A group request keeps
-/// yielding for its EOSE grace interval after the first member settles, and
-/// terminating early would hide exactly the behavior worth demonstrating.
+/// This never breaks on EOSE. A group request keeps yielding for its EOSE
+/// grace interval after the first member settles, and terminating early would
+/// hide exactly the behavior worth demonstrating.
 pub async fn print_group_request<S, T, E>(events: S, started: Instant) -> GroupRequestSummary
 where
   S: futures_util::Stream<Item = Result<RelayTagged<RequestEvent, T>, E>>,
@@ -127,4 +77,9 @@ pub fn relay_host(relay: &RelayIdentity) -> &str {
     .or_else(|| text.strip_prefix("ws://"))
     .unwrap_or(text);
   text.strip_suffix('/').unwrap_or(text)
+}
+
+/// Truncates an event id to a readable prefix for log lines.
+pub fn short_id(id: &str) -> &str {
+  id.get(..12).unwrap_or(id)
 }

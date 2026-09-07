@@ -67,9 +67,8 @@ The first release, v0.1, focuses narrowly on reusable stream primitives and a fu
 
 ## Configuration
 
-- No `.env` files or environment-variable reads are present. Runtime options are command-line positional values plus `--publish` and `--bind`, parsed manually in `src/main.rs`.
-- `src/demos/relay_websocket.rs` accepts a relay URL argument and defaults to `wss://nos.lol`; `src/demos/relay_group.rs` accepts a NIP-66 monitor URL and defaults to `wss://relay.nostr.watch`, with `--count=N` selecting how many discovered relays to query.
-- Relay servers accept `--bind` and default to `[::]:7777` in `src/main.rs`; this exposes the cleartext WebSocket listener on all IPv6 interfaces unless overridden.
+- No `.env` files or environment-variable reads are present. Runtime options are one command-line positional value plus `--seconds=N` and `--count=N`, parsed manually in `src/main.rs`.
+- `src/demos/relay_websocket.rs` accepts a relay URL argument and defaults to `wss://nos.lol`, running until Ctrl-C unless `--seconds=N` bounds it; `src/demos/relay_group.rs` accepts a NIP-66 monitor URL and defaults to `wss://relay.nostr.watch`, with `--count=N` selecting how many discovered relays to query.
 - Library-level tuning is expressed with Rust config structs such as `ConnectionConfig` in `src/transport/connection.rs`, `WebSocketServerConfig` in `src/transport/server.rs`, `NakConfig` in `src/relay/backends/nak.rs`, and `JsonlConfig` in `src/relay/backends/jsonl.rs`.
 - `Cargo.toml` defines crate metadata, direct dependencies, development dependencies, and the Criterion benchmark target.
 - `Cargo.lock` pins the complete dependency graph for reproducible application builds.
@@ -138,7 +137,7 @@ The first release, v0.1, focuses narrowly on reusable stream primitives and a fu
 
 - Keep reusable library modules under `src/event.rs`, `src/memory/`, `src/models/`, `src/store/`, `src/relay/`, and `src/transport/` free of routine console output; expose state and failures as return values or event streams.
 - Use `println!` for demo progress and protocol events and `eprintln!` for operational failures, following `src/demos/relay_common.rs` and `src/demos/relay_group.rs`.
-- Prefix demo output with a stable bracketed component label such as `[demo]`, `[req]`, `[discovery]`, `[publish]`, `[summary]`, or `[driver]`, following `src/demos/relay_common.rs`.
+- Prefix demo output with a stable bracketed component label such as `[demo]`, `[conn]`, `[sub]`, `[req]`, `[discovery]`, `[summary]`, or `[driver]`, following `src/demos/relay_common.rs`.
 
 ## Comments
 
@@ -269,10 +268,10 @@ The first release, v0.1, focuses narrowly on reusable stream primitives and a fu
 - Responsibilities: Declare modules and expose the supported facade, including compatibility aliases such as `connection`, `layered`, and `nip01`.
 - Location: `src/main.rs`
 - Triggers: `cargo run -- <demo> [options]`.
-- Responsibilities: Parse demo, endpoint, `--publish`, and `--bind`, dispatch one async runner, and print usage for unknown commands.
+- Responsibilities: Parse demo, endpoint, `--seconds=N`, and `--count=N`, dispatch one async runner, and print usage for unknown commands.
 - Location: `src/demos/relay_websocket.rs`
 - Triggers: The `relay-websocket` CLI subcommand.
-- Responsibilities: Assemble a socket/codec/relay stack, spawn its driver, consume request/publish streams, and shut down cleanly.
+- Responsibilities: Assemble a socket/codec/relay stack, spawn its driver, hold one live subscription across transport sessions by re-activating the inert factory through `OperationSpec::retry`, report lifecycle and construction-cooldown transitions, and shut down cleanly.
 - Location: `src/demos/relay_group.rs`
 - Triggers: The `relay-group` CLI subcommand.
 - Responsibilities: Spawn one `PoolDriver`, read kind 30166 discovery events from a NIP-66 monitor, select relays at random, run a single `RelayGroup::request` under the default first-EOSE-plus-grace completion policy, and report per-relay provenance before shutdown.
