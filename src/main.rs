@@ -13,15 +13,24 @@ async fn main() {
   let options: Vec<String> = args.collect();
   let endpoint = options.iter().find(|arg| !arg.starts_with("--")).cloned();
   let publish = options.iter().any(|arg| arg == "--publish");
+  let count = options
+    .iter()
+    .find_map(|arg| arg.strip_prefix("--count="))
+    .and_then(|value| value.parse().ok())
+    .unwrap_or(5);
 
   match demo.as_str() {
     "relay-websocket" => demos::relay_websocket::run(endpoint, publish).await,
+    "relay-group" => demos::relay_group::run(endpoint, count).await,
     _ => {
       println!("Nostr client stream demo");
       println!();
-      println!("usage: cargo run -- relay-websocket [url] [--publish]");
+      println!("usage: cargo run -- <demo> [url] [options]");
       println!();
       println!("  relay-websocket [url] [--publish]  WebSocket request (default: wss://nos.lol)");
+      println!(
+        "  relay-group [monitor] [--count=N]  one request across N random NIP-66 relays (default: wss://relay.nostr.watch, 5)"
+      );
     }
   }
 

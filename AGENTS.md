@@ -68,9 +68,8 @@ The first release, v0.1, focuses narrowly on reusable stream primitives and a fu
 ## Configuration
 
 - No `.env` files or environment-variable reads are present. Runtime options are command-line positional values plus `--publish` and `--bind`, parsed manually in `src/main.rs`.
-- WebSocket clients accept a relay URL argument and default to `wss://nos.lol` in `src/demos/relay_websocket.rs`, `src/demos/relay_nak.rs`, `src/demos/timeline_nak.rs`, and `src/demos/serve_nak.rs`.
+- `src/demos/relay_websocket.rs` accepts a relay URL argument and defaults to `wss://nos.lol`; `src/demos/relay_group.rs` accepts a NIP-66 monitor URL and defaults to `wss://relay.nostr.watch`, with `--count=N` selecting how many discovered relays to query.
 - Relay servers accept `--bind` and default to `[::]:7777` in `src/main.rs`; this exposes the cleartext WebSocket listener on all IPv6 interfaces unless overridden.
-- JSONL demos accept a filesystem path; temporary process-specific files are used when no path is supplied in `src/demos/relay_jsonl.rs` and `src/demos/serve_jsonl.rs`.
 - Library-level tuning is expressed with Rust config structs such as `ConnectionConfig` in `src/transport/connection.rs`, `WebSocketServerConfig` in `src/transport/server.rs`, `NakConfig` in `src/relay/backends/nak.rs`, and `JsonlConfig` in `src/relay/backends/jsonl.rs`.
 - `Cargo.toml` defines crate metadata, direct dependencies, development dependencies, and the Criterion benchmark target.
 - `Cargo.lock` pins the complete dependency graph for reproducible application builds.
@@ -123,7 +122,7 @@ The first release, v0.1, focuses narrowly on reusable stream primitives and a fu
 - Keep imports at module scope, and add test-only imports inside `#[cfg(test)] mod tests` so production builds do not acquire test dependencies, as in `src/event.rs` and `src/transport/connection.rs`.
 - Use the crate root's compatibility re-exports (`crate::connection`, `crate::layered`, `crate::nip01`) only where the compatibility API is deliberate; these aliases are declared in `src/lib.rs`.
 - Prefer canonical internal subsystem paths for new code (`crate::transport::connection`, `crate::transport::socket`, `crate::relay::protocol`, and `crate::streams`) to avoid confusing compatibility aliases with ownership. Ensure `src/lib.rs` declares any root module before importing it.
-- The crate has no Cargo path alias mechanism; external consumers import the package as `nostr_streams`, as shown in `benches/event_memory.rs` and `src/demos/*.rs`.
+- The crate has no Cargo path alias mechanism; external consumers import the package as `rustic_applesauce`. Demos are compiled into the binary rather than the library, so they too must use `use rustic_applesauce::...` and never `crate::...`, as shown in `src/demos/*.rs`.
 
 ## Error Handling
 
@@ -138,8 +137,8 @@ The first release, v0.1, focuses narrowly on reusable stream primitives and a fu
 ## Logging
 
 - Keep reusable library modules under `src/event.rs`, `src/memory/`, `src/models/`, `src/store/`, `src/relay/`, and `src/transport/` free of routine console output; expose state and failures as return values or event streams.
-- Use `println!` for demo progress and protocol events and `eprintln!` for operational failures in `src/demos/relay_common.rs`, `src/demos/timeline_nak.rs`, `src/demos/serve_jsonl.rs`, and `src/demos/serve_nak.rs`.
-- Prefix demo output with a stable component label such as `[relay]`, `[driver]`, `[store]`, or `[connection_id]`, following `src/demos/relay_common.rs` and `src/demos/serve_nak.rs`.
+- Use `println!` for demo progress and protocol events and `eprintln!` for operational failures, following `src/demos/relay_common.rs` and `src/demos/relay_group.rs`.
+- Prefix demo output with a stable bracketed component label such as `[demo]`, `[req]`, `[discovery]`, `[publish]`, `[summary]`, or `[driver]`, following `src/demos/relay_common.rs`.
 
 ## Comments
 
@@ -225,9 +224,10 @@ The first release, v0.1, focuses narrowly on reusable stream primitives and a fu
 - Used by: `src/demos/watch_demo.rs`, `src/demos/timeline_nak.rs`, and library consumers.
 - Purpose: Compose concrete stacks, drive futures, handle shutdown, and demonstrate behavior.
 - Location: `src/main.rs`, `src/demos/`
-- Contains: CLI routing and client, server, store, completion, broadcast, and backpressure examples.
-- Depends on: The public `nostr_streams` API exposed by `src/lib.rs`.
+- Contains: CLI routing plus `relay_common.rs` (shared stream printers), `relay_websocket.rs` (single-relay request/publish), and `relay_group.rs` (NIP-66 relay discovery followed by one multi-relay group request).
+- Depends on: The public `rustic_applesauce` API exposed by `src/lib.rs`.
 - Used by: `cargo run -- <demo>`.
+- Adding a demo takes three edits and no `Cargo.toml` change, because `autobins = false` and exactly one binary target is retained: write `src/demos/<name>.rs` exposing `pub async fn run(...)`, declare `pub mod <name>;` in `src/demos/mod.rs`, then add a `match` arm and a usage line in `src/main.rs`.
 
 ## Data Flow
 
@@ -270,12 +270,12 @@ The first release, v0.1, focuses narrowly on reusable stream primitives and a fu
 - Location: `src/main.rs`
 - Triggers: `cargo run -- <demo> [options]`.
 - Responsibilities: Parse demo, endpoint, `--publish`, and `--bind`, dispatch one async runner, and print usage for unknown commands.
-- Location: `src/demos/relay_websocket.rs`, `src/demos/relay_unix.rs`, `src/demos/relay_nak.rs`, `src/demos/relay_jsonl.rs`
-- Triggers: Corresponding `relay-*` CLI subcommands.
-- Responsibilities: Assemble a backend/socket/codec/relay stack, spawn its driver, consume request/publish streams, and shut down cleanly.
-- Location: `src/demos/serve_jsonl.rs`, `src/demos/serve_nak.rs`
-- Triggers: `serve-jsonl` and `serve-nak` CLI subcommands.
-- Responsibilities: Bind the listener, adapt a backend into a handler, spawn per-connection sessions/drivers, and coordinate shutdown.
+- Location: `src/demos/relay_websocket.rs`
+- Triggers: The `relay-websocket` CLI subcommand.
+- Responsibilities: Assemble a socket/codec/relay stack, spawn its driver, consume request/publish streams, and shut down cleanly.
+- Location: `src/demos/relay_group.rs`
+- Triggers: The `relay-group` CLI subcommand.
+- Responsibilities: Spawn one `PoolDriver`, read kind 30166 discovery events from a NIP-66 monitor, select relays at random, run a single `RelayGroup::request` under the default first-EOSE-plus-grace completion policy, and report per-relay provenance before shutdown.
 - Location: `benches/event_memory.rs`
 - Triggers: `cargo bench --bench event_memory`.
 - Responsibilities: Measure event-memory operations through Criterion.

@@ -1,7 +1,9 @@
 use futures_util::StreamExt;
 use rustic_applesauce::Event;
-use rustic_applesauce::relay::{PublishAck, RequestEvent};
+use rustic_applesauce::relay::{PublishAck, RelayIdentity, RelayTagged, RequestEvent};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
+use std::time::{Duration, Instant};
 
 pub async fn print_request<S, E>(events: S) -> Option<Event>
 where
@@ -50,4 +52,79 @@ where
 
 fn short_id(id: &str) -> &str {
   id.get(..12).unwrap_or(id)
+}
+
+/// Aggregate observations collected while draining one finite group request.
+#[derive(Debug, Default)]
+pub struct GroupRequestSummary {
+  /// Elapsed time at the first EOSE from any member, if one arrived.
+  pub first_eose: Option<Duration>,
+  /// Elapsed time at which the group operation completed on its own.
+  pub completed: Duration,
+  /// Deduplicated events credited to the relay that delivered each one first.
+  pub per_relay: BTreeMap<RelayIdentity, usize>,
+  /// Members that reported EOSE before the group request completed.
+  pub eosed: BTreeSet<RelayIdentity>,
+  /// Total events observed after cross-relay deduplication.
+  pub events: usize,
+}
+
+/// Prints every provenance-tagged value of a group request until it completes.
+///
+/// Unlike [`print_request`], this never breaks on EOSE. A group request keeps
+/// yielding for its EOSE grace interval after the first member settles, and
+/// terminating early would hide exactly the behavior worth demonstrating.
+pub async fn print_group_request<S, T, E>(events: S, started: Instant) -> GroupRequestSummary
+where
+  S: futures_util::Stream<Item = Result<RelayTagged<RequestEvent, T>, E>>,
+  T: Debug,
+  E: Debug,
+{
+  let mut events = Box::pin(events);
+  let mut summary = GroupRequestSummary::default();
+  while let Some(item) = events.next().await {
+    let at = stamp(started.elapsed());
+    match item {
+      Ok(RelayTagged { relay, outcome }) => {
+        let host = relay_host(&relay);
+        match outcome {
+          Ok(RequestEvent::Event(event)) => {
+            summary.events += 1;
+            *summary.per_relay.entry(relay.clone()).or_default() += 1;
+            println!(
+              "[req {at}] {host} event kind={} id={} content={:?}",
+              event.kind,
+              short_id(&event.id),
+              event.snippet(48)
+            );
+          }
+          Ok(RequestEvent::Eose) => {
+            summary.first_eose.get_or_insert(started.elapsed());
+            summary.eosed.insert(relay.clone());
+            println!("[req {at}] {host} EOSE");
+          }
+          Ok(RequestEvent::Closed { message }) => println!("[req {at}] {host} CLOSED: {message}"),
+          Err(error) => println!("[req {at}] {host} error: {error:?}"),
+        }
+      }
+      Err(error) => println!("[req {at}] group error: {error:?}"),
+    }
+  }
+  summary.completed = started.elapsed();
+  summary
+}
+
+/// Formats an elapsed duration as a stable relative timestamp.
+pub fn stamp(elapsed: Duration) -> String {
+  format!("+{:.2}s", elapsed.as_secs_f64())
+}
+
+/// Returns the host portion of a relay identity for compact log lines.
+pub fn relay_host(relay: &RelayIdentity) -> &str {
+  let text = relay.as_str();
+  let text = text
+    .strip_prefix("wss://")
+    .or_else(|| text.strip_prefix("ws://"))
+    .unwrap_or(text);
+  text.strip_suffix('/').unwrap_or(text)
 }
