@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 Phase: 2 — Demand-Driven WebSocket Lifecycle
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-09-06 — Phase 04 complete, transitioned to Phase 2
+Last activity: 2026-09-07 — Completed quick task 260907-g90: README rewrite as quick overview with pseudo-Rust streaming examples
 
 Progress: [████████░░] 80%
 
@@ -177,3 +177,4 @@ Resume file: None
 | ID | Description | Completed |
 |----|-------------|-----------|
 | 260906-nbr | Reconcile Phase 04 SUMMARY commit metadata against actual per-plan Git history so verify-work can proceed | 2026-09-06 |
+| 260907-g90 | Rewrite README.md as a quick, simple overview of the library and its features, with streaming examples in pseudo-Rust | 2026-09-07 |
