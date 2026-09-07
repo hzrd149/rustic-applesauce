@@ -1,10 +1,192 @@
 # Rustic Applesauce
 
-Rustic Applesauce is an idiomatic Rust foundation for composing Nostr relay work as lazy asynchronous streams. Version 0.1 is deliberately client-only: it contains generic stream contracts, WebSocket transport, and typed NIP-01 client operations. Event stores, models, relay servers, alternate transports, and process or filesystem backends are deferred.
+Rustic Applesauce is an idiomatic Rust library for composing Nostr relay work as lazy asynchronous streams on Tokio. Version 0.1 is client-only: it ships the streams core, a demand-driven WebSocket transport, typed single-relay NIP-01 operations, relay groups, and a relay pool. The package is `rustic-applesauce` and the import name is `rustic_applesauce`.
 
-The public crate is imported as `rustic_applesauce`. Its most common stream contracts—`Source`, `Driver`, and `StreamError`—are available at the crate root; the complete foundation is under `rustic_applesauce::streams`.
+Everything in the crate follows four rules:
 
-## Quick start
+- Handles are inert — constructing anything starts no work; a separately owned `Driver` future does the work and the application spawns it.
+- Work is lazy — an `OperationSpec` is a cloneable description; `.activate()` creates a single-use `Operation` whose demand begins on first poll, and dropping it is cancellation.
+- Connections are demand-driven — relays connect because someone is polling an operation, and idle connections shut down after a keep-alive window.
+- Delivery is bounded — slow consumers get a typed `StreamError::Lagged` report instead of silently stalling or buffering without limit.
+
+All snippets below are illustrative pseudo-Rust — names are real, but details are simplified to show the streaming model; see the rustdoc for exact signatures.
+
+## Feature tour
+
+### Streams core
+
+The foundation lives in `rustic_applesauce::streams`; every higher layer is written against it.
+
+- `OperationSpec` describes repeatable work: clone it per consumer, `activate()` a fresh single-use `Operation` for each run, and demand begins only on the first poll.
+- `Source` and `Sender` split a feed into independent read and write halves; `Duplex` is both halves plus shutdown.
+- Hot sharing is built in: `share` gives every subscriber the values sent from now on, and `share_replay` adds a bounded replay of recent values.
+- Operators compose specs — `switch_map`, `combine_latest`, `with_latest_from`, `dedup_lru_by`, `distinct_until_changed`, `retry`, `factory_timeout`, `tap`, `start_with`, and `Tagged`/`TaggedMerge` for merging streams without losing track of origin.
+- Views are bounded by default; `strict_on_lag` turns a lag report into a terminal error for consumers that cannot tolerate loss.
+- `Driver` and `Shutdown` make lifecycle explicit: spawn the driver, signal shutdown synchronously, await the driver to confirm cleanup.
+
+Each layer keeps its own typed outcomes — connection lifecycle, protocol errors, timeouts, cancellation, and delivery loss (`StreamError::Lagged`) stay distinct instead of collapsing into one universal error enum.
+
+```rust
+// Illustrative pseudo-Rust — names are real, details simplified.
+use futures_util::StreamExt;
+use rustic_applesauce::streams::{OperationSpec, StreamError};
+
+// A spec is an inert, cloneable description of repeatable work.
+let spec: OperationSpec<Item, StreamError, ()> = numbers();
+let rerun = spec.clone(); // same work, runnable again
+let mut operation = spec.activate(); // demand starts on first poll
+while let Some(value) = operation.next().await {
+  match value {
+    Ok(item) => handle(item),
+    // A bounded view reports exactly what it missed, then keeps going.
+    Err(StreamError::Lagged { missed }) => resync(missed),
+    Err(error) => break, // other failures end only this operation
+  }
+}
+let mut replay = rerun.activate(); // a fresh, independent run
+```
+
+### WebSocket transport
+
+`rustic_applesauce::transport` owns the connection lifecycle so nothing above it deals with sockets directly.
+
+- `managed_socket(url, ConnectionConfig)` returns an inert socket handle plus its `Driver`; spawn the driver and poll operations through the socket.
+- Lost connections reconnect automatically with exponential backoff tuned by `BackoffConfig`.
+- State is observable, not hidden: lifecycle transitions and failures arrive as `ManagedSocketEvent` values on a stream.
+- Polling takes a `ConnectionLease` that ties the connection's lifetime to live operation demand — when nobody is polling, the connection idles closed after a keep-alive window.
+
+```rust
+// Illustrative pseudo-Rust — names are real, details simplified.
+use futures_util::StreamExt;
+use rustic_applesauce::transport::{managed_socket, ConnectionConfig, ManagedSocketEvent};
+
+// Inert construction: the handle exists, the connection does not yet.
+let (socket, driver) = managed_socket("wss://relay.example.com", ConnectionConfig::default())?;
+let driver = tokio::spawn(driver);
+
+// Subscribing holds a demand lease — this poll is why the socket connects.
+let mut events = socket.subscribe();
+while let Some(event) = events.next().await {
+  match event {
+    ManagedSocketEvent::Connection(change) => log(change), // states, failures
+    ManagedSocketEvent::Delivery(loss) => resync(loss), // bounded, reported
+  }
+}
+socket.shutdown(); // synchronous, permanent
+driver.await??; // awaiting the driver confirms cleanup
+```
+
+### One relay: typed NIP-01 operations
+
+`rustic_applesauce::relay` wraps a managed socket with `Nip01Codec` and `Relay` to turn frames into typed client operations.
+
+- `subscribe` is live: it stays open after EOSE and keeps streaming new events.
+- `request` and `request_with_timeout` are finite: they complete at EOSE with a best-effort CLOSE.
+- `publish` and `publish_with_timeout` perform exactly one attempt and end with a typed `PublishAck`; `publish_attempt` exposes the atomic attempt for explicit retry, which can duplicate an event after an indeterminate loss.
+- `diagnostics()` surfaces relay NOTICE messages and decode failures as their own stream, separate from operation results.
+- `shutdown()` stops the relay; awaiting the driver confirms cleanup.
+
+Relay-returned strings — NOTICE text and CLOSED reasons — are untrusted input; escape them before displaying them anywhere.
+
+```rust
+// Illustrative pseudo-Rust — names are real, details simplified.
+use futures_util::StreamExt;
+use rustic_applesauce::relay::{Nip01Codec, Relay, RequestEvent};
+use rustic_applesauce::transport::{managed_socket, ConnectionConfig};
+
+let (socket, driver) = managed_socket("wss://relay.example.com", ConnectionConfig::default())?;
+let driver = tokio::spawn(driver);
+let relay = Relay::new(Nip01Codec::new(socket)); // still inert
+
+let mut request = relay.request(text_note_filters()).activate();
+while let Some(value) = request.next().await {
+  match value {
+    Ok(RequestEvent::Event(event)) => show(event),
+    Ok(RequestEvent::Eose) => break, // terminal: finite request completes
+    Ok(RequestEvent::Closed { message }) => break, // relay text: untrusted
+    Err(error) => break, // typed timeout, cancellation, or loss
+  }
+}
+relay.shutdown(); driver.await??; // confirms cleanup
+```
+
+### Relay groups
+
+`rustic_applesauce::relay::group` fans operations across several relays while keeping every result attributable.
+
+- A `RelayGroup` (aliased as `WebSocketRelayGroup`) runs a request across a fixed member set over a shared pool.
+- `DynamicRelayGroup` takes a membership source — an `OperationSpec<Vec<RelayIdentity>, ...>` — shared replay-latest, so membership changes without rebuilding consumer trees.
+- Every merged value arrives as `RelayTagged`: the producing relay's `RelayIdentity` travels with the value, so provenance survives the merge.
+- Cross-relay duplicates are dropped by a bounded LRU.
+- A finite group request completes on a `GroupRequestCondition` — `complete_after_first_eose()`, `all_current_relays_settled()`, or combinations built with `any_condition` and `all_conditions` — configured through `GroupRequestOptions`.
+
+```rust
+// Illustrative pseudo-Rust — names are real, details simplified.
+use futures_util::StreamExt;
+use rustic_applesauce::relay::{
+  complete_after_first_eose, GroupRequestOptions, RelayGroup, RelayTagged, RequestEvent,
+};
+
+let group = RelayGroup::new(shared_pool(), member_identities())?; // pool + members
+
+let options = GroupRequestOptions::from_config(&group.config())
+  .with_condition(complete_after_first_eose());
+let mut request = group.request_with_options(text_note_filters(), options).activate();
+while let Some(value) = request.next().await {
+  match value {
+    Ok(RelayTagged { relay, outcome: Ok(RequestEvent::Event(event)) }) => show(relay, event),
+    Ok(RelayTagged { outcome: Ok(RequestEvent::Eose), .. }) => break, // first EOSE wins
+    Ok(RelayTagged { relay, outcome: Err(error) }) => warn(relay, error), // per-relay
+    Err(error) => break, // group-level, e.g. the whole-request timeout
+  }
+}
+```
+
+### The relay pool
+
+`rustic_applesauce::relay::pool` gives the whole application one shared connection per relay.
+
+- `RelayPool::new(factory, PoolConfig)` returns an inert pool plus a single aggregate `PoolDriver` — spawn it once.
+- `pool.relay(url)` hands out a cloneable `PooledRelay` for a canonical `RelayIdentity`; every clone shares one connection, no matter how many handles exist.
+- `pool.remove(url)` evicts a relay and its connection.
+- Pool-wide `subscribe`, `request`, and `publish` convenience operations fan out across the pool's current relays.
+- `WebSocketPool` is the ready-made pool: a `RelayPool` built on `WebSocketRelayFactory`.
+
+```rust
+// Illustrative pseudo-Rust — names are real, details simplified.
+use futures_util::StreamExt;
+use rustic_applesauce::relay::{PoolConfig, RelayPool, RequestEvent, WebSocketRelayFactory};
+
+// One pool, one aggregate driver for every connection it owns.
+let (pool, driver) = RelayPool::new(WebSocketRelayFactory::default(), PoolConfig::default())?;
+let driver = tokio::spawn(driver);
+let relay = pool.relay("wss://relay.example.com")?; // cloneable, shared
+
+let mut request = relay.request(text_note_filters()).activate();
+while let Some(value) = request.next().await {
+  match value {
+    Ok(RequestEvent::Event(event)) => show(event),
+    Ok(RequestEvent::Eose) => break, // terminal: pooled request completes
+    _ => break, // other typed outcomes stay distinct
+  }
+}
+pool.shutdown(); // evicts connections; pooled handles observe it
+```
+
+## Crate map
+
+- `rustic_applesauce::streams` — lazy operations, bounded views, hot sharing, and the operator set.
+- `rustic_applesauce::transport` — the managed WebSocket client lifecycle: connect, reconnect, backoff, demand leases.
+- `rustic_applesauce::relay` — typed NIP-01 client operations, with `relay::pool` and `relay::group` for multi-relay composition.
+- `rustic_applesauce::event` — the `Event`, `Filter`, and `ReplaceKey` value types and their matching and ordering semantics.
+
+The most common names — `Event`, `Filter`, `Driver`, `Source`, and `StreamError` — are re-exported at the crate root.
+
+## Try it
+
+Run `cargo run -- relay-websocket [url] [--publish]` to fetch a text note over a live WebSocket; the default relay is `wss://nos.lol`. Add `--publish` to republish the fetched, already-signed event to the same relay.
+
+## Development
 
 ```sh
 cargo test --all-targets
@@ -13,253 +195,4 @@ cargo clippy --all-targets -- -D warnings
 cargo doc --open
 ```
 
-## Operations are lazy and single-use
-
-Cloneable handles or `OperationSpec` values describe repeatable work without starting it. Calling `activate()` creates a new `Operation`, which intentionally does not implement `Clone`. Each activated operation is one stream cursor and one action.
-
-Demand is acquired only on the operation's first poll—not when its specification is constructed, cloned, or activated. Successful activation owns one opaque lease until the inner stream completes or the operation is dropped. Dropping an operation is cancellation at this primitive boundary: it releases the lease exactly once and emits no cancellation item because the consumer no longer exists. Activation failure is emitted once as a typed terminal item. Completed operations are fused, so later polls remain `None` and never reacquire demand.
-
-```rust
-use futures_util::{stream, StreamExt};
-use rustic_applesauce::streams::{BoxStream, OperationSpec};
-
-# async fn example() {
-let specification: OperationSpec<&'static str, &'static str, ()> = OperationSpec::new(|| {
-  let values: BoxStream<Result<&'static str, &'static str>> =
-    Box::pin(stream::iter([Ok("first"), Ok("second")]));
-  Ok(((), values))
-});
-
-// Specifications are inert and cloneable. Each activation is a fresh action.
-let repeated = specification.clone();
-let mut operation = specification.activate();
-assert_eq!(operation.next().await, Some(Ok("first")));
-drop(operation); // releases this action's lease
-
-let values: Vec<_> = repeated.activate().collect().await;
-assert_eq!(values, [Ok("first"), Ok("second")]);
-# }
-```
-
-## Bounded delivery is explicit
-
-`Source` gives each consumer an independent bounded view. A slow consumer cannot hold up shared work indefinitely. The default delivery contract reports `StreamError::Lagged { missed }` and then continues from retained data. Code that cannot safely resume can wrap a view with `strict_on_lag`; that adapter emits the lag error once and then terminates permanently. Latest-value observation is a separate semantic and may coalesce intermediate states.
-
-Public capacities are validated before channel construction. Zero capacity is returned as a typed `CapacityError`; it does not reach a channel constructor and does not panic. Producers likewise distinguish queue saturation from a stopped driver instead of erasing both into one failure.
-
-```rust
-use futures_util::{stream, StreamExt};
-use rustic_applesauce::streams::{StreamError, strict_on_lag};
-
-# async fn example() {
-let delivery = stream::iter([
-  Ok(1),
-  Err(StreamError::Lagged { missed: 2 }),
-  Ok(4),
-]);
-let observed: Vec<_> = strict_on_lag(delivery).collect().await;
-assert_eq!(observed, [Ok(1), Err(StreamError::Lagged { missed: 2 })]);
-# }
-```
-
-## Outcomes stay scoped and typed
-
-There is no universal error enum. Delivery loss belongs to `StreamError`, while transport and protocol layers preserve their own concrete outcomes. Across the retained client stack, the six STRM-03 categories remain distinct:
-
-| Scope | Typed outcome |
-|---|---|
-| Lifecycle | connection state and driver-stopped outcomes |
-| Protocol | decoded NIP-01 messages and protocol errors |
-| Timeout | operation-specific timeout outcomes |
-| Cancellation | operation- or connection-scoped cancellation outcomes |
-| Lag | `StreamError::Lagged { missed }` |
-| Saturation | bounded-command saturation outcomes |
-
-A child operation's terminal failure is terminal only at that operation's scope. A parent composition may preserve it as a nonterminal typed parent value while other children continue. No category is represented by silent `None`, and none is interchangeable with another category.
-
-## Drivers and shutdown
-
-Handles are inert. A separately owned `Driver` future performs background work, and the application chooses where it is polled. `shutdown()` is a synchronous, cloneable, idempotent signal outside bounded work queues. Once signalled it is permanent: new work is rejected, active and queued work is resolved with typed outcomes where a consumer remains, leases and owned resources are released, and connect, backoff, idle, and active wait states are awakened promptly. Await the driver to confirm cleanup.
-
-```rust,no_run
-use futures_util::StreamExt;
-use rustic_applesauce::Filter;
-use rustic_applesauce::relay::{Nip01Codec, Relay, RequestEvent};
-use rustic_applesauce::transport::{ConnectionConfig, managed_socket};
-
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let (socket, driver) = managed_socket(
-  "wss://relay.example.com",
-  ConnectionConfig::default(),
-)?;
-let driver = tokio::spawn(driver);
-let relay = Relay::new(Nip01Codec::new(socket));
-
-// Construction is inert. Polling the request creates transport demand and
-// yields protocol values alongside typed parent lifecycle and delivery events.
-let mut request = relay.request(vec![Filter {
-  kinds: Some(vec![1]),
-  limit: Some(1),
-  ..Filter::default()
-}]).activate();
-while let Some(event) = request.next().await {
-  if matches!(event, Ok(RequestEvent::Eose)) {
-    break;
-  }
-}
-
-relay.shutdown();
-driver.await??; // confirms that driver-owned cleanup completed
-# Ok(())
-# }
-```
-
-## Typed single-relay operations
-
-Subscription, finite request, and publish methods return inert factories. Demand,
-the correlation view, identifier, and deadline begin only when an activated
-operation is first polled. Every activation is atomic to the transport session
-that admitted its `REQ` or `EVENT`; reconnecting does not silently reconstruct it.
-
-A live subscription emits `SubscriptionEvent::Eose` and keeps listening. A finite
-request attempts its best-effort `CLOSE` and releases activation-local demand
-before emitting `RequestEvent::Eose`, then completes. It is therefore safe to
-break on EOSE while retaining the stream binding. Relay `CLOSED` is a final normal
-value carrying the relay's untrusted reason string. Dropping either operation
-cancels its local demand and makes one best-effort `CLOSE` only after admission.
-Empty filter lists fail as typed invalid input before a reply view, request ID, or
-transport demand is allocated. Timeouts cover the whole activation and are not
-reset by incoming events.
-
-```rust,no_run
-use futures_util::StreamExt;
-use rustic_applesauce::Filter;
-use rustic_applesauce::relay::{
-  Nip01Codec, Relay, RelayDiagnostic, RequestEvent, SubscriptionEvent,
-};
-use rustic_applesauce::streams::Source;
-use rustic_applesauce::transport::{ConnectionConfig, managed_socket};
-use std::time::Duration;
-
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let (socket, driver) = managed_socket(
-  "wss://relay.example.com",
-  ConnectionConfig::default(),
-)?;
-let driver = tokio::spawn(driver);
-let relay = Relay::new(Nip01Codec::new(socket));
-
-let live = relay.subscribe(vec![Filter::default()]);
-let finite = relay.request_with_timeout(
-  vec![Filter::default()],
-  Duration::from_secs(5),
-);
-let mut diagnostics = relay.diagnostics().events();
-let mut subscription = live.activate();
-let mut request = finite.activate();
-
-if let Some(Ok(SubscriptionEvent::Eose)) = subscription.next().await {
-  // The live subscription remains open after its stored-event prefix.
-}
-while let Some(value) = request.next().await {
-  if matches!(value, Ok(RequestEvent::Eose | RequestEvent::Closed { .. })) {
-    break;
-  }
-}
-if let Some(RelayDiagnostic::Notice { message }) = diagnostics.next().await {
-  // Escape relay-controlled text before presenting it in a UI or log.
-  let _untrusted = message;
-}
-drop(subscription); // cancellation releases demand and attempts CLOSE once
-relay.shutdown();
-driver.await??;
-# Ok(())
-# }
-```
-
-Operation failures keep admission, missing capabilities, bounded-view lag,
-transport termination, cancellation, unexpected reply-view exhaustion, and
-timeout distinct. An exhausted reply view after REQ admission is a terminal
-`RelayOperationError`; after EVENT admission it is
-`PublishError::Indeterminate`, because remote persistence is unknown. Relay-wide
-`NOTICE` and decode diagnostics are observed through `Relay::diagnostics`, not
-duplicated into correlated operations. A finite request can explicitly use the generic
-`OperationSpec::retry`; values emitted by failed attempts remain visible, so
-callers must tolerate duplicates.
-
-Publishing a prebuilt, already-signed event emits one `PublishAck` and then
-completes. The default acknowledgement deadline is 15 seconds and
-`publish_with_timeout` overrides it. The convenience `publish` factory performs
-exactly one send attempt. A disconnect after admission is
-`PublishError::Indeterminate`: the relay may already have stored the event.
-
-```rust,no_run
-use futures_util::StreamExt;
-use rustic_applesauce::Event;
-use rustic_applesauce::relay::{Nip01Codec, PublishError, Relay};
-use rustic_applesauce::transport::{ConnectionConfig, managed_socket};
-use std::time::Duration;
-
-# async fn example(event: Event) -> Result<(), Box<dyn std::error::Error>> {
-let (socket, driver) = managed_socket(
-  "wss://relay.example.com",
-  ConnectionConfig::default(),
-)?;
-let driver = tokio::spawn(driver);
-let relay = Relay::new(Nip01Codec::new(socket));
-
-// Safe default: one attempt, with an explicit per-operation deadline.
-let acknowledgement = relay
-  .publish_with_timeout(event.clone(), Duration::from_secs(10))
-  .activate()
-  .next()
-  .await;
-
-// Advanced opt-in: this may publish twice. Replaying after an indeterminate
-// post-admission loss can duplicate an event the relay already stored.
-let mut risky_retry = relay
-  .publish_attempt(event)
-  .retry(1, |error| matches!(error, PublishError::Indeterminate { .. }))
-  .activate();
-let _ = risky_retry.next().await;
-
-let _ = acknowledgement;
-relay.shutdown();
-driver.await??;
-# Ok(())
-# }
-```
-
-## Phase 1 source and probe audit
-
-The following ledger records each required probe as a separate disposition. The named tests live beside their implementations, use typed boundary errors, and run as part of the full quality suite.
-
-The audit gate is executable as one command:
-
-```sh
-cargo fmt --all -- --check && \
-  cargo test --all-targets && \
-  cargo test --doc && \
-  cargo clippy --all-targets -- -D warnings
-```
-
-| # | Probe | Explicit disposition |
-|---:|---|---|
-| 1 | STRM-01 concurrency | Plan 01 flagged the assumption and added an independent cloned-spec activation test. |
-| 2 | STRM-02 unclassified cancellation | Plan 01 flagged the assumption; drop releases the lease without an item, per D-14. |
-| 3 | STRM-03 scoped outcomes | Active `relay::protocol` tests cover concrete composition, malformed frames, correlation, cancellation, and typed parent loss. |
-| 4 | STRM-04 concurrency | Plan 02 flagged the assumption and added a slow/fast consumer test. |
-| 5 | REL-02 adjacency | Plan 02 flagged the assumption; zero is rejected and one is accepted. |
-| 6 | REL-02 empty input | Plan 02 flagged the assumption; an open empty source remains pending. |
-| 7 | REL-02 equal order | Plan 02 flagged the assumption; duplicates preserve send order. |
-| 8 | STRM-05 unclassified states | Plan 03 flagged the assumption and added a four-state shutdown harness. |
-| 9 | Compiled client inventory | Cargo metadata registers one library and exactly one retained binary; all-target checks therefore compile the WebSocket demo while deferred targets remain absent. |
-
-## Current crate surface
-
-- `rustic_applesauce::streams`: lazy operation specifications and operations, bounded read-side contracts, typed delivery/configuration errors, and explicit driver/shutdown ownership.
-- `rustic_applesauce::transport`: protocol-neutral managed WebSocket client lifecycle and connection primitives.
-- `rustic_applesauce::relay`: typed NIP-01 client messages and operations.
-- `rustic_applesauce::event`: Nostr event and filter value types.
-
-The first release does not promise public multicast implementations, generic sending/duplex traits, RxJS-style operators, event storage, reactive models, relay serving, Unix sockets, JSONL storage, or command-backed transports.
+Event stores, reactive models, relay serving, and non-WebSocket transports are planned for later releases; version 0.1 is the client-side streaming foundation.
