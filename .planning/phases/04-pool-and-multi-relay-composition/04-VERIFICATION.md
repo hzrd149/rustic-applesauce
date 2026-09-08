@@ -1,6 +1,6 @@
 ---
 phase: 04-pool-and-multi-relay-composition
-verified: 2026-09-06T21:00:34Z
+verified: 2026-09-08T15:53:01Z
 status: passed
 score: 5/5 must-haves verified
 covered_files:
@@ -28,7 +28,7 @@ covered_files:
   - src/streams/operators.rs
   - src/streams/share.rs
   - tests/phase04_nyquist.rs
-covered_digest: "v1:sha256:0954b13c79efc2f121f115f6ca2b2ab8eb2e66be9ca34c9ff0cdd84cfecdbc10"
+covered_digest: "v1:sha256:60d95f618f85afb8ff5e097cd18615deecc381ac6e19f3cc150139d9666a2737"
 behavior_unverified: 0
 overrides_applied: 0
 decision_coverage:
@@ -50,7 +50,7 @@ re_verification:
 
 **Phase Goal:** Consumers can reuse normalized relay connections and run observable, deduplicated operations across fixed or changing relay groups.
 
-**Verified:** 2026-09-06T21:00:34Z
+**Verified:** 2026-09-08T15:53:01Z
 
 **Status:** passed
 
@@ -191,6 +191,6 @@ None. The previous capacity, completion-fairness, and group-condition/pipeline g
 
 ---
 
-_Verified: 2026-09-06T21:00:34Z_
+_Verified: 2026-09-08T15:53:01Z_
 
 _Verifier: the agent (gsd-verifier)_
