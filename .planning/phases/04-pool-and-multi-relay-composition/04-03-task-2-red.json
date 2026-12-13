@@ -1,8 +1,0 @@
-{
-  "command": "cargo test --lib relay::group::tests::dynamic_group_diffs_members_without_restarts -- --exact --nocapture",
-  "exit_code": 101,
-  "failing_test": "relay::group::tests::dynamic_group_diffs_members_without_restarts",
-  "target_test": "relay::group::tests::dynamic_group_diffs_members_without_restarts",
-  "expected": "a membership diff starts and drops only changed normalized identities",
-  "actual": "the named Wave 0 assertion failed before DynamicRelayGroup existed"
-}
