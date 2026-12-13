@@ -1,8 +1,0 @@
-{
-  "command": "cargo test --lib relay::group::tests::fixed_group_fans_out_once_per_identity -- --exact --nocapture",
-  "exit_code": 101,
-  "failing_test": "relay::group::tests::fixed_group_fans_out_once_per_identity",
-  "target_test": "relay::group::tests::fixed_group_fans_out_once_per_identity",
-  "expected": "first polling starts exactly one child for each normalized relay identity",
-  "actual": "the controllable fixture observed no started members; cargo reported the named assertion failure"
-}
