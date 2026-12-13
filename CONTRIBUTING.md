@@ -1,0 +1,54 @@
+# Contributing to Rustic Applesauce
+
+Fork continues existing project. Preserve project, history, attribution, license, package identity. Develop on fork. Offer self-contained improvements upstream through maintainer's preferred route when appropriate. Keep fork-specific workflow here unless invited upstream. Upstream maintainer decides what to adopt and when.
+
+## Issues
+
+Search fork's existing issues and PRs first. Reuse relevant work. Plans explain direction, issues track coordination/follow-up, PRs show changes and evidence.
+
+- Open issue for feature, architectural change, confirmed bug needing investigation, actionable work outliving current PR.
+- For outcome spanning PRs, use one tracking issue. Split independently actionable work only.
+- Self-contained fix, cleanup, test, docs change can go straight to PR. Keep speculative ideas outside tracker. If issues unavailable, report follow-up without changing repo settings.
+
+Describe caller's problem and observable acceptance criteria. Add reproduction, prior art, boundaries, dependencies when useful. Leave implementation choices open unless constrained.
+
+Example: relay replies before initiating operation listens. Success means immediate EOSE reaches request, immediate OK reaches publisher, delayed replies still work.
+
+## PR scope
+
+One coherent review question per PR. Reproduce failure or identify inaccurate claim. Check existing implementation first. Follow [STYLE.md](STYLE.md) for Rust changes.
+
+Keep implementation, regression proof, relevant docs together when establishing same contract. Split changes independently reviewable, mergeable, revertible. Listener fix and immediate/delayed tests belong together across modules. Unrelated dependency change can ship separately.
+
+Soft budget: **200 added handwritten Rust lines per commit**, including tests. No line-triggered checkpoint, required split, PR size cap. Deletions, prose, generated output, lockfiles still need review. Preserve coherent fix and proof.
+
+## Checks
+
+| Change | Required evidence |
+|---|---|
+| Prose/guidance | Verify claims, links, paths, commands. Compile changed Rust examples against actual crate. Prose alone needs no Rust build. |
+| Behavior | Show failure before fix, success after. Confirm selected test ran. Zero matching tests proves nothing. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets`. |
+| Public API/rustdoc | Also run `cargo test --locked --doc`, `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`. README Rust snippets need separate compile check unless included in doctests. |
+| Dependency/features/platform | Inspect manifest/lock diff. Run `cargo tree --locked -e features`, build affected target. Report runtime paths exercised. |
+
+When baseline fails, compare against it. Report skipped checks, blockers, new failures. Compilation alone proves no runtime behavior.
+
+## Review
+
+Make one simplification pass over whole PR. Prefer fresh reviewer. For trivial change or unavailable reviewer, self-review. Give reviewer outcome, relevant callers, one failure worth trying. For small docs PR, check accuracy and cut repetition.
+
+Inspect `git diff <base>...<head>`, run `git diff --check <base>...<head>` using actual target and submitted tip. Check `git status --short` for work outside diff. During edits, use `git diff --check HEAD` for tracked work.
+
+Can existing API or smaller change suffice? Does each rule have one owner? Remove redundant branches, abstractions, checks, weak tests while preserving validation and distinct contracts. Tests must catch caller's failure. Recheck affected behavior after edits. Clean review may need no changes.
+
+Describe change, reason, evidence. Link relevant issue. Add review focus for risky change. Omit empty sections and procedural checklists. Use `Refs #42` for partial work. Use `Closes #42` only when merge satisfies remaining acceptance criteria. Keep issue open while work remains. Record decisions/blockers there, skip repeated commit/status comments.
+
+## Documentation ownership
+
+Keep one authoritative location per subject. Agent-specific instructions in [AGENTS.md](AGENTS.md), contribution policy here, Rust conventions in [STYLE.md](STYLE.md). Public project docs belong in `docs/`; README gives overview and entry points. Update owning docs alongside implementation changes. Mark implemented behavior, agreed direction, open policy separately. Preserve relevant source references.
+
+Keep temporary audits, research artifacts, patches, handoff instructions outside repo.
+
+## Preparing a release
+
+Check version/compatibility impact, package metadata, license files, changelog, public docs/examples. Inspect `cargo package --locked --list` for missing files and accidental inclusions. Build/test packaged crate; run relevant release checks and review CI for claimed targets. Report unverified targets/blockers before publishing.
