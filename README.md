@@ -18,7 +18,7 @@ Default group request policy allows five-second grace after first EOSE. Drain st
 
 ## Try it
 
-Requires Rust supporting edition 2024 and locked dependencies. No minimum supported compiler declared. Demos contact live public relays.
+Requires Rust 1.100.1, pinned in `rust-toolchain.toml` (rustup installs it on first use), and locked dependencies. Demos contact live public relays.
 
 ```sh
 # Live subscription, explicit retry across transport sessions. Stop after 10 seconds.
