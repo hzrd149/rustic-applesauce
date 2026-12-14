@@ -3,7 +3,7 @@ name = "rustic-applesauce"
 version = "0.1.0"
 edition = "2024"
 autobins = false
-description = "Learning project: nostr stream primatives"
+description = "Learning project: nostr stream primitives"
 license = "MIT"
 
 [dependencies]
