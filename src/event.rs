@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-/// A Nostr event decoded from the newline-delimited JSON emitted by `nak req`.
+/// A Nostr event in wire format. Decoding alone does not verify its ID or signature.
 pub struct Event {
   pub id: String,
   pub pubkey: String,

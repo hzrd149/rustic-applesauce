@@ -764,7 +764,7 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
 }
 
 #[derive(Clone, Debug)]
-/// Values produced by [`Relay::req`] and [`Relay::request`].
+/// Values produced by [`Relay::req`]. See [`RequestEvent`] for [`Relay::request`].
 pub enum ReqEvent<P> {
   /// The request was invalid and no activation resources were allocated.
   InvalidInput(Nip01EncodeError),
@@ -783,7 +783,7 @@ pub enum ReqEvent<P> {
 }
 
 #[derive(Clone, Debug)]
-/// Values produced by [`Relay::publish`].
+/// Legacy publication events. [`Relay::publish`] yields [`PublishAck`] or [`PublishError`].
 pub enum PublishEvent<P> {
   Parent(P),
   Sent { event_id: String },
