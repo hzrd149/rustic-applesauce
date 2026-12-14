@@ -34,7 +34,7 @@ async fn main() {
     _ => {
       println!("Nostr client stream demo");
       println!();
-      println!("usage: cargo run -- <demo> [url] [options]");
+      println!("usage: cargo run --example demo -- <demo> [url] [options]");
       println!();
       println!(
         "  relay-websocket [url] [--seconds=N]  live reconnecting subscription (default: wss://nos.lol, until Ctrl-C)"

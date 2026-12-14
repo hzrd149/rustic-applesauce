@@ -3,12 +3,11 @@ name = "rustic-applesauce"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
-autobins = false
 description = "Learning project: nostr stream primitives"
 license = "MIT"
 
 [dependencies]
-tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tokio = { version = "1.54.2", features = ["rt", "macros", "sync", "time", "net"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 async-stream = "0.3.6"
@@ -20,8 +19,4 @@ url = "2.5.9"
 lru = "0.19.2"
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["test-util", "io-util"] }
-
-[[bin]]
-name = "rustic-applesauce"
-path = "src/main.rs"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "signal", "test-util", "io-util"] }
