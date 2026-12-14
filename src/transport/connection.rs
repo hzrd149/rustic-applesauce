@@ -1,8 +1,8 @@
 //! Demand-driven, protocol-neutral connection primitives.
 //!
 //! [`managed_socket`] creates a cheap, cloneable [`ManagedSocket`] and an
-//! explicit [`SocketDriver`]. The driver owns the full-duplex transport but
-//! does not run until the caller spawns or awaits it.
+//! explicit [`SocketDriver`]. Construction performs no I/O. The caller spawns
+//! or awaits the driver; see its documentation for current execution limits.
 
 use crate::streams::share::{ShareConfig, Shared as StreamShared, SharedView};
 use crate::streams::{
@@ -253,14 +253,18 @@ impl From<ConnectionDriverError> for DriverError {
   }
 }
 
-/// Exponential retry settings. Attempts are unlimited while demand exists.
+/// Exponential cooldown between socket constructions after failures.
+///
+/// The connection layer does not retry on its own. Each new construction needs
+/// fresh demand, such as an explicitly retried operation, and first waits out
+/// the cooldown.
 #[derive(Clone, Debug)]
 pub struct BackoffConfig {
-  /// Delay before the first retry.
+  /// Cooldown after the first failed construction.
   pub initial_delay: Duration,
   /// Multiplier applied after each failed attempt.
   pub multiplier: f64,
-  /// Upper bound for a retry delay.
+  /// Upper bound for a cooldown.
   pub max_delay: Duration,
 }
 
@@ -379,7 +383,7 @@ impl ConstructionBackoff {
 }
 
 #[derive(Clone, Debug)]
-/// Demand, buffering, timeout, and retry settings for a managed connection.
+/// Demand, buffering, timeout, and cooldown settings for a managed connection.
 pub struct ConnectionConfig {
   /// Time the last released demand keeps an open connection alive.
   pub idle_timeout: Duration,
@@ -389,7 +393,7 @@ pub struct ConnectionConfig {
   pub command_capacity: usize,
   /// Number of multicast events retained for slow subscribers.
   pub event_capacity: usize,
-  /// Retry schedule applied while connection demand remains.
+  /// Cooldown applied before a demanded construction after failures.
   pub backoff: BackoffConfig,
   /// Bounds and close-handshake deadline for the native WebSocket adapter.
   pub websocket: WebSocketConfig,
@@ -861,8 +865,11 @@ impl Stream for SocketEvents {
   }
 }
 
-/// Explicit future which owns the socket and all lifecycle transitions.
-#[must_use = "the connection does nothing until SocketDriver is spawned or awaited"]
+/// Explicit future that supervises the socket lifecycle and completes shutdown.
+///
+/// Session construction and I/O currently run in a task spawned when demand
+/// first activates a session, which can happen before this future is polled.
+#[must_use = "spawn or await SocketDriver to supervise the connection and complete shutdown"]
 pub struct SocketDriver {
   future: Pin<Box<dyn Future<Output = Result<(), ConnectionDriverError>> + Send>>,
 }
