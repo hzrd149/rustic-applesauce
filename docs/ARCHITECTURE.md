@@ -69,7 +69,7 @@ Decision 06 keeps Tokio as default native runtime. Functional core stays synchro
 
 Avoid runtime-specific types in new portable public APIs; preserve existing public compatibility. No generic runtime abstraction, alternative runtime dependency or actor framework without demonstrated need. Existing Tokio-coupled streams/drivers need not all become portable at once.
 
-During subsequent cleanup/implementation planning, audit enabled Tokio features, existing runtime coupling, driver ownership. Current manifest enables Tokio `full`; [sharing](../src/streams/share.rs), [driver shutdown](../src/streams/driver.rs), transport and timed operators use Tokio directly. Plan early `wasm32-unknown-unknown` compilation checks for portable core; separately prove browser networking/lifecycle. These checks refine evidence without changing stabilization and first kind-0 profile CLI sequence. Keep that work on JSON; no negotiation scaffolding required.
+During subsequent cleanup/implementation planning, audit enabled Tokio features, existing runtime coupling, driver ownership. Manifest lists explicit Tokio features: library needs `rt`, `sync`, `time`, `macros`, `net`; demo binary adds `rt-multi-thread`, `signal`, which consumers inherit while demo shares package. [Sharing](../src/streams/share.rs), [driver shutdown](../src/streams/driver.rs), transport and timed operators use Tokio directly. Plan early `wasm32-unknown-unknown` compilation checks for portable core; separately prove browser networking/lifecycle. These checks refine evidence without changing stabilization and first kind-0 profile CLI sequence. Keep that work on JSON; no negotiation scaffolding required.
 
 ### State, execution and delivery
 

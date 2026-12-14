@@ -7,7 +7,7 @@ description = "Learning project: nostr stream primitives"
 license = "MIT"
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 async-stream = "0.3"
@@ -19,7 +19,7 @@ url = "2.5.8"
 lru = "0.18.4"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util", "io-util"] }
 
 [[bin]]
 name = "rustic-applesauce"
