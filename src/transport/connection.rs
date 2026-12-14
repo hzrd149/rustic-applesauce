@@ -1136,106 +1136,14 @@ async fn wait_for_session_idle(deadline: Option<Instant>) {
 
 #[cfg(test)]
 mod runtime_tests {
+  use super::fixtures::{FakeConnector, fake_transport, wait_for_state};
   use super::*;
-  use std::collections::VecDeque;
-  use std::sync::atomic::AtomicUsize;
-
-  struct FakeTransport {
-    incoming: mpsc::UnboundedReceiver<Result<SocketFrame, ConnectionError>>,
-    outgoing: mpsc::UnboundedSender<SocketFrame>,
-  }
-
-  struct FakePeer {
-    incoming: mpsc::UnboundedSender<Result<SocketFrame, ConnectionError>>,
-    outgoing: mpsc::UnboundedReceiver<SocketFrame>,
-  }
-
-  fn fake_transport() -> (BoxTransport, FakePeer) {
-    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
-    let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
-    (
-      Box::pin(FakeTransport {
-        incoming: incoming_rx,
-        outgoing: outgoing_tx,
-      }),
-      FakePeer {
-        incoming: incoming_tx,
-        outgoing: outgoing_rx,
-      },
-    )
-  }
-
-  impl Stream for FakeTransport {
-    type Item = Result<SocketFrame, ConnectionError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-      self.incoming.poll_recv(cx)
-    }
-  }
-
-  impl Sink<SocketFrame> for FakeTransport {
-    type Error = ConnectionError;
-
-    fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-      Poll::Ready(Ok(()))
-    }
-
-    fn start_send(self: Pin<&mut Self>, frame: SocketFrame) -> Result<(), Self::Error> {
-      self
-        .outgoing
-        .send(frame)
-        .map_err(|_| ConnectionError::Write("fake peer closed".into()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-      Poll::Ready(Ok(()))
-    }
-
-    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-      Poll::Ready(Ok(()))
-    }
-  }
-
-  #[derive(Clone)]
-  struct FakeConnector {
-    attempts: Arc<AtomicUsize>,
-    transports: Arc<Mutex<VecDeque<BoxTransport>>>,
-  }
-
-  impl FakeConnector {
-    fn new(transports: Vec<BoxTransport>) -> Self {
-      Self {
-        attempts: Arc::new(AtomicUsize::new(0)),
-        transports: Arc::new(Mutex::new(transports.into())),
-      }
-    }
-  }
-
-  impl TransportConnector for FakeConnector {
-    fn connect(&self, _: Arc<str>) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
-      self.attempts.fetch_add(1, Ordering::SeqCst);
-      let result = self
-        .transports
-        .lock()
-        .unwrap()
-        .pop_front()
-        .ok_or_else(|| ConnectionError::Connect("no fake transport".into()));
-      Box::pin(async move { result })
-    }
-  }
-
-  async fn wait_for_state(
-    socket: &ManagedSocket,
-    predicate: impl Fn(&ConnectionState) -> bool,
-  ) -> ConnectionState {
-    socket.shared.state.wait_for(predicate).await
-  }
 
   #[tokio::test(start_paused = true)]
   async fn dying_session_command_cannot_cross_into_replacement() {
     let (first, first_peer) = fake_transport();
     let (second, mut second_peer) = fake_transport();
-    let connector = Arc::new(FakeConnector::new(vec![first, second]));
+    let connector = FakeConnector::new(vec![Ok(first), Ok(second)]);
     let mut config = ConnectionConfig::default();
     config.backoff.initial_delay = Duration::ZERO;
     let (socket, driver) =
@@ -1276,9 +1184,7 @@ mod runtime_tests {
       tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
     let server =
       tokio_tungstenite::WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
-    let connector = Arc::new(FakeConnector::new(vec![
-      crate::transport::websocket::adapt_stream(client),
-    ]));
+    let connector = FakeConnector::new(vec![Ok(crate::transport::websocket::adapt_stream(client))]);
     let mut config = ConnectionConfig::default();
     config.backoff.initial_delay = Duration::from_millis(1);
     let (socket, driver) =
@@ -1344,7 +1250,7 @@ mod runtime_tests {
           expected.clone()
         ))
       );
-      let connector = Arc::new(FakeConnector::new(Vec::new()));
+      let connector = FakeConnector::new(Vec::new());
       assert!(matches!(
         managed_socket_with_connector("wss://example.test", config, connector.clone()),
         Err(ManagedSocketSetupError::InvalidConfig(
@@ -1357,16 +1263,14 @@ mod runtime_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod fixtures {
   use super::*;
   use std::collections::VecDeque;
-  use std::sync::Mutex;
-  use std::sync::atomic::AtomicUsize;
 
   struct FakeTransport {
     incoming: mpsc::UnboundedReceiver<Result<SocketFrame, ConnectionError>>,
     outgoing: mpsc::UnboundedSender<SocketFrame>,
-    closed: Arc<AtomicBool>,
+    pub(super) closed: Arc<AtomicBool>,
   }
 
   impl Stream for FakeTransport {
@@ -1401,13 +1305,13 @@ mod tests {
     }
   }
 
-  struct FakePeer {
-    incoming: mpsc::UnboundedSender<Result<SocketFrame, ConnectionError>>,
-    outgoing: mpsc::UnboundedReceiver<SocketFrame>,
-    closed: Arc<AtomicBool>,
+  pub(super) struct FakePeer {
+    pub(super) incoming: mpsc::UnboundedSender<Result<SocketFrame, ConnectionError>>,
+    pub(super) outgoing: mpsc::UnboundedReceiver<SocketFrame>,
+    pub(super) closed: Arc<AtomicBool>,
   }
 
-  fn fake_transport() -> (BoxTransport, FakePeer) {
+  pub(super) fn fake_transport() -> (BoxTransport, FakePeer) {
     let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
     let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
     let closed = Arc::new(AtomicBool::new(false));
@@ -1425,13 +1329,13 @@ mod tests {
     )
   }
 
-  struct FakeConnector {
-    attempts: AtomicUsize,
+  pub(super) struct FakeConnector {
+    pub(super) attempts: AtomicUsize,
     transports: Mutex<VecDeque<Result<BoxTransport, ConnectionError>>>,
   }
 
   impl FakeConnector {
-    fn new(transports: Vec<Result<BoxTransport, ConnectionError>>) -> Arc<Self> {
+    pub(super) fn new(transports: Vec<Result<BoxTransport, ConnectionError>>) -> Arc<Self> {
       Arc::new(Self {
         attempts: AtomicUsize::new(0),
         transports: Mutex::new(transports.into()),
@@ -1451,6 +1355,19 @@ mod tests {
       Box::pin(async move { result })
     }
   }
+
+  pub(super) async fn wait_for_state(
+    socket: &ManagedSocket,
+    predicate: impl Fn(&ConnectionState) -> bool,
+  ) -> ConnectionState {
+    socket.shared.state.wait_for(predicate).await
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::fixtures::{FakeConnector, fake_transport, wait_for_state};
+  use super::*;
 
   struct PendingConnector {
     attempts: AtomicUsize,
@@ -1851,13 +1768,6 @@ mod tests {
     drop(initial);
     socket.shutdown();
     task.await.unwrap().unwrap();
-  }
-
-  async fn wait_for_state(
-    socket: &ManagedSocket,
-    predicate: impl Fn(&ConnectionState) -> bool,
-  ) -> ConnectionState {
-    socket.shared.state.wait_for(predicate).await
   }
 
   #[tokio::test]
