@@ -2396,7 +2396,7 @@ mod tests {
     ] {
       let production = source.split("#[cfg(test)]").next().unwrap();
       assert!(
-        !production.contains(&["#[cfg(", "any())]"].concat()),
+        !source.contains(&["#[cfg(", "any())]"].concat()),
         "always-false core test gate remains in {name}"
       );
       for forbidden in [
