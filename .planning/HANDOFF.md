@@ -1,6 +1,6 @@
 # Applesauce port handoff
 
-Updated 2026-12-21 19:48 UTC. The PR is still pending. The last estimate was roughly 95% of the coding, with workspace verification and shipping still ahead.
+Updated 2026-12-21 20:10 UTC. The PR is still pending. The last estimate was roughly 95% of the coding, with workspace verification and shipping still ahead.
 
 ## What to resume
 
@@ -15,9 +15,9 @@ Follow `AGENTS.md`. This is an active GSD quick task under `.planning/quick/2612
 | Area | Measured result |
 |---|---|
 | Upstream | All 4,763 distinct library cases in 405 test files passed across Node, Bun and browsers. The total including examples and scripts is 4,785. |
-| API inventory | 5,101 of 5,102 runtime entries and 891 of 891 type entries mapped at 19:46 UTC. 32 executable TS test sites still needed links. Inventory-only counts do not verify behavior. |
-| Last integrated Rust coverage run | 1,864 of 1,867 tests passed. 95,447/95,785 lines, 14,055/14,088 functions, 149,003/150,232 regions in actual repo files. These are historical figures. |
-| Failures in that run | Git stream teardown, gift-wrap signing approval ordering and an obsolete async-store update expectation. All three have since passed focused reruns. Rerun the whole workspace. |
+| API inventory | All 5,102 runtime entries, all 891 type entries and all 4,062 executable test declarations mapped at 20:03 UTC. Inventory-only counts do not verify behavior. |
+| Last integrated Rust coverage run | 2,127 of 2,131 library tests and all 57 other tests passed. Workspace-only report `workspace-cov1.json` shows 100,606/100,729 lines, 14,509/14,531 functions, 158,377/158,921 regions. The relay client was added during the build so it needs a fresh run. |
+| Failures in that run | Kehto borrowed signer replacement, legacy failed decryption state, NDR invalid invites and NDR group membership. Reproduced independently in `cases4.log`. Strict workspace Clippy passed in `ws-clippy5.log`. |
 | Interop | Compared 2,400 generated store operations, 4,000 query sets and 12,000 ordered projections. Rust and JS clients exchanged 16 signed NDR events in a local run against protocol library 0.0.190. A further group-delivery timing issue is under investigation. |
 | Benchmarks | The original seven paired workloads agreed on checksums. A new eighth workload measures 4,096 inserts with 1,024 subscribed event IDs. Verify all eight and measure release builds after the machine is quiet. |
 
@@ -25,9 +25,9 @@ The inventory counts test declarations separately from expanded Vitest runs. The
 
 ## Current priorities
 
-1. Finish active agents' changes, then check integration. The remaining API/test links are concentrated in Kehto DM and loader count. The other active work includes hot filter registration and same-ID REQ replacement in relay groups, store-aware deduplication after eviction, wallet relay selection and recovery, NDR, gift wrap, and message cancellation. Confirm all worker handoffs before staging.
-2. Verify the parent's new timed model cache in `src/store/models.rs`. Its replay session now expires from source completion even when callers retain subscriptions. The prior version could deadlock while acquiring a second warm-model lock. Run the new paused-clock cases in `src/models/tests.rs`, the wallet burst tests, and `tests/parity_models.rs`. Test that timers from an older session cannot clear a newer one. A blocked scratch test can be diagnosed with macOS `sample` on its exact PID.
-3. Finish the ergonomic relay entry point. The legacy `relay::Relay` exposes lazy `OperationSpec` methods and separate `*_observable` methods. A high-level `relay::client` should present the familiar short names, return Rx observables for streaming operations and futures for publish/auth, and preserve explicit socket drivers. Reuse existing operators and native types. Test actual calls and add the public consumer probes.
+1. Seven agents resumed after the earlier quota stop. Kehto, extra and streams own the four failures and coverage in Kehto and messages. Wallet, common_factory, pool and loaders own their remaining coverage and parity checks. The parent owns the relay client, protocol, store, Rx, integration and shipping. No other agent is writing. Check their outcomes before staging.
+2. The new timed model cache in `src/store/models.rs` passed focused and integrated tests, including the wallet cases that previously hung. Add coverage for expiry races, store loader runtime errors, Rx event projections, and active relay observer fallback. The new pointer trace in `tests/parity_models.rs` passed. Link it to store evidence.
+3. Exercise the new `relay::client` entry point from Rust callers. It provides Rx observables for streaming operations and futures for publish/auth, sharing the native protocol and explicit driver. Validate options, frames, cancellation, overloads and consumer types.
 4. Run all gates below. Fix every failing test and uncovered region using real behavior. Do not suppress lints, filter production files, or count dependency code. Keep the final coverage target separate from temporary harnesses. Re-run the parity report against a complete successful test log. Check Linux CI after opening.
 5. Update the quick-task plan to reflect actual commands, write its summary and record the result in `.planning/STATE.md`. Keep the PR body concise, report real differences, and use the exact verification results. Check the branch diff for generated artifacts, private paths, unrelated files and secrets before pushing.
 
@@ -72,6 +72,6 @@ The report uses `tests/parity/inventory/{upstream.json,mappings,cases,surfaces}`
 
 ## Local resources and delivery
 
-Disk space has been tight. Check `df -h .` before full builds and run major jobs sequentially. The scratch `run.py` and `fast.py` serialize worker jobs. `prune_own.py` only removes stale task binaries. `compress_scratch.py` verifies APFS compression on immutable scratch dependencies. Never clean unrelated user caches. Earlier `full2.json` includes duplicate paths from probe crates. Only use a fresh workspace-only report for the PR. The scratch Vitest evidence is under `$WORK/vitest-check`, with Node, browser and Bun results and counting scripts.
+Disk space recovered to 62 GiB free after earlier link failures. Check `df -h .` before full builds and run major jobs sequentially. The scratch `run.py` and `fast.py` serialize worker jobs. `prune_own.py` only removes stale task binaries. `compress_scratch.py` verifies APFS compression on immutable scratch dependencies. Never clean unrelated user caches. Earlier `full2.json` includes duplicate paths from probe crates. Only use a fresh workspace-only report for the PR. The scratch Vitest evidence is under `$WORK/vitest-check`, with Node, browser and Bun results and counting scripts.
 
 Check `gh auth status` and `git remote -v`. The remote is `hzrd149/rustic-applesauce` and base is `master`. Push only the feature branch with `git push -u origin HEAD:refs/heads/feat/applesauce-parity`. Use `gh pr list --head feat/applesauce-parity` to avoid duplicates. Create the requested PR with `gh pr create --repo hzrd149/rustic-applesauce --head feat/applesauce-parity --base master --title "Port Applesauce to Rust with Rx streams and parity checks" --body-file "$WORK/pr.md"`. Verify the URL, head, body, test tables, and checks. Update this handoff with the new results.
