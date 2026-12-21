@@ -1,6 +1,6 @@
 # Applesauce port handoff
 
-Updated 2026-12-21 21:20 UTC. The PR is pending. The port, conformance tools and integration tests are committed as `24922a6`, `8d35c87` and `fd884d5`. All 13 modules are in place and the independent review fixes are merged.
+Updated 2026-12-21 21:24 UTC. [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) is open against `master` for all 13 packages. The feature branch includes the port `24922a6`, conformance tools `8d35c87` and signed profile integration `fd884d5`.
 
 ## What to resume
 
@@ -8,28 +8,26 @@ Work on `feat/applesauce-parity` in `rustic-applesauce`. The branch started clea
 
 The user asked for the complete Rust port, one Rx implementation, recognizable TypeScript APIs, 100% first-party test coverage, and a PR with a concise human summary, problem summary, solution philosophy, parity and test table, and useful JS vs Rust benchmarks. They explicitly authorized parallel work with at most four active agents and requested this handoff. Leave public docs untouched. Do not merge the PR.
 
-Follow `AGENTS.md`. This is an active GSD quick task under `.planning/quick/261221-q6e-applesauce-parity-and-coverage/`. The parent owns integration, commits, GSD state, push, and PR. Use the codebase-memory skill for structural exploration. The local `codebase-memory-mcp cli --quiet` CLI works if MCP disconnects. Check index coverage and read changed sources directly. Inspect `git status -sb` before editing, preserve all work, and do not reset or clean the tree.
+Follow `AGENTS.md`. The GSD quick task is recorded under `.planning/quick/261221-q6e-applesauce-parity-and-coverage/`. The parent owns integration, commits, GSD state, push, and PR. Use the codebase-memory skill for structural exploration. The local `codebase-memory-mcp cli --quiet` CLI works if MCP disconnects. Check index coverage and read changed sources directly. Inspect `git status -sb` before editing, preserve all work, and do not reset or clean the tree.
 
 ## Evidence so far
 
 | Area | Measured result |
 |---|---|
 | Upstream | 4,828 distinct library cases in 406 files passed on Node, Bun and browsers. The total including examples and scripts is 4,850. Pin 40060f5b adds 11 upstream commits since the first pass. |
-| API inventory | All 5,103 runtime entries and 891 types have a public Rust target and a passing test link. 4,085 executable test declarations link to Rust, 10 have explicit differences. One empty and one compiler-only site are separate. 2,588 runtime entries also link directly to TypeScript tests. The final pass updates the Kehto, relay and profile evidence. |
-| Rust coverage | The clean `verified-coverage.json` recorded 2,358 passes, 104,112/104,112 lines, 14,942/14,942 functions and 164,221/164,221 regions. The benchmark separately covered 200/200 lines, 42/42 functions and 369/369 regions. Four doctests passed. Repeating as `final-coverage.json` with the expanded signed-publish test. |
+| API inventory | All 5,103 runtime entries and 891 types have a public Rust target and a passing test link. 4,085 executable test declarations link to Rust, 10 have explicit differences. One empty and one compiler-only site are separate. 2,588 runtime entries also link directly to TypeScript tests. The table counts 1,711 distinct Rust tests linked to runtime entries. |
+| Rust coverage | The clean `verified-coverage.json` recorded 2,358 passes, 104,112/104,112 lines, 14,942/14,942 functions and 164,221/164,221 regions. The benchmark separately covered 200/200 lines, 42/42 functions and 369/369 regions. Four doctests passed. The repeated clean run in `final-coverage.json` produced the same totals after expanding the signed-publish test. |
 | Typed API | The external compiler checks passed 10 positive controls and 31 expected rejections. Three core and seven wallet kinds, 69 named common templates, five Wallet Connect templates, wallet envelopes and DNS results have checked projections. |
 | Kehto | Kehto stays in JavaScript. Playwright runs @kehto/shell 0.38.0 in Chromium, using a sandboxed frame and MessageChannel with Rust host services. The ten-service check exchanged 54 inbound and 63 outbound messages with no external requests. It passed ten repeats including denied and allowed publishing, NIP-19, bytes, live events, EOSE, close, Blob and ArrayBuffer uploads, and reload revocation. |
 | Quality | Strict Clippy and formatting passed. All 22 JS tool tests passed with 100% of lines, functions and branches in 12 first-party modules. Cargo and npm audit reported zero vulnerabilities. Cargo warns about two transitive packages marked unmaintained, chrono and instant. |
 | Interop | Compared 1,387,201 filter cases, 2,400 generated store operations, 4,000 query sets and 12,000 ordered projections. Rust and JS clients exchanged 16 signed NDR events locally against 0.0.190. Also tested 0.0.185 group delivery. The loopback relay trace passed 100 repeats alongside the signed profile test. Updated fixtures also exercise impossible filters. |
-| Benchmarks | All eight paired workloads have checksum comparisons. Measure release builds after the machine is quiet. |
+| Benchmarks | All eight paired workloads have checksum comparisons. The PR includes release medians for the matched workloads. The scratch JSON includes each sample and quartiles. |
 
 Count case declarations separately from expanded Vitest runs. Report platform and safety differences from `tests/parity/inventory/cases/*.tsv`. A mapped entry alone does not establish behavioral equality.
 
-## Current priorities
+## Delivery
 
-1. Finish `$WORK/final-{clippy,tests,coverage,parity}.log`. The round trip now publishes a signed profile on the live pool and receives the echo before the acknowledgement. Both loopback tests passed 100 consecutive runs.
-2. Run the eight paired release benchmarks with no other builds active. `$WORK/make-pr.py` reads `final-parity.json`, `final-coverage.json`, `bench-results.json`, `verified-doc.log` and `vitest-v2/packages.tsv`. Supply the code commit as the first positional argument. Review `$WORK/pr.md` before posting.
-3. Check the diff, push the branch, open the PR and follow Linux CI through completion. Write the quick-task summary and record the result in `.planning/STATE.md`. Use the same feature branch for any fixes and verify the final remote head.
+Check [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) with `gh pr view 2` and `gh pr checks 2` for live review and Linux results. Use the same feature branch for follow-up fixes. The local verification results are in the quick-task summary. The PR table separates upstream test cases from Rust API links.
 
 ## Decisions that matter
 
@@ -78,4 +76,4 @@ The report uses `tests/parity/inventory/{upstream.json,mappings,cases,surfaces}`
 
 Disk space recovered to 68 GiB free after earlier link failures. Check `df -h .` before full builds and avoid overlapping benchmark measurements with builds. The scratch `run.py` and `fast.py` serialize worker jobs. `prune_own.py` only removes stale task binaries. `compress_scratch.py` verifies APFS compression on immutable scratch dependencies. Never clean unrelated user caches. Earlier `full2.json` includes duplicate paths from probe crates. Only use a fresh workspace-only report for the PR. The scratch Vitest evidence is under `$WORK/vitest-v2`, with Node, browser and Bun results and counting scripts. Verify those reports against the committed evidence with `node tools/parity/baseline.mjs --reports "$WORK/vitest-v2"`. CI checks all 58 Nspam bundles and the pinned model by SHA-256.
 
-Check `gh auth status` and `git remote -v`. The remote is `hzrd149/rustic-applesauce` and base is `master`. Push only the feature branch with `git push -u origin HEAD:refs/heads/feat/applesauce-parity`. Use `gh pr list --head feat/applesauce-parity` to avoid duplicates. Create the requested PR with `gh pr create --repo hzrd149/rustic-applesauce --head feat/applesauce-parity --base master --title "Port Applesauce to Rust with Rx streams and parity checks" --body-file "$WORK/pr.md"`. Verify the URL, head, body, test tables, and checks. Update this handoff with the new results.
+The remote is `hzrd149/rustic-applesauce` and the base is `master`. Keep follow-up work on `feat/applesauce-parity`.

@@ -4,11 +4,11 @@ milestone: v0.1.0
 current_phase: 2
 current_phase_name: Demand-Driven WebSocket Lifecycle
 status: planning
-stopped_at: Phase 04 complete, ready to plan Phase 2
-last_updated: "2026-09-08T15:53:40.876Z"
-last_activity: 2026-09-08
-last_activity_desc: Phase 04 complete, transitioned to Phase 2
-state_head: 8301bcbf12472b00937e2c5c656409e45c9e8a1a
+stopped_at: "Applesauce port submitted in PR #2. Phase planning is unchanged."
+last_updated: "2026-12-21T21:24:09Z"
+last_activity: 2026-12-21
+last_activity_desc: "Quick task 261221-q6e completed, Applesauce port in PR #2"
+state_head: 83ba4708a6632059a7d487c5fa111a0036ad8f9c
 progress:
   total_phases: 5
   completed_phases: 4
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 Phase: 2 — Demand-Driven WebSocket Lifecycle
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-09-08 — Phase 04 complete, transitioned to Phase 2
+Last activity: 2026-12-21 — Quick task 261221-q6e completed, Applesauce port in PR #2
 
 Progress: [████████░░] 80%
 
@@ -168,9 +168,9 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-09-06T20:54:32.823Z
-Stopped at: Phase 04 complete, ready to plan Phase 2
-Resume file: None
+Last session: 2026-12-21T21:24:09Z
+Stopped at: Applesauce port submitted in PR #2. Phase planning is unchanged.
+Resume file: .planning/HANDOFF.md
 
 ## Quick Tasks Completed
 
@@ -178,3 +178,4 @@ Resume file: None
 |----|-------------|-----------|
 | 260906-nbr | Reconcile Phase 04 SUMMARY commit metadata against actual per-plan Git history so verify-work can proceed | 2026-09-06 |
 | 260907-g90 | Rewrite README.md as a quick, simple overview of the library and its features, with streaming examples in pseudo-Rust | 2026-09-07 |
+| 261221-q6e | Port Applesauce, verify parity and coverage, and open [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) | 2026-12-21 |
