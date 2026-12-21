@@ -1,0 +1,1549 @@
+{
+  "revision": "40060f5bc374c90fc6cba60fed01029f4f24b78a",
+  "exports": {
+    "Helpers": [
+      "getMediaAttachmentURLsFromContent"
+    ],
+    "Markdown": [
+      "remarkBlossomURIs",
+      "remarkNostrMentions"
+    ],
+    "Nast": [
+      "eolMetadata",
+      "findAndReplace",
+      "truncateContent"
+    ],
+    "Text": [
+      "TextNoteContentSymbol",
+      "blossomURIs",
+      "createEventContentTree",
+      "createTextNoteATS",
+      "emojis",
+      "galleries",
+      "getParsedContent",
+      "hashtags",
+      "imetaLinks",
+      "links",
+      "nostrMentions",
+      "removeParsedTextContent",
+      "textNoteTransformers"
+    ]
+  },
+  "notes": [
+    {
+      "input": "",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "text",
+            "value": "",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "#Nostr🚀 #日本、#大阪 #Україна #नमस्ते",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "hashtag",
+            "name": "Nostr",
+            "hashtag": "nostr"
+          },
+          {
+            "type": "text",
+            "value": "🚀 "
+          },
+          {
+            "type": "hashtag",
+            "name": "日本",
+            "hashtag": "日本"
+          },
+          {
+            "type": "text",
+            "value": "、"
+          },
+          {
+            "type": "hashtag",
+            "name": "大阪",
+            "hashtag": "大阪"
+          },
+          {
+            "type": "text",
+            "value": " "
+          },
+          {
+            "type": "hashtag",
+            "name": "Україна",
+            "hashtag": "україна"
+          },
+          {
+            "type": "text",
+            "value": " "
+          },
+          {
+            "type": "hashtag",
+            "name": "नमस्ते",
+            "hashtag": "नमस्ते",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "word#no [foo](#bar) #foo-bar #yes!",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "text",
+            "value": "word#no [foo](#bar) #foo-bar "
+          },
+          {
+            "type": "hashtag",
+            "name": "yes",
+            "hashtag": "yes"
+          },
+          {
+            "type": "text",
+            "value": "!",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "\nhttps://EXAMPLE.com:443/a//b\n\nhttps://localhost:9000/image.png #ok",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "text",
+            "value": "\n",
+            "data": {
+              "eol": true
+            }
+          },
+          {
+            "type": "link",
+            "href": "https://example.com/a//b",
+            "value": "https://EXAMPLE.com:443/a//b",
+            "data": {
+              "eol": true
+            }
+          },
+          {
+            "type": "text",
+            "value": "\n\n",
+            "data": {
+              "eol": true
+            }
+          },
+          {
+            "type": "link",
+            "href": "https://localhost:9000/image.png",
+            "value": "https://localhost:9000/image.png"
+          },
+          {
+            "type": "text",
+            "value": " "
+          },
+          {
+            "type": "hashtag",
+            "name": "ok",
+            "hashtag": "ok",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "https://127.0.0.1/a.jpeg http://localhost/b.jpg\nhttps://img.example/?filename=file.PNG",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "gallery",
+            "links": [
+              "https://127.0.0.1/a.jpeg",
+              "http://localhost/b.jpg",
+              "https://img.example/?filename=file.PNG"
+            ],
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "https://e.test/a.jpg﻿https://e.test/b.jpghttps://e.test/c.jpg",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "gallery",
+            "links": [
+              "https://e.test/a.jpg",
+              "https://e.test/b.jpg"
+            ]
+          },
+          {
+            "type": "text",
+            "value": ""
+          },
+          {
+            "type": "link",
+            "href": "https://e.test/c.jpg",
+            "value": "https://e.test/c.jpg",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "https://e.test/a.jpg npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6 https://e.test/b.jpg",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "gallery",
+            "links": [
+              "https://e.test/a.jpg",
+              "https://e.test/b.jpg"
+            ],
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "https://e.test/a.jpg blossom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?xs=1.example&as=3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d&xs=2.example&sz=123 https://e.test/b.jpg",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "gallery",
+            "links": [
+              "https://e.test/a.jpg",
+              "https://e.test/b.jpg"
+            ],
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "https://e.test/a.jpg https://e.test/b.jpg https://e.test/c.jpg and https://e.test/d.jpg https://e.test/e.jpg",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "gallery",
+            "links": [
+              "https://e.test/a.jpg",
+              "https://e.test/b.jpg",
+              "https://e.test/c.jpg"
+            ]
+          },
+          {
+            "type": "text",
+            "value": " and "
+          },
+          {
+            "type": "link",
+            "href": "https://e.test/d.jpg",
+            "value": "https://e.test/d.jpg"
+          },
+          {
+            "type": "text",
+            "value": " "
+          },
+          {
+            "type": "link",
+            "href": "https://e.test/e.jpg",
+            "value": "https://e.test/e.jpg",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "nostr:npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6 https://example.com/npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "mention",
+            "decoded": {
+              "type": "npub",
+              "data": "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+            },
+            "encoded": "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+          },
+          {
+            "type": "text",
+            "value": " "
+          },
+          {
+            "type": "link",
+            "href": "https://example.com/npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6",
+            "value": "https://example.com/npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "note1424242424242424242424242424242424242424242424242424qv3q9y6\nnprofile1qyfhwumn8ghj7un9d3shjtn90psk6urvv5q3yamnwvaz7tm90psk6urvv5hx7un89uqzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vatw8ye0\nnevent1qvzqqqqqqypzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vaqyfhwumn8ghj7un9d3shjtn90psk6urvv5q3yamnwvaz7tm90psk6urvv5hx7un89uqzp242424242424242424242424242424242424242424242424242zy34ul\nnaddr1qvzqqqr4gupzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vaqyfhwumn8ghj7un9d3shjtn90psk6urvv5q3yamnwvaz7tm90psk6urvv5hx7un89uqq2arfw3kx24ahyzf",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "mention",
+            "decoded": {
+              "type": "note",
+              "data": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "encoded": "note1424242424242424242424242424242424242424242424242424qv3q9y6",
+            "data": {
+              "eol": true
+            }
+          },
+          {
+            "type": "text",
+            "value": "\n",
+            "data": {
+              "eol": true
+            }
+          },
+          {
+            "type": "mention",
+            "decoded": {
+              "type": "nprofile",
+              "data": {
+                "pubkey": "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
+                "relays": [
+                  "wss://relay.example",
+                  "wss://example.org/"
+                ]
+              }
+            },
+            "encoded": "nprofile1qyfhwumn8ghj7un9d3shjtn90psk6urvv5q3yamnwvaz7tm90psk6urvv5hx7un89uqzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vatw8ye0",
+            "data": {
+              "eol": true
+            }
+          },
+          {
+            "type": "text",
+            "value": "\n",
+            "data": {
+              "eol": true
+            }
+          },
+          {
+            "type": "mention",
+            "decoded": {
+              "type": "nevent",
+              "data": {
+                "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "relays": [
+                  "wss://relay.example",
+                  "wss://example.org/"
+                ],
+                "author": "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
+                "kind": 1
+              }
+            },
+            "encoded": "nevent1qvzqqqqqqypzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vaqyfhwumn8ghj7un9d3shjtn90psk6urvv5q3yamnwvaz7tm90psk6urvv5hx7un89uqzp242424242424242424242424242424242424242424242424242zy34ul",
+            "data": {
+              "eol": true
+            }
+          },
+          {
+            "type": "text",
+            "value": "\n",
+            "data": {
+              "eol": true
+            }
+          },
+          {
+            "type": "mention",
+            "decoded": {
+              "type": "naddr",
+              "data": {
+                "identifier": "title",
+                "pubkey": "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
+                "kind": 30023,
+                "relays": [
+                  "wss://relay.example",
+                  "wss://example.org/"
+                ]
+              }
+            },
+            "encoded": "naddr1qvzqqqr4gupzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vaqyfhwumn8ghj7un9d3shjtn90psk6urvv5q3yamnwvaz7tm90psk6urvv5hx7un89uqq2arfw3kx24ahyzf",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8g2lcy6q nevent1qqs242424242424242424242424242424242424242424242424242s7c3tw2 naddr1qvzqqqr4gupzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vaqqzxumm5v52y8h5k",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "mention",
+            "decoded": {
+              "type": "nprofile",
+              "data": {
+                "pubkey": "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
+                "relays": []
+              }
+            },
+            "encoded": "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8g2lcy6q"
+          },
+          {
+            "type": "text",
+            "value": " "
+          },
+          {
+            "type": "mention",
+            "decoded": {
+              "type": "nevent",
+              "data": {
+                "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "relays": []
+              }
+            },
+            "encoded": "nevent1qqs242424242424242424242424242424242424242424242424242s7c3tw2"
+          },
+          {
+            "type": "text",
+            "value": " "
+          },
+          {
+            "type": "mention",
+            "decoded": {
+              "type": "naddr",
+              "data": {
+                "identifier": "note",
+                "pubkey": "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
+                "kind": 30023,
+                "relays": []
+              }
+            },
+            "encoded": "naddr1qvzqqqr4gupzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vaqqzxumm5v52y8h5k",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "#first #second﻿ #third",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "text",
+            "value": "#first "
+          },
+          {
+            "type": "hashtag",
+            "name": "second",
+            "hashtag": "second"
+          },
+          {
+            "type": "text",
+            "value": "﻿ "
+          },
+          {
+            "type": "hashtag",
+            "name": "third",
+            "hashtag": "third",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "blossom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?xs=1.example&as=3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d&xs=2.example&sz=123suffix",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "blossom",
+            "raw": "blossom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?xs=1.example&as=3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d&xs=2.example&sz=123suffix",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ext": "webp",
+            "servers": [
+              "1.example",
+              "2.example"
+            ],
+            "authors": [
+              "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+            ],
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "Hi blossom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?xs=1.example&as=3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d&xs=2.example&sz=123 after",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "text",
+            "value": "Hi "
+          },
+          {
+            "type": "blossom",
+            "raw": "blossom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?xs=1.example&as=3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d&xs=2.example&sz=123",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ext": "webp",
+            "size": 123,
+            "servers": [
+              "1.example",
+              "2.example"
+            ],
+            "authors": [
+              "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+            ]
+          },
+          {
+            "type": "text",
+            "value": " after",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "text",
+            "value": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "https://a.example:99999/file",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "text",
+            "value": "https://a.example:99999/file",
+            "data": {
+              "eol": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "kind": 1,
+        "created_at": 1700000000,
+        "content": "Hello :WAVE: #Nostr!\nhttps://example.com/cat.png",
+        "tags": [
+          [
+            "emoji",
+            "wave",
+            "https://example.com/wave.gif"
+          ],
+          [
+            "t",
+            "nostr"
+          ],
+          [
+            "imeta",
+            "url https://EXAMPLE.com:443/cat.png",
+            "dim 256x256",
+            "m image/png"
+          ]
+        ]
+      },
+      "output": {
+        "type": "root",
+        "event": {
+          "kind": 1,
+          "created_at": 1700000000,
+          "content": "Hello :WAVE: #Nostr!\nhttps://example.com/cat.png",
+          "tags": [
+            [
+              "emoji",
+              "wave",
+              "https://example.com/wave.gif"
+            ],
+            [
+              "t",
+              "nostr"
+            ],
+            [
+              "imeta",
+              "url https://EXAMPLE.com:443/cat.png",
+              "dim 256x256",
+              "m image/png"
+            ]
+          ]
+        },
+        "children": [
+          {
+            "type": "text",
+            "value": "Hello "
+          },
+          {
+            "type": "emoji",
+            "tag": [
+              "emoji",
+              "wave",
+              "https://example.com/wave.gif"
+            ],
+            "raw": ":WAVE:",
+            "code": "wave",
+            "url": "https://example.com/wave.gif"
+          },
+          {
+            "type": "text",
+            "value": " "
+          },
+          {
+            "type": "hashtag",
+            "tag": [
+              "t",
+              "nostr"
+            ],
+            "name": "Nostr",
+            "hashtag": "nostr"
+          },
+          {
+            "type": "text",
+            "value": "!\n",
+            "data": {
+              "eol": true
+            }
+          },
+          {
+            "type": "link",
+            "href": "https://example.com/cat.png",
+            "value": "https://example.com/cat.png",
+            "data": {
+              "eol": true
+            },
+            "metadata": {
+              "url": "https://EXAMPLE.com:443/cat.png",
+              "type": "image/png",
+              "dimensions": "256x256"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "optional": [
+    {
+      "input": "cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbeyJpZCI6IjAwOWExZjI5MzI1M2U0MWUiLCJhbW91bnQiOjgsIkMiOiIwM2ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmYiLCJzZWNyZXQiOiJ0ZXN0LW9ubHkifV19XSwidW5pdCI6InNhdCJ9",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "cashu",
+            "token": {
+              "mint": "https://mint.example",
+              "proofs": [
+                {
+                  "id": "009a1f293253e41e",
+                  "amount": "8",
+                  "C": "03ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                  "secret": "test-only"
+                }
+              ],
+              "unit": "sat"
+            },
+            "raw": "cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbeyJpZCI6IjAwOWExZjI5MzI1M2U0MWUiLCJhbW91bnQiOjgsIkMiOiIwM2ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmYiLCJzZWNyZXQiOiJ0ZXN0LW9ubHkifV19XSwidW5pdCI6InNhdCJ9"
+          }
+        ]
+      }
+    },
+    {
+      "input": "lightning:lnbc100n1p5pjxjk9qypqqqdqqxqrrsssp54ttukd5xxy2nmdzf864yjereuf9v3pyzl66hpqgxa0e8fvlzf6aspp5z6twjtwde82ec7wfcqw2m63v48r6fyw78753wxh7zjlvuru7tapsp6c9lq6m4d55u9jkxuqpepdknnzznfu05wl73swyn52z3pnkzyxrlkqf3t5jkw2hq7ukasuh5wgazvfwkkzrf0aqk4k0zluzu4rx8wqq8sut0l",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "lightning",
+            "invoice": "lnbc100n1p5pjxjk9qypqqqdqqxqrrsssp54ttukd5xxy2nmdzf864yjereuf9v3pyzl66hpqgxa0e8fvlzf6aspp5z6twjtwde82ec7wfcqw2m63v48r6fyw78753wxh7zjlvuru7tapsp6c9lq6m4d55u9jkxuqpepdknnzznfu05wl73swyn52z3pnkzyxrlkqf3t5jkw2hq7ukasuh5wgazvfwkkzrf0aqk4k0zluzu4rx8wqq8sut0l",
+            "parsed": {
+              "paymentRequest": "lnbc100n1p5pjxjk9qypqqqdqqxqrrsssp54ttukd5xxy2nmdzf864yjereuf9v3pyzl66hpqgxa0e8fvlzf6aspp5z6twjtwde82ec7wfcqw2m63v48r6fyw78753wxh7zjlvuru7tapsp6c9lq6m4d55u9jkxuqpepdknnzznfu05wl73swyn52z3pnkzyxrlkqf3t5jkw2hq7ukasuh5wgazvfwkkzrf0aqk4k0zluzu4rx8wqq8sut0l",
+              "description": "",
+              "amount": 10000,
+              "timestamp": 1746475606,
+              "expiry": 1746479206,
+              "paymentHash": "1696e92dcdc9d59c79c9c01cadea2ca9c7a491de3fa9171afe14bece0f9e5f43"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": "cashuAinvalid lnbcno",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "text",
+            "value": "cashuAinvalid lnbcno"
+          }
+        ]
+      }
+    }
+  ],
+  "extended": [
+    {
+      "input": "#tip cashu:cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbeyJpZCI6IjAwOWExZjI5MzI1M2U0MWUiLCJhbW91bnQiOjgsIkMiOiIwM2ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmYiLCJzZWNyZXQiOiJ0ZXN0LW9ubHkifV19XSwidW5pdCI6InNhdCJ9 lightning:lnbc100n1p5pjxjk9qypqqqdqqxqrrsssp54ttukd5xxy2nmdzf864yjereuf9v3pyzl66hpqgxa0e8fvlzf6aspp5z6twjtwde82ec7wfcqw2m63v48r6fyw78753wxh7zjlvuru7tapsp6c9lq6m4d55u9jkxuqpepdknnzznfu05wl73swyn52z3pnkzyxrlkqf3t5jkw2hq7ukasuh5wgazvfwkkzrf0aqk4k0zluzu4rx8wqq8sut0l",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "hashtag",
+            "name": "tip",
+            "hashtag": "tip"
+          },
+          {
+            "type": "text",
+            "value": " "
+          },
+          {
+            "type": "cashu",
+            "token": {
+              "mint": "https://mint.example",
+              "proofs": [
+                {
+                  "id": "009a1f293253e41e",
+                  "amount": "8",
+                  "C": "03ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                  "secret": "test-only"
+                }
+              ],
+              "unit": "sat"
+            },
+            "raw": "cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbeyJpZCI6IjAwOWExZjI5MzI1M2U0MWUiLCJhbW91bnQiOjgsIkMiOiIwM2ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmYiLCJzZWNyZXQiOiJ0ZXN0LW9ubHkifV19XSwidW5pdCI6InNhdCJ9"
+          },
+          {
+            "type": "text",
+            "value": " "
+          },
+          {
+            "type": "lightning",
+            "invoice": "lnbc100n1p5pjxjk9qypqqqdqqxqrrsssp54ttukd5xxy2nmdzf864yjereuf9v3pyzl66hpqgxa0e8fvlzf6aspp5z6twjtwde82ec7wfcqw2m63v48r6fyw78753wxh7zjlvuru7tapsp6c9lq6m4d55u9jkxuqpepdknnzznfu05wl73swyn52z3pnkzyxrlkqf3t5jkw2hq7ukasuh5wgazvfwkkzrf0aqk4k0zluzu4rx8wqq8sut0l",
+            "parsed": {
+              "paymentRequest": "lnbc100n1p5pjxjk9qypqqqdqqxqrrsssp54ttukd5xxy2nmdzf864yjereuf9v3pyzl66hpqgxa0e8fvlzf6aspp5z6twjtwde82ec7wfcqw2m63v48r6fyw78753wxh7zjlvuru7tapsp6c9lq6m4d55u9jkxuqpepdknnzznfu05wl73swyn52z3pnkzyxrlkqf3t5jkw2hq7ukasuh5wgazvfwkkzrf0aqk4k0zluzu4rx8wqq8sut0l",
+              "description": "",
+              "amount": 10000,
+              "timestamp": 1746475606,
+              "expiry": 1746479206,
+              "paymentHash": "1696e92dcdc9d59c79c9c01cadea2ca9c7a491de3fa9171afe14bece0f9e5f43"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "markdown": [
+    {
+      "input": "blossom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?xs=1.example&as=3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d&xs=2.example&sz=123",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "paragraph",
+            "children": [
+              {
+                "type": "link",
+                "data": {
+                  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ext": "webp",
+                  "size": 123,
+                  "servers": [
+                    "1.example",
+                    "2.example"
+                  ],
+                  "authors": [
+                    "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+                  ]
+                },
+                "url": "blossom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?xs=1.example&as=3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d&xs=2.example&sz=123",
+                "children": [
+                  {
+                    "type": "text",
+                    "value": "blossom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?xs=1.example&as=3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d&xs=2.example&sz=123"
+                  }
+                ]
+              }
+            ],
+            "position": {
+              "start": {
+                "line": 1,
+                "column": 1,
+                "offset": 0
+              },
+              "end": {
+                "line": 1,
+                "column": 179,
+                "offset": 178
+              }
+            }
+          }
+        ],
+        "position": {
+          "start": {
+            "line": 1,
+            "column": 1,
+            "offset": 0
+          },
+          "end": {
+            "line": 1,
+            "column": 179,
+            "offset": 178
+          }
+        }
+      }
+    },
+    {
+      "input": "**nostr:npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6**",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "paragraph",
+            "children": [
+              {
+                "type": "strong",
+                "children": [
+                  {
+                    "type": "link",
+                    "data": {
+                      "type": "npub",
+                      "data": "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+                    },
+                    "children": [],
+                    "url": "nostr:npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+                  }
+                ],
+                "position": {
+                  "start": {
+                    "line": 1,
+                    "column": 1,
+                    "offset": 0
+                  },
+                  "end": {
+                    "line": 1,
+                    "column": 74,
+                    "offset": 73
+                  }
+                }
+              }
+            ],
+            "position": {
+              "start": {
+                "line": 1,
+                "column": 1,
+                "offset": 0
+              },
+              "end": {
+                "line": 1,
+                "column": 74,
+                "offset": 73
+              }
+            }
+          }
+        ],
+        "position": {
+          "start": {
+            "line": 1,
+            "column": 1,
+            "offset": 0
+          },
+          "end": {
+            "line": 1,
+            "column": 74,
+            "offset": 73
+          }
+        }
+      }
+    },
+    {
+      "input": "Hi cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbeyJpZCI6IjAwOWExZjI5MzI1M2U0MWUiLCJhbW91bnQiOjgsIkMiOiIwM2ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmYiLCJzZWNyZXQiOiJ0ZXN0LW9ubHkifV19XSwidW5pdCI6InNhdCJ9",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "paragraph",
+            "children": [
+              {
+                "type": "text",
+                "value": "Hi "
+              },
+              {
+                "type": "link",
+                "data": {
+                  "token": {
+                    "mint": "https://mint.example",
+                    "proofs": [
+                      {
+                        "id": "009a1f293253e41e",
+                        "amount": "8",
+                        "C": "03ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                        "secret": "test-only"
+                      }
+                    ],
+                    "unit": "sat"
+                  },
+                  "raw": "cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbeyJpZCI6IjAwOWExZjI5MzI1M2U0MWUiLCJhbW91bnQiOjgsIkMiOiIwM2ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmYiLCJzZWNyZXQiOiJ0ZXN0LW9ubHkifV19XSwidW5pdCI6InNhdCJ9"
+                },
+                "url": "cashu:cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbeyJpZCI6IjAwOWExZjI5MzI1M2U0MWUiLCJhbW91bnQiOjgsIkMiOiIwM2ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmYiLCJzZWNyZXQiOiJ0ZXN0LW9ubHkifV19XSwidW5pdCI6InNhdCJ9",
+                "children": [
+                  {
+                    "type": "text",
+                    "value": "cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbeyJpZCI6IjAwOWExZjI5MzI1M2U0MWUiLCJhbW91bnQiOjgsIkMiOiIwM2ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmYiLCJzZWNyZXQiOiJ0ZXN0LW9ubHkifV19XSwidW5pdCI6InNhdCJ9"
+                  }
+                ]
+              }
+            ],
+            "position": {
+              "start": {
+                "line": 1,
+                "column": 1,
+                "offset": 0
+              },
+              "end": {
+                "line": 1,
+                "column": 274,
+                "offset": 273
+              }
+            }
+          }
+        ],
+        "position": {
+          "start": {
+            "line": 1,
+            "column": 1,
+            "offset": 0
+          },
+          "end": {
+            "line": 1,
+            "column": 274,
+            "offset": 273
+          }
+        }
+      }
+    },
+    {
+      "input": "plain text",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "paragraph",
+            "children": [
+              {
+                "type": "text",
+                "value": "plain text",
+                "position": {
+                  "start": {
+                    "line": 1,
+                    "column": 1,
+                    "offset": 0
+                  },
+                  "end": {
+                    "line": 1,
+                    "column": 11,
+                    "offset": 10
+                  }
+                }
+              }
+            ],
+            "position": {
+              "start": {
+                "line": 1,
+                "column": 1,
+                "offset": 0
+              },
+              "end": {
+                "line": 1,
+                "column": 11,
+                "offset": 10
+              }
+            }
+          }
+        ],
+        "position": {
+          "start": {
+            "line": 1,
+            "column": 1,
+            "offset": 0
+          },
+          "end": {
+            "line": 1,
+            "column": 11,
+            "offset": 10
+          }
+        }
+      }
+    },
+    {
+      "input": "💡 #hello",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "paragraph",
+            "children": [
+              {
+                "type": "text",
+                "value": "💡 #hello",
+                "position": {
+                  "start": {
+                    "line": 1,
+                    "column": 1,
+                    "offset": 0
+                  },
+                  "end": {
+                    "line": 1,
+                    "column": 10,
+                    "offset": 9
+                  }
+                }
+              }
+            ],
+            "position": {
+              "start": {
+                "line": 1,
+                "column": 1,
+                "offset": 0
+              },
+              "end": {
+                "line": 1,
+                "column": 10,
+                "offset": 9
+              }
+            }
+          }
+        ],
+        "position": {
+          "start": {
+            "line": 1,
+            "column": 1,
+            "offset": 0
+          },
+          "end": {
+            "line": 1,
+            "column": 10,
+            "offset": 9
+          }
+        }
+      }
+    },
+    {
+      "input": "é日 💡 hi\n\n# Добрый день 世界",
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "paragraph",
+            "children": [
+              {
+                "type": "text",
+                "value": "é日 💡 hi",
+                "position": {
+                  "start": {
+                    "line": 1,
+                    "column": 1,
+                    "offset": 0
+                  },
+                  "end": {
+                    "line": 1,
+                    "column": 9,
+                    "offset": 8
+                  }
+                }
+              }
+            ],
+            "position": {
+              "start": {
+                "line": 1,
+                "column": 1,
+                "offset": 0
+              },
+              "end": {
+                "line": 1,
+                "column": 9,
+                "offset": 8
+              }
+            }
+          },
+          {
+            "type": "heading",
+            "depth": 1,
+            "children": [
+              {
+                "type": "text",
+                "value": "Добрый день 世界",
+                "position": {
+                  "start": {
+                    "line": 3,
+                    "column": 3,
+                    "offset": 12
+                  },
+                  "end": {
+                    "line": 3,
+                    "column": 17,
+                    "offset": 26
+                  }
+                }
+              }
+            ],
+            "position": {
+              "start": {
+                "line": 3,
+                "column": 1,
+                "offset": 10
+              },
+              "end": {
+                "line": 3,
+                "column": 17,
+                "offset": 26
+              }
+            }
+          }
+        ],
+        "position": {
+          "start": {
+            "line": 1,
+            "column": 1,
+            "offset": 0
+          },
+          "end": {
+            "line": 3,
+            "column": 17,
+            "offset": 26
+          }
+        }
+      }
+    }
+  ],
+  "truncate": [
+    {
+      "input": "hello #Nostr more",
+      "limit": 7,
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "text",
+            "value": "hello "
+          }
+        ],
+        "truncated": true
+      }
+    },
+    {
+      "input": "abcde\nmore",
+      "limit": 3,
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "text",
+            "value": "abcde"
+          }
+        ],
+        "truncated": true
+      }
+    },
+    {
+      "input": "x💜yz",
+      "limit": 3,
+      "output": {
+        "type": "root",
+        "children": [
+          {
+            "type": "text",
+            "value": "x💜"
+          }
+        ],
+        "truncated": true
+      }
+    },
+    {
+      "input": "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6",
+      "limit": 9,
+      "output": {
+        "type": "root",
+        "children": [],
+        "truncated": true
+      }
+    }
+  ],
+  "media": [
+    {
+      "input": "https://EXAMPLE.com:443/a//aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg https://img.example/path?hash=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "output": [
+        {
+          "url": "https://example.com/a//aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    }
+  ],
+  "samples": {
+    "marks": [
+      " ",
+      "\t",
+      "\n",
+      "\r\n",
+      "﻿",
+      "",
+      ":",
+      ";",
+      "。",
+      "！",
+      "。",
+      "🚀",
+      "🎉",
+      "#",
+      "💡",
+      "&",
+      "$",
+      ",",
+      "*",
+      "/",
+      "\\",
+      "...",
+      ".",
+      "_",
+      "-",
+      "—",
+      "?",
+      "!",
+      "#tag",
+      "世界",
+      "](",
+      "[",
+      "(",
+      "3",
+      "a",
+      "A",
+      "ñ",
+      "👩‍👩‍👦",
+      "💡",
+      "🇫🇷",
+      "¿",
+      "’",
+      "“",
+      "”",
+      "ぁ",
+      " ",
+      " ",
+      "\n",
+      "  ",
+      " ("
+    ],
+    "words": [
+      "#Nostr",
+      "#Привіт",
+      "#नमस्ते",
+      "#café",
+      "#🎨",
+      "#こんにちは",
+      "#世界",
+      "#नमस्ते",
+      "#Διασύνδεση",
+      "#Á",
+      "###",
+      "🍎",
+      "123",
+      "wss://foo.bar/#test",
+      "ftp://server.org/dir#tag",
+      "https://localhost:9000/#hash",
+      "https://example.com/image.jpg",
+      "http://example.org/1.png",
+      "https://site.test/?a=2,b=3",
+      "https://example.com/abc#foo",
+      "https://example.com:123456/path",
+      "https://example.net:443//site",
+      "http://127.0.0.1:8080/path",
+      "https://test.site/été",
+      "https://site.test/中文",
+      "#123",
+      "tag",
+      "test",
+      "https://abc.co/",
+      "https://abc.com?filename=test.bmp",
+      "nostr:npub1424242424242424242424242424242424242424242424242424qamrcaj",
+      "note1hwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwashyvgw5",
+      "nprofile1qqsvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenqwk7vkm",
+      "naddr1qvzqqqr4gupzphwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwaqqpkvmm05jvtp7",
+      "nevent1qqswamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamskernag",
+      "blossom:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.png?xs=cdn.example",
+      "blossom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf",
+      ":smile:",
+      ":cat:",
+      ":smile::cat:",
+      ":a-b:",
+      "cashuBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "lnbc1234abc"
+    ],
+    "event": {
+      "kind": 1,
+      "created_at": 1700000000,
+      "content": "",
+      "tags": [
+        [
+          "t",
+          "nostr"
+        ],
+        [
+          "emoji",
+          "smile",
+          "https://cdn.site/smile.png"
+        ]
+      ]
+    },
+    "batchSize": 250,
+    "batches": [
+      {
+        "seed": 931,
+        "sha256": "3959a22e5ec45f189e1cfc21654064974952d440b8b12c54da5b770d23c76469"
+      },
+      {
+        "seed": 1175633725,
+        "sha256": "03059d87ce87514044ccd3f2994a0e305916e0c129305e24bd1caa3967bb2f97"
+      },
+      {
+        "seed": 1759783976,
+        "sha256": "b913a4baae708b222ea13e4a4db105e7434081b1f8f9973a7bf1c8fa8b0762e0"
+      },
+      {
+        "seed": 908808795,
+        "sha256": "3dbeb0dfa6bac29843292f908a46083d04325f27683816013d8fd939953d5061"
+      },
+      {
+        "seed": 945810071,
+        "sha256": "2d8c4395032fcfa4cb9e5623fecb59c7d9dc95dfe1e524f21366d8e13ae3521a"
+      },
+      {
+        "seed": 1814865166,
+        "sha256": "eb36d1d8a95e8688449dd1d381fe9587490be34b6dab716dcafeb2db4f800cd7"
+      },
+      {
+        "seed": 630866362,
+        "sha256": "d8bf54b4c16b205b17c274ba42d806c4b90cfe39a6d62603426a8fb94e006e8d"
+      },
+      {
+        "seed": 122764858,
+        "sha256": "fcbb55153b012faae879f09691320dab9c5711196675a201f392839e64bb0a2c"
+      },
+      {
+        "seed": 1795069657,
+        "sha256": "05184c8c066813d77ec238775c79ccfd840b8160fb4a58de76ef5fec006ea9c6"
+      },
+      {
+        "seed": 1405268297,
+        "sha256": "597c7935108251d47b2e0591fbbcd6222cea3af9ec3aea6a0920167f065d5977"
+      },
+      {
+        "seed": 405151749,
+        "sha256": "e0afc0c8de59efac89f9c84ae8e43e211261753c37ecf17c1c2383c68e1bcec1"
+      },
+      {
+        "seed": 1851630614,
+        "sha256": "b8a0212ffcbd2499b2083b61bc367c866ba11ff844934b39b88c1e8b739d3166"
+      },
+      {
+        "seed": 57444443,
+        "sha256": "8e9f0dc4180f908b62e0c09f080456b41f5987587a999b9768fd49f7b9c68161"
+      },
+      {
+        "seed": 421049881,
+        "sha256": "81d7ad4d5139e3515b03d279ebbb2ba7b0246257c692d29bf068e9ce4136607c"
+      },
+      {
+        "seed": 510276898,
+        "sha256": "0aadd8f761a97cd362c1070ea2719cd424adb5d158f9a63360962d1235b70f66"
+      },
+      {
+        "seed": 1079904711,
+        "sha256": "e616655378811fdb04e9ee6c19e6cd28b8657af0a34ae665a6bae1c5743266f8"
+      },
+      {
+        "seed": 868395408,
+        "sha256": "1298ad2fad2fff39f6f090e7806af0f788640da3d417a85764ff2b704ee64db0"
+      },
+      {
+        "seed": 1496908893,
+        "sha256": "262f10386e9722bb17822b4422ddb1712175ee09ea58811f1765459816bc2d94"
+      },
+      {
+        "seed": 120994638,
+        "sha256": "692f0ac80cbca8ec6be8c83815528f1499c99b964c0c0edd5a5228c2f3502dda"
+      },
+      {
+        "seed": 1163441393,
+        "sha256": "ce2ea357a0902858ab19c3c6add95c806bfb6a61c597e7836a014d00a2ed9856"
+      },
+      {
+        "seed": 122144715,
+        "sha256": "fbef80f3f39fa0f599314ef8ad0fa7154a0aaea6ba401c3a1d99a2758a12879f"
+      },
+      {
+        "seed": 1401797257,
+        "sha256": "9e3e0c9306ee0ebe3a7c0ee585fbf4d5b43be29d1962a7fa796d1e4a1643b5f4"
+      },
+      {
+        "seed": 1217480180,
+        "sha256": "6d1f06f4cc1e4944dd9025a35476f47577ea6a7600fc424a92b8974d9ea0e0c0"
+      },
+      {
+        "seed": 846405872,
+        "sha256": "4cd3770a579c998876b51801f72aff37fe2a1b765e41dff90d25d40a003469e7"
+      },
+      {
+        "seed": 855611003,
+        "sha256": "f4d66a5658a7287949788cc1d6d0cba84e85ba14508b427d6ee95d7f094f3ec2"
+      },
+      {
+        "seed": 212981291,
+        "sha256": "cd833e2f5dcd6c5fcd32c1b8fea6daedba2b699610934923c2a17c06bf677b66"
+      },
+      {
+        "seed": 1137411225,
+        "sha256": "64e6f14bae5afa6774a1ea6094d679d1fbd369d36c2193a1e14d507573ff77fc"
+      },
+      {
+        "seed": 1230833092,
+        "sha256": "7292a142d594e735a3a234970604472bf3b7d660790a1c70b42c12985b77781c"
+      },
+      {
+        "seed": 839805280,
+        "sha256": "56e7cfeac7c2e2312d8a1da9502d1f2178c67f8264903a5d8261fd7da63e12b2"
+      },
+      {
+        "seed": 472613036,
+        "sha256": "aad9178738187e0a97a25dd1d946996b34d52120f81de439a8f2555d3d4aefd5"
+      },
+      {
+        "seed": 1604537661,
+        "sha256": "00f42c82d37aad960d58ce778052197f0c543206443e97b41579d90f96d50948"
+      },
+      {
+        "seed": 2108003749,
+        "sha256": "eba92687e26c21d4f2489b311b4256b5a21db4e27e317bd54c62843519c6fe9d"
+      },
+      {
+        "seed": 359322394,
+        "sha256": "0b620c4c9ac71738e52056adac74c7ff9ae16dcdbf53e4e3d7a2d3955e50b93f"
+      },
+      {
+        "seed": 1463807749,
+        "sha256": "daac5338f32f287b029e283dbbe8fb5c257fb77431364cdb942d2460b62b1677"
+      },
+      {
+        "seed": 1150323802,
+        "sha256": "7da42fa60664036408379ca3a15539206e781d88ae07b8387128405e2941e0f4"
+      },
+      {
+        "seed": 26797092,
+        "sha256": "c1c5d3c749160592293ff41d1e39010bae4549693a80041bc68060ba2ea6e34f"
+      },
+      {
+        "seed": 1194102599,
+        "sha256": "5e4474c1ebf3a6a3a60494aa3bf1e626dd2d516a4e93d30a80cc8a4cc56ad16b"
+      },
+      {
+        "seed": 1925333706,
+        "sha256": "27d02ade7cb28478baa3f93a01bda69408d4f43f937fe063566cda3c844e3c27"
+      },
+      {
+        "seed": 1040099940,
+        "sha256": "2f1a4893a566b261fd6f85ff3b1fcb5814104356e22021911b94edb29b4f1d19"
+      },
+      {
+        "seed": 1385062430,
+        "sha256": "4d971752dedcdad0411e3e8bbe29e6dbeff2d0cc8ac528b1792dec951b05c430"
+      },
+      {
+        "seed": 650634174,
+        "sha256": "e04fcf41982e433bb9935a9994b72bf381c2f67f91b807eef4a20eaf99cadbcf"
+      },
+      {
+        "seed": 1558950025,
+        "sha256": "794be0ada2caeba4d7959ef4196371b8c3cd5f8a6d94c38b23220a2a958ea19b"
+      },
+      {
+        "seed": 429312453,
+        "sha256": "76931561be666d19b4897acd9e4773f8eadfcb971e7c4025b3bae46d9d16d6b9"
+      },
+      {
+        "seed": 1830128085,
+        "sha256": "d7eafbc509d342509348d3b21cfb59ed5d48613505e3f6a54a8f2965eef9916f"
+      },
+      {
+        "seed": 1793317918,
+        "sha256": "45c1096658bf6ec87769f3351080efcb62096abfa2693a520a69c107869853c8"
+      },
+      {
+        "seed": 1392673795,
+        "sha256": "d02e8f84378bd34423a67d32c537a65154526f918200e49b27b1f644c37f3538"
+      },
+      {
+        "seed": 1570530272,
+        "sha256": "3f884fdd9d921eb848314cd7122c817a010d476754bc46fb60240d1005b5a47f"
+      },
+      {
+        "seed": 94388112,
+        "sha256": "b249bc94d64e78fd0af153755dd547a650b6281c52e3699f36badc539b4c4d75"
+      }
+    ]
+  }
+}

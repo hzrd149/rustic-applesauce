@@ -63,9 +63,9 @@ impl<T: Clone + Send + 'static> Multicast<T> {
   ///
   /// # Panics
   ///
-  /// Panics if `capacity` is zero.
+  /// Panics if `capacity` is outside the channel limits.
   pub(crate) fn new(capacity: usize) -> Self {
-    Self::try_new(capacity).expect("multicast capacity must be non-zero")
+    Self::try_new(capacity).expect("invalid multicast capacity")
   }
 
   /// Publishes a value, returning how many subscribers it reached.
@@ -192,9 +192,9 @@ impl<T: Clone + Send + 'static> Replay<T> {
   ///
   /// # Panics
   ///
-  /// Panics if `depth` or `live_capacity` is zero.
+  /// Panics if `depth` or `live_capacity` is outside the channel limits.
   pub(crate) fn new(depth: usize, live_capacity: usize) -> Self {
-    Self::try_new(depth, live_capacity).expect("replay capacities must be non-zero")
+    Self::try_new(depth, live_capacity).expect("invalid replay capacity")
   }
 
   /// Publishes a value, retaining it and returning how many subscribers it reached.
@@ -232,11 +232,35 @@ mod tests {
 
   #[test]
   fn multicast_rejects_zero_capacity_without_unwinding() {
-    assert!(matches!(
-      Multicast::<u8>::try_new(0),
-      Err(CapacityError::Zero)
-    ));
+    assert_eq!(Multicast::<u8>::try_new(0).err(), Some(CapacityError::Zero));
+    assert_eq!(
+      Multicast::<u8>::try_new(usize::MAX).err(),
+      Some(CapacityError::TooLarge)
+    );
     assert!(Multicast::<u8>::try_new(1).is_ok());
+  }
+
+  #[test]
+  fn replay_validates_both_capacities_and_tracks_open_views() {
+    assert_eq!(
+      Replay::<u8>::try_new(usize::MAX, 1).err(),
+      Some(CapacityError::TooLarge)
+    );
+    assert_eq!(
+      Replay::<u8>::try_new(1, usize::MAX).err(),
+      Some(CapacityError::TooLarge)
+    );
+    assert_eq!(Replay::<u8>::try_new(0, 1).err(), Some(CapacityError::Zero));
+    assert_eq!(Replay::<u8>::try_new(1, 0).err(), Some(CapacityError::Zero));
+    let replay = Replay::<u8>::try_new(1, 1).unwrap();
+    let first = replay.subscribe();
+    let second = replay.clone().subscribe();
+    assert_eq!(replay.send(7), 2);
+    assert_eq!(replay.subscriber_count(), 2);
+    drop(first);
+    assert_eq!(replay.subscriber_count(), 1);
+    drop(second);
+    assert_eq!(replay.subscriber_count(), 0);
   }
 
   #[tokio::test]
@@ -349,13 +373,14 @@ mod tests {
     assert_eq!(source.wait_for(|value| *value == 0).await, 0);
 
     let writer = source.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
       for value in 1..=3 {
         writer.set(value);
         tokio::task::yield_now().await;
       }
     });
     assert_eq!(source.wait_for(|value| *value >= 3).await, 3);
+    task.await.unwrap();
   }
 
   #[tokio::test]

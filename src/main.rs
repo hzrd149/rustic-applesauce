@@ -1,13 +1,9 @@
 mod demos;
 
+use rustic_applesauce::relay::PoolConfig;
+
 #[tokio::main]
 async fn main() {
-  // tokio-tungstenite enables rustls without a crypto provider feature, so the
-  // process-level default must be installed before any TLS handshake happens.
-  rustls::crypto::ring::default_provider()
-    .install_default()
-    .expect("install rustls ring crypto provider");
-
   let mut args = std::env::args().skip(1);
   let demo = args.next().unwrap_or_default();
   let options: Vec<String> = args.collect();
@@ -24,7 +20,7 @@ async fn main() {
 
   match demo.as_str() {
     "relay-websocket" => demos::relay_websocket::run(endpoint, seconds).await,
-    "relay-group" => demos::relay_group::run(endpoint, count).await,
+    "relay-group" => demos::relay_group::run(endpoint, count, PoolConfig::default()).await,
     _ => {
       println!("Nostr client stream demo");
       println!();

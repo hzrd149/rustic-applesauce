@@ -1,0 +1,594 @@
+{
+  "revision": "40060f5bc374c90fc6cba60fed01029f4f24b78a",
+  "core_exports": [
+    "AsyncDeleteManager",
+    "AsyncEventStore",
+    "AsyncRumorStore",
+    "BehaviorSubject",
+    "CASTS_SYMBOL",
+    "CAST_FAILURES_SYMBOL",
+    "CAST_REF_SYMBOL",
+    "DeleteFactory",
+    "DeleteManager",
+    "EventCast",
+    "EventFactory",
+    "EventMemory",
+    "EventModels",
+    "EventStore",
+    "ExpirationManager",
+    "Factories",
+    "Helpers",
+    "MailboxesFactory",
+    "Models",
+    "Observable",
+    "Operations",
+    "OptimisticEventVerifier",
+    "ProfileFactory",
+    "PubkeyCast",
+    "ReplaySubject",
+    "RumorStore",
+    "Subject",
+    "TimeoutError",
+    "User",
+    "blankEventTemplate",
+    "castEvent",
+    "castPubkey",
+    "castUser",
+    "catchErrorInline",
+    "chainable",
+    "combineLatest",
+    "combineLatestBy",
+    "combineLatestByIndex",
+    "combineLatestByKey",
+    "combineLatestByValue",
+    "defined",
+    "disableLoggerColors",
+    "disableLoggerNamespaces",
+    "enableLoggerColors",
+    "enableLoggerNamespaces",
+    "filterDuplicateEvents",
+    "filterOptimalRelays",
+    "firstValueFrom",
+    "getLoggerNamespaces",
+    "getLoggerSink",
+    "getObservableValue",
+    "ignoreBlacklistedRelays",
+    "includeFallbackRelays",
+    "includeMailboxes",
+    "isLoggerColorsEnabled",
+    "isLoggerNamespaceEnabled",
+    "lastValueFrom",
+    "logger",
+    "mapEventsToStore",
+    "mapEventsToTimeline",
+    "merge",
+    "performCast",
+    "restoreEncryptedContentFromCache",
+    "setLoggerSink",
+    "simpleTimeout",
+    "timeoutWithIgnore",
+    "toEventTemplate",
+    "watchEventUpdates",
+    "watchEventsUpdates",
+    "watchTimelineUpdates",
+    "withImmediateValueOrDefault"
+  ],
+  "common_exports": [
+    "Casts",
+    "Factories",
+    "Helpers",
+    "Models",
+    "Observable",
+    "Operations"
+  ],
+  "models": [
+    "ContactsModel",
+    "EncryptedContentModel",
+    "EventModel",
+    "FiltersModel",
+    "HiddenContactsModel",
+    "MailboxesModel",
+    "OutboxModel",
+    "ProfileModel",
+    "PublicContactsModel",
+    "ReplaceableModel",
+    "TimelineModel"
+  ],
+  "inputs": {
+    "initial": {
+      "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+      "kind": 1,
+      "created_at": 2,
+      "content": "first",
+      "tags": [],
+      "id": "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201",
+      "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "steps": [
+      {
+        "pubkey": "2222222222222222222222222222222222222222222222222222222222222222",
+        "kind": 1,
+        "created_at": 1,
+        "content": "late",
+        "tags": [],
+        "id": "eab4cfc6830ef7b985619a865d131a1da53bae38823b0018e8c1331d31624440",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "3333333333333333333333333333333333333333333333333333333333333333",
+        "kind": 1,
+        "created_at": 2,
+        "content": "equal time",
+        "tags": [],
+        "id": "404bad5598eab73dd5b1217b03b541c788836af439f3a031f91e4a9ba643a032",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "3333333333333333333333333333333333333333333333333333333333333333",
+        "kind": 1,
+        "created_at": 2,
+        "content": "equal time",
+        "tags": [],
+        "id": "404bad5598eab73dd5b1217b03b541c788836af439f3a031f91e4a9ba643a032",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 0,
+        "created_at": 3,
+        "content": "{\"name\":\"Ada\",\"website\":\"ada.example.com\"}",
+        "tags": [],
+        "id": "892d856f8a435115f0f5311782f0df7e4a8e8994ae9e26fd8d4a153a47538bd0",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 0,
+        "created_at": 4,
+        "content": "bad profile",
+        "tags": [],
+        "id": "ed5959f11c83a3ec37e1baf739ab812ebf19b9ad4cb7e185cac6c494344ac628",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 0,
+        "created_at": 5,
+        "content": "{\"name\":\"Jo\"}",
+        "tags": [],
+        "id": "59634561e187297a397eb2addea3c0a27076d091b865795481ed96ad718e7b76",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 3,
+        "created_at": 6,
+        "content": "ciphertext",
+        "tags": [
+          [
+            "p",
+            "2222222222222222222222222222222222222222222222222222222222222222"
+          ]
+        ],
+        "id": "cace4a27723758109ad4ee5c2974e8e6083415489b13cd0cc2390a4dfd02b92f",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "2222222222222222222222222222222222222222222222222222222222222222",
+        "kind": 10002,
+        "created_at": 7,
+        "content": "",
+        "tags": [
+          [
+            "r",
+            "wss://read.example.com/",
+            "read"
+          ],
+          [
+            "r",
+            "wss://blocked.example.com/",
+            "write"
+          ],
+          [
+            "r",
+            "wss://both.example.com/"
+          ]
+        ],
+        "id": "8f181a1165f70e05762cbbd662d8bb1378501295c48de99738485235319c90bd",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      }
+    ],
+    "hidden": [
+      [
+        "p",
+        "3333333333333333333333333333333333333333333333333333333333333333"
+      ]
+    ]
+  },
+  "results": {
+    "EventModel": [
+      null,
+      "eab4cfc6830ef7b985619a865d131a1da53bae38823b0018e8c1331d31624440",
+      null
+    ],
+    "FiltersModel": [
+      "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201",
+      "eab4cfc6830ef7b985619a865d131a1da53bae38823b0018e8c1331d31624440",
+      "404bad5598eab73dd5b1217b03b541c788836af439f3a031f91e4a9ba643a032"
+    ],
+    "FiltersModel:live": [
+      "eab4cfc6830ef7b985619a865d131a1da53bae38823b0018e8c1331d31624440",
+      "404bad5598eab73dd5b1217b03b541c788836af439f3a031f91e4a9ba643a032"
+    ],
+    "ReplaceableModel": [
+      null,
+      "892d856f8a435115f0f5311782f0df7e4a8e8994ae9e26fd8d4a153a47538bd0",
+      "ed5959f11c83a3ec37e1baf739ab812ebf19b9ad4cb7e185cac6c494344ac628",
+      "59634561e187297a397eb2addea3c0a27076d091b865795481ed96ad718e7b76",
+      null
+    ],
+    "TimelineModel": [
+      [
+        "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201"
+      ],
+      [
+        "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201",
+        "eab4cfc6830ef7b985619a865d131a1da53bae38823b0018e8c1331d31624440"
+      ],
+      [
+        "404bad5598eab73dd5b1217b03b541c788836af439f3a031f91e4a9ba643a032",
+        "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201",
+        "eab4cfc6830ef7b985619a865d131a1da53bae38823b0018e8c1331d31624440"
+      ],
+      [
+        "892d856f8a435115f0f5311782f0df7e4a8e8994ae9e26fd8d4a153a47538bd0",
+        "404bad5598eab73dd5b1217b03b541c788836af439f3a031f91e4a9ba643a032",
+        "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201",
+        "eab4cfc6830ef7b985619a865d131a1da53bae38823b0018e8c1331d31624440"
+      ],
+      [
+        "ed5959f11c83a3ec37e1baf739ab812ebf19b9ad4cb7e185cac6c494344ac628",
+        "404bad5598eab73dd5b1217b03b541c788836af439f3a031f91e4a9ba643a032",
+        "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201",
+        "eab4cfc6830ef7b985619a865d131a1da53bae38823b0018e8c1331d31624440"
+      ],
+      [
+        "59634561e187297a397eb2addea3c0a27076d091b865795481ed96ad718e7b76",
+        "404bad5598eab73dd5b1217b03b541c788836af439f3a031f91e4a9ba643a032",
+        "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201",
+        "eab4cfc6830ef7b985619a865d131a1da53bae38823b0018e8c1331d31624440"
+      ],
+      [
+        "59634561e187297a397eb2addea3c0a27076d091b865795481ed96ad718e7b76",
+        "404bad5598eab73dd5b1217b03b541c788836af439f3a031f91e4a9ba643a032",
+        "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201"
+      ],
+      [
+        "404bad5598eab73dd5b1217b03b541c788836af439f3a031f91e4a9ba643a032",
+        "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201"
+      ]
+    ],
+    "ProfileModel": [
+      {
+        "name": "Ada",
+        "website": "https://ada.example.com"
+      },
+      {
+        "name": "Jo"
+      }
+    ],
+    "ContactsModel": [
+      [],
+      [
+        [
+          "2222222222222222222222222222222222222222222222222222222222222222",
+          []
+        ]
+      ],
+      [
+        [
+          "2222222222222222222222222222222222222222222222222222222222222222",
+          []
+        ],
+        [
+          "3333333333333333333333333333333333333333333333333333333333333333",
+          []
+        ]
+      ],
+      [
+        [
+          "2222222222222222222222222222222222222222222222222222222222222222",
+          []
+        ],
+        [
+          "3333333333333333333333333333333333333333333333333333333333333333",
+          []
+        ]
+      ]
+    ],
+    "PublicContactsModel": [
+      null,
+      [
+        [
+          "2222222222222222222222222222222222222222222222222222222222222222",
+          []
+        ]
+      ]
+    ],
+    "HiddenContactsModel": [
+      null,
+      "locked",
+      [
+        [
+          "3333333333333333333333333333333333333333333333333333333333333333",
+          []
+        ]
+      ],
+      [
+        [
+          "3333333333333333333333333333333333333333333333333333333333333333",
+          []
+        ]
+      ]
+    ],
+    "EncryptedContentModel": [
+      null,
+      null,
+      "[[\"p\",\"3333333333333333333333333333333333333333333333333333333333333333\"]]",
+      null
+    ],
+    "MailboxesModel": [
+      null,
+      {
+        "inboxes": [
+          "wss://read.example.com/",
+          "wss://both.example.com/"
+        ],
+        "outboxes": [
+          "wss://blocked.example.com/",
+          "wss://both.example.com/"
+        ]
+      }
+    ],
+    "OutboxModel": [
+      [],
+      [
+        [
+          "2222222222222222222222222222222222222222222222222222222222222222",
+          []
+        ]
+      ],
+      [
+        [
+          "2222222222222222222222222222222222222222222222222222222222222222",
+          [
+            "wss://both.example.com/"
+          ]
+        ]
+      ],
+      [
+        [
+          "2222222222222222222222222222222222222222222222222222222222222222",
+          [
+            "wss://both.example.com/"
+          ]
+        ],
+        [
+          "3333333333333333333333333333333333333333333333333333333333333333",
+          []
+        ]
+      ],
+      [
+        [
+          "2222222222222222222222222222222222222222222222222222222222222222",
+          [
+            "wss://both.example.com/"
+          ]
+        ],
+        [
+          "3333333333333333333333333333333333333333333333333333333333333333",
+          []
+        ]
+      ]
+    ]
+  },
+  "pointers": {
+    "events": [
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 1,
+        "created_at": 2,
+        "content": "first",
+        "tags": [],
+        "id": "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 0,
+        "created_at": 3,
+        "content": "{\"name\":\"Ada\",\"website\":\"ada.example.com\"}",
+        "tags": [],
+        "id": "892d856f8a435115f0f5311782f0df7e4a8e8994ae9e26fd8d4a153a47538bd0",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 0,
+        "created_at": 4,
+        "content": "bad profile",
+        "tags": [],
+        "id": "ed5959f11c83a3ec37e1baf739ab812ebf19b9ad4cb7e185cac6c494344ac628",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 0,
+        "created_at": 5,
+        "content": "{\"name\":\"Jo\"}",
+        "tags": [],
+        "id": "59634561e187297a397eb2addea3c0a27076d091b865795481ed96ad718e7b76",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 30001,
+        "created_at": 6,
+        "content": "first",
+        "tags": [
+          [
+            "d",
+            "first"
+          ]
+        ],
+        "id": "185510d22cd4db7fc3ff010927c495286973d996e57c090c2f7b0b512e0c5063",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 30001,
+        "created_at": 7,
+        "content": "second",
+        "tags": [
+          [
+            "d",
+            "second"
+          ]
+        ],
+        "id": "3d2b9869b37737dd4f5d79d3b388754511d6025cef8da491387fd0058743d853",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "2222222222222222222222222222222222222222222222222222222222222222",
+        "kind": 30001,
+        "created_at": 8,
+        "content": "other author",
+        "tags": [
+          [
+            "d",
+            "first"
+          ]
+        ],
+        "id": "adf814bd4a6c9532cd223b5c7b82b87f13bbb7dc79d7c6e20360dfc721f28b9c",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 30001,
+        "created_at": 9,
+        "content": "no identifier",
+        "tags": [],
+        "id": "daf14ce336d81be0fd545ad3d75b6b413d786677f989362163ac654d1f99f069",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": 0,
+        "created_at": 1,
+        "content": "late",
+        "tags": [],
+        "id": "61f9cf0c79b20e02c9f44115264a4217017c8e9d37846fd47abc519b127003bc",
+        "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      }
+    ],
+    "changes": [
+      {
+        "add": 0
+      },
+      {
+        "add": 1
+      },
+      {
+        "remove": 0
+      },
+      {
+        "add": 0
+      },
+      {
+        "remove": 0
+      },
+      {
+        "add": 0
+      },
+      {
+        "add": 2
+      },
+      {
+        "remove": 2
+      },
+      {
+        "add": 8
+      },
+      {
+        "add": 3
+      },
+      {
+        "remove": 8
+      },
+      {
+        "remove": 3
+      },
+      {
+        "add": 4
+      },
+      {
+        "add": 5
+      },
+      {
+        "add": 6
+      },
+      {
+        "remove": 5
+      },
+      {
+        "add": 7
+      },
+      {
+        "remove": 7
+      },
+      {
+        "remove": 4
+      }
+    ],
+    "results": {
+      "id": [
+        null,
+        "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201",
+        null,
+        "2262be1a18ca4a34a2664ccd42cf68271cec5eaa76197089f7df0aa83e058201"
+      ],
+      "profile": [
+        null,
+        "892d856f8a435115f0f5311782f0df7e4a8e8994ae9e26fd8d4a153a47538bd0",
+        "ed5959f11c83a3ec37e1baf739ab812ebf19b9ad4cb7e185cac6c494344ac628",
+        null,
+        "61f9cf0c79b20e02c9f44115264a4217017c8e9d37846fd47abc519b127003bc",
+        "59634561e187297a397eb2addea3c0a27076d091b865795481ed96ad718e7b76",
+        null
+      ],
+      "any": [
+        null,
+        "185510d22cd4db7fc3ff010927c495286973d996e57c090c2f7b0b512e0c5063",
+        "3d2b9869b37737dd4f5d79d3b388754511d6025cef8da491387fd0058743d853",
+        null,
+        "daf14ce336d81be0fd545ad3d75b6b413d786677f989362163ac654d1f99f069",
+        null
+      ],
+      "empty": [
+        null,
+        "daf14ce336d81be0fd545ad3d75b6b413d786677f989362163ac654d1f99f069",
+        null
+      ],
+      "first": [
+        null,
+        "185510d22cd4db7fc3ff010927c495286973d996e57c090c2f7b0b512e0c5063",
+        null
+      ],
+      "second": [
+        null,
+        "3d2b9869b37737dd4f5d79d3b388754511d6025cef8da491387fd0058743d853",
+        null
+      ]
+    }
+  }
+}

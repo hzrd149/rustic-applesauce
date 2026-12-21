@@ -425,16 +425,17 @@ where
 
   fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
     let this = self.get_mut();
+    if this.terminated {
+      return Poll::Ready(None);
+    }
     match this.source.as_mut().poll_next(cx) {
       Poll::Ready(Some(value)) => {
         (this.on_next)(&value);
         Poll::Ready(Some(value))
       }
       Poll::Ready(None) => {
-        if !this.terminated {
-          this.terminated = true;
-          (this.on_complete)();
-        }
+        this.terminated = true;
+        (this.on_complete)();
         Poll::Ready(None)
       }
       Poll::Pending => Poll::Pending,
@@ -681,6 +682,7 @@ where
     pin_mut!(source);
     while let Some(value) = source.next().await {
       sink.send(value);
+      tokio::task::consume_budget().await;
     }
     Ok(())
   });
@@ -702,6 +704,7 @@ where
     pin_mut!(source);
     while let Some(value) = source.next().await {
       sink.send(value);
+      tokio::task::consume_budget().await;
     }
     Ok(())
   });
@@ -724,8 +727,8 @@ where
 mod tests {
   use super::super::Multicast;
   use super::{
-    Tagged, TaggedMerge, combine_latest, dedup_lru_by, distinct_until_changed, retry, share,
-    share_replay, start_with, switch_map, tap, with_latest_from,
+    Tagged, TaggedMerge, combine_latest, dedup_lru_by, distinct_until_changed, ignore_lag, retry,
+    share, share_replay, start_with, switch_map, tap, with_latest_from,
   };
   use futures_util::{FutureExt, Stream, StreamExt, stream::iter};
   use std::sync::Arc;
@@ -745,6 +748,19 @@ mod tests {
   fn channel<T>() -> (mpsc::Sender<T>, impl Stream<Item = T>) {
     let (tx, rx) = mpsc::channel(16);
     (tx, ReceiverStream::new(rx))
+  }
+
+  #[tokio::test]
+  async fn ignoring_lag_resumes_at_the_oldest_remaining_item() {
+    let source = Multicast::new(2);
+    let mut values = ignore_lag(source.subscribe());
+    source.send(1);
+    assert_eq!(values.next().await, Some(1));
+    for value in 2..=5 {
+      source.send(value);
+    }
+    drop(source);
+    assert_eq!(values.collect::<Vec<_>>().await, [4, 5]);
   }
 
   #[tokio::test]
@@ -813,6 +829,7 @@ mod tests {
       tokio_stream::wrappers::UnboundedReceiverStream::new(right_rx),
     );
 
+    assert!(merged.next().now_or_never().is_none());
     right_tx.send(10).unwrap();
     assert_eq!(
       merged.next().await,
@@ -862,8 +879,10 @@ mod tests {
     }
 
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut merged = TaggedMerge::new();
+    let mut merged = TaggedMerge::default();
+    assert!(merged.is_empty());
     merged.insert("relay", TrackedStream(Arc::clone(&drops)));
+    assert!(merged.next().now_or_never().is_none());
     merged.insert("relay", TrackedStream(Arc::clone(&drops)));
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert!(merged.remove(&"relay"));
@@ -1070,48 +1089,63 @@ mod tests {
 
   #[tokio::test]
   async fn tap_preserves_values_and_observes_all_terminal_paths() {
-    let next = Arc::new(AtomicUsize::new(0));
-    let complete = Arc::new(AtomicUsize::new(0));
-    let cancel = Arc::new(AtomicUsize::new(0));
-    let tapped = tap(
-      iter([Ok::<_, &'static str>(1), Err("boom")]),
-      {
-        let next = next.clone();
-        move |_| {
-          next.fetch_add(1, Ordering::SeqCst);
-        }
-      },
-      {
-        let complete = complete.clone();
-        move || {
-          complete.fetch_add(1, Ordering::SeqCst);
-        }
-      },
-      {
-        let cancel = cancel.clone();
-        move || {
-          cancel.fetch_add(1, Ordering::SeqCst);
-        }
-      },
+    let next = AtomicUsize::new(0);
+    let complete = AtomicUsize::new(0);
+    let cancel = AtomicUsize::new(0);
+    let on_next = |_: &Result<u8, &'static str>| {
+      next.fetch_add(1, Ordering::SeqCst);
+    };
+    let on_complete = || {
+      complete.fetch_add(1, Ordering::SeqCst);
+    };
+    let on_cancel = || {
+      cancel.fetch_add(1, Ordering::SeqCst);
+    };
+    let (writer, source) = channel();
+    let mut tapped = tap(source, on_next, on_complete, on_cancel);
+    assert!(tapped.next().now_or_never().is_none());
+    writer.try_send(Ok(1)).unwrap();
+    writer.try_send(Err("boom")).unwrap();
+    drop(writer);
+    assert_eq!(
+      tapped.by_ref().collect::<Vec<_>>().await,
+      [Ok(1), Err("boom")]
     );
-    assert_eq!(collect(tapped).await, vec![Ok(1), Err("boom")]);
+    assert_eq!(tapped.next().await, None);
+    drop(tapped);
     assert_eq!(next.load(Ordering::SeqCst), 2);
     assert_eq!(complete.load(Ordering::SeqCst), 1);
     assert_eq!(cancel.load(Ordering::SeqCst), 0);
 
-    let mut cancelled = Box::pin(tap(futures_util::stream::pending::<u8>(), |_| {}, || {}, {
-      let cancel = cancel.clone();
-      move || {
-        cancel.fetch_add(1, Ordering::SeqCst);
-      }
-    }));
-    assert!(
-      tokio::time::timeout(std::time::Duration::from_millis(1), cancelled.next())
-        .await
-        .is_err()
-    );
+    let (_writer, source) = channel();
+    let mut cancelled = tap(source, on_next, on_complete, on_cancel);
+    assert!(cancelled.next().now_or_never().is_none());
     drop(cancelled);
+    assert_eq!(next.load(Ordering::SeqCst), 2);
+    assert_eq!(complete.load(Ordering::SeqCst), 1);
     assert_eq!(cancel.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn always_ready_share_drivers_can_be_cancelled_before_the_last_item() {
+    for replay in [false, true] {
+      let produced = Arc::new(AtomicUsize::new(0));
+      let counter = produced.clone();
+      let source = iter(0..65_536).inspect(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+      });
+      let mut driver = if replay {
+        share_replay(source, 1, 64).1
+      } else {
+        share(source, 64).1
+      };
+      tokio::spawn(async move {
+        assert!(driver.as_mut().now_or_never().is_none());
+      })
+      .await
+      .unwrap();
+      assert!((1..65_536).contains(&produced.load(Ordering::SeqCst)));
+    }
   }
 
   #[tokio::test]
@@ -1271,10 +1305,10 @@ mod tests {
       tx.send(Ok(value)).unwrap();
       assert_eq!(fast.next().await, Some(Ok(value)));
     }
-    assert!(matches!(
+    assert_eq!(
       slow.next().await,
       Some(Err(crate::streams::ShareError::Lagged { missed: 2 }))
-    ));
+    );
     drop(fast);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     drop(slow);

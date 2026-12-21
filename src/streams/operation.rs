@@ -150,6 +150,10 @@ pub struct Operation<T, E, L> {
   state: OperationState<T, E, L>,
 }
 
+// No state is structurally pinned. The stream stays in its own pinned
+// allocation as the operation takes and releases its lease.
+impl<T, E, L> Unpin for Operation<T, E, L> {}
+
 enum OperationState<T, E, L> {
   Unactivated(Option<Arc<Activator<T, E, L>>>),
   Active {
@@ -163,10 +167,8 @@ enum OperationState<T, E, L> {
 impl<T, E, L> Stream for Operation<T, E, L> {
   type Item = Result<T, E>;
 
-  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    // Moving states is safe because none of them relies on a stable address;
-    // the inner stream remains pinned in its own allocation.
-    let this = unsafe { self.as_mut().get_unchecked_mut() };
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
 
     loop {
       match &mut this.state {
@@ -209,7 +211,7 @@ impl<T, E, L> FusedStream for Operation<T, E, L> {
 
 #[cfg(test)]
 mod tests {
-  use super::{OperationSpec, OperationState};
+  use super::OperationSpec;
   use futures_util::stream::FusedStream;
   use futures_util::{StreamExt, stream};
   use std::sync::Arc;
@@ -272,7 +274,9 @@ mod tests {
     let releases = Arc::new(AtomicUsize::new(0));
     let mut operation = specification(Arc::clone(&acquisitions), Arc::clone(&releases)).activate();
 
+    assert!(!operation.is_terminated());
     assert_eq!(operation.next().await, Some(Ok(1)));
+    assert!(!operation.is_terminated());
     assert_eq!(operation.next().await, Some(Ok(2)));
     assert_eq!(operation.next().await, None);
     assert!(operation.is_terminated());
@@ -285,15 +289,56 @@ mod tests {
   async fn activation_failure_is_emitted_once_then_fused() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&attempts);
-    let spec: OperationSpec<(), &'static str, ()> = OperationSpec::new(move || {
-      observed.fetch_add(1, Ordering::SeqCst);
-      Err("unavailable")
+    let spec: OperationSpec<u8, &'static str, ()> = OperationSpec::new(move || {
+      if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+        return Err("unavailable");
+      }
+      Ok((
+        (),
+        Box::pin(stream::once(async {
+          tokio::task::yield_now().await;
+          Ok(7)
+        })),
+      ))
     });
     let mut operation = spec.activate();
 
     assert_eq!(operation.next().await, Some(Err("unavailable")));
-    assert!(matches!(operation.state, OperationState::Terminated));
+    assert!(operation.is_terminated());
     assert_eq!(operation.next().await, None);
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    // The failed execution is fused, but the factory can still be reused.
+    let mut retry = spec.activate();
+    assert_eq!(retry.next().await, Some(Ok(7)));
+    assert_eq!(retry.next().await, None);
+    assert!(retry.is_terminated());
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+  }
+
+  #[tokio::test]
+  async fn tapped_operations_observe_only_activated_executions() {
+    let acquisitions = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let next = observed.clone();
+    let complete = observed.clone();
+    let cancel = observed.clone();
+    let spec = specification(acquisitions.clone(), releases.clone()).tap(
+      move |item| next.lock().unwrap().push(*item),
+      move || complete.lock().unwrap().push(Err("complete")),
+      move || cancel.lock().unwrap().push(Err("cancel")),
+    );
+    drop(spec.activate());
+    assert!(observed.lock().unwrap().is_empty());
+    let mut early = spec.activate();
+    assert_eq!(early.next().await, Some(Ok(1)));
+    drop(early);
+    assert_eq!(spec.activate().collect::<Vec<_>>().await, [Ok(1), Ok(2)]);
+    assert_eq!(
+      *observed.lock().unwrap(),
+      [Ok(1), Err("cancel"), Ok(1), Ok(2), Err("complete")]
+    );
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 2);
+    assert_eq!(releases.load(Ordering::SeqCst), 2);
   }
 }

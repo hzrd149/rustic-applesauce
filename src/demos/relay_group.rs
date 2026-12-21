@@ -1,25 +1,31 @@
-use super::relay_common::{print_group_request, relay_host, stamp};
-use futures_util::StreamExt;
-use rustic_applesauce::relay::{
-  PoolConfig, RelayGroup, RelayIdentity, RelayPool, RequestEvent, WebSocketRelayFactory,
+use super::discovery::DiscoveryFactory;
+use super::relay_common::{
+  driver_status, log_text, origin, print_group_request, relay_host, stamp,
 };
+use futures_util::{Stream, StreamExt};
+use rand::seq::SliceRandom;
+use rustic_applesauce::relay::{PoolConfig, RelayGroup, RelayIdentity, RelayPool, RequestEvent};
+use rustic_applesauce::signers::verify_event;
 use rustic_applesauce::{Event, Filter};
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// The default NIP-66 monitor queried for relay discovery events.
 const DEFAULT_MONITOR: &str = "wss://relay.nostr.watch";
 /// Kind 30166: NIP-66 relay discovery.
 const RELAY_DISCOVERY_KIND: u64 = 30166;
+const DISCOVERY_LIMIT: usize = 500;
+type DiscoveryPool = RelayPool<DiscoveryFactory>;
 
-pub async fn run(monitor: Option<String>, count: usize) {
-  let monitor = monitor.unwrap_or_else(|| DEFAULT_MONITOR.into());
+pub async fn run(monitor: Option<String>, count: usize, config: PoolConfig) {
+  let factory = DiscoveryFactory::new(monitor.as_deref());
+  let monitor = monitor.as_deref().unwrap_or(DEFAULT_MONITOR);
   println!("=== one request across {count} random NIP-66 relays ===");
   println!("[demo] group requests complete on the first EOSE plus a 5 second grace");
 
   // One pool serves both stages; its single driver must be spawned before any
   // relay can connect, and adopts child drivers as identities are admitted.
-  let (pool, driver) = match RelayPool::new(WebSocketRelayFactory, PoolConfig::default()) {
+  let (pool, driver) = match RelayPool::new(factory.clone(), config) {
     Ok(stack) => stack,
     Err(error) => {
       eprintln!("[demo] pool setup failed: {error}");
@@ -27,12 +33,15 @@ pub async fn run(monitor: Option<String>, count: usize) {
     }
   };
   let driver = tokio::spawn(driver);
+  let discovered = discover_relays(&pool, monitor, &factory).await;
+  request_group(&pool, choose(discovered, count)).await;
+  pool.shutdown();
+  println!("[driver] {}", driver_status(driver).await);
+}
 
-  let discovered = discover_relays(&pool, &monitor).await;
-  let chosen = choose(discovered, count);
+async fn request_group(pool: &DiscoveryPool, chosen: Vec<RelayIdentity>) {
   if chosen.is_empty() {
     println!("[discovery] no usable relays");
-    shutdown(&pool, driver).await;
     return;
   }
   println!("[discovery] requesting from {} relays:", chosen.len());
@@ -43,8 +52,7 @@ pub async fn run(monitor: Option<String>, count: usize) {
   let group = match RelayGroup::new(pool.clone(), chosen.clone()) {
     Ok(group) => group,
     Err(error) => {
-      eprintln!("[demo] group setup failed: {error}");
-      shutdown(&pool, driver).await;
+      eprintln!("[demo] group setup failed: {}", log_text(error.to_string()));
       return;
     }
   };
@@ -74,11 +82,11 @@ pub async fn run(monitor: Option<String>, count: usize) {
       stamp(summary.completed.saturating_sub(first))
     ),
     Some(first) => println!(
-      "[summary] first EOSE at {}, grace held the request open a further {} for the slower relays",
+      "[summary] first EOSE at {}, request ended {} later with some relays still missing EOSE",
       stamp(first),
       stamp(summary.completed.saturating_sub(first))
     ),
-    None => println!("[summary] no relay reached EOSE; the hard timeout ended the request"),
+    None => println!("[summary] no relay reached EOSE"),
   }
   println!(
     "[summary] {} deduplicated events, {}/{} relays settled",
@@ -98,52 +106,68 @@ pub async fn run(monitor: Option<String>, count: usize) {
       relay_host(relay)
     );
   }
-
-  shutdown(&pool, driver).await;
 }
 
 /// Drains one finite request for NIP-66 discovery events from a single monitor.
 async fn discover_relays(
-  pool: &RelayPool<WebSocketRelayFactory>,
+  pool: &DiscoveryPool,
   monitor: &str,
+  factory: &DiscoveryFactory,
 ) -> BTreeSet<RelayIdentity> {
-  println!("[discovery] querying {monitor} for kind {RELAY_DISCOVERY_KIND} events");
+  println!(
+    "[discovery] querying {} for kind {RELAY_DISCOVERY_KIND} events",
+    origin(monitor)
+  );
   let monitor_relay = match pool.relay(monitor) {
     Ok(relay) => relay,
     Err(error) => {
-      eprintln!("[discovery] monitor lookup failed: {error}");
+      eprintln!(
+        "[discovery] monitor lookup failed: {}",
+        log_text(error.to_string())
+      );
       return BTreeSet::new();
     }
   };
   let filter = Filter {
     kinds: Some(vec![RELAY_DISCOVERY_KIND]),
-    limit: Some(500),
+    limit: Some(DISCOVERY_LIMIT),
     ..Filter::default()
   };
-  let mut events = Box::pin(
-    monitor_relay
-      .request_with_timeout(vec![filter], Duration::from_secs(10))
-      .activate(),
-  );
+  let events = monitor_relay
+    .request_with_timeout(vec![filter], Duration::from_secs(10))
+    .activate();
+  collect_discovery(events, factory).await
+}
 
+async fn collect_discovery<E: std::fmt::Debug>(
+  mut events: impl Stream<Item = Result<RequestEvent, E>> + Unpin,
+  factory: &DiscoveryFactory,
+) -> BTreeSet<RelayIdentity> {
   let mut seen = 0usize;
   let mut relays = BTreeSet::new();
-  while let Some(item) = events.next().await {
+  while seen < DISCOVERY_LIMIT
+    && let Some(item) = events.next().await
+  {
     match item {
       Ok(RequestEvent::Event(event)) => {
         seen += 1;
-        // RelayIdentity canonicalizes and rejects anything that is not a ws or
-        // wss URL, which drops the tor, i2p, and malformed `d` values monitors
-        // publish alongside clearnet relays.
-        if let Some(url) = discovery_url(&event)
-          && let Ok(identity) = RelayIdentity::try_new(url)
+        if event.kind == RELAY_DISCOVERY_KIND
+          && verify_event(&event)
+          && let Some(url) = discovery_url(&event)
+          && let Some(identity) = factory.candidate(url)
         {
           relays.insert(identity);
         }
       }
       Ok(RequestEvent::Eose) => break,
-      Ok(RequestEvent::Closed { message }) => println!("[discovery] CLOSED: {message}"),
-      Err(error) => println!("[discovery] error: {error:?}"),
+      Ok(RequestEvent::Closed { message }) => {
+        println!("[discovery] CLOSED: {}", log_text(message));
+        break;
+      }
+      Err(error) => {
+        println!("[discovery] error: {}", log_text(format!("{error:?}")));
+        break;
+      }
     }
   }
   println!(
@@ -167,40 +191,58 @@ fn discovery_url(event: &Event) -> Option<&str> {
 /// Shuffles the discovered set and keeps at most `count` relays.
 fn choose(relays: BTreeSet<RelayIdentity>, count: usize) -> Vec<RelayIdentity> {
   let mut relays: Vec<_> = relays.into_iter().collect();
-  let mut rng = seeded_rng();
-  // Fisher-Yates. A tiny local generator keeps the crate's dependency list
-  // unchanged; nothing here needs cryptographic randomness.
-  for index in (1..relays.len()).rev() {
-    relays.swap(index, (rng() % (index as u64 + 1)) as usize);
-  }
+  relays.shuffle(&mut rand::thread_rng());
   relays.truncate(count);
   relays
 }
 
-/// Returns a xorshift64* generator seeded from the wall clock.
-fn seeded_rng() -> impl FnMut() -> u64 {
-  let mut state = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map(|since| since.as_nanos() as u64)
-    .unwrap_or(0x9e37_79b9_7f4a_7c15)
-    | 1;
-  move || {
-    state ^= state >> 12;
-    state ^= state << 25;
-    state ^= state >> 27;
-    state.wrapping_mul(0x2545_f491_4f6c_dd1d)
-  }
-}
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use futures_util::{FutureExt, stream};
 
-/// Closes every pooled connection and reports how the aggregate driver ended.
-async fn shutdown(
-  pool: &RelayPool<WebSocketRelayFactory>,
-  driver: tokio::task::JoinHandle<Result<(), rustic_applesauce::relay::PoolDriverError>>,
-) {
-  pool.shutdown();
-  match driver.await {
-    Ok(Ok(())) => println!("[driver] stopped cleanly"),
-    Ok(Err(error)) => println!("[driver] {error}"),
-    Err(error) => println!("[driver] task failed: {error}"),
+  #[tokio::test(start_paused = true)]
+  async fn an_uncooperative_monitor_cannot_exceed_the_local_cap_or_withhold_eose() {
+    let response =
+      (0..501).map(|i| Ok::<_, ()>(RequestEvent::Event(crate::demos::note(&i.to_string()))));
+    let mut events = stream::iter(response).chain(stream::pending());
+    let factory = DiscoveryFactory::new(None);
+    let relays = tokio::time::timeout(
+      Duration::from_secs(1),
+      collect_discovery(&mut events, &factory),
+    )
+    .await
+    .expect("invalid events count towards the discovery limit even without EOSE");
+    assert!(relays.is_empty());
+    assert_eq!(
+      events.next().now_or_never().flatten(),
+      Some(Ok(RequestEvent::Event(crate::demos::note("500"))))
+    );
+  }
+
+  #[tokio::test]
+  async fn setup_errors_and_invalid_monitors_do_not_leave_a_driver_running() {
+    let invalid = PoolConfig::default().with_operation_capacity(0);
+    assert!(invalid.validate().is_err());
+    tokio::time::timeout(Duration::from_secs(1), async {
+      run(Some("invalid".into()), 1, invalid).await;
+      run(Some("invalid".into()), 1, PoolConfig::default()).await;
+    })
+    .await
+    .expect("neither case should wait for a relay");
+  }
+
+  #[test]
+  fn random_selection_is_bounded_and_never_repeats_a_member() {
+    let relays: BTreeSet<_> = (0..5)
+      .map(|i| RelayIdentity::try_new(format!("wss://relay{i}.example")).unwrap())
+      .collect();
+    assert!(choose(relays.clone(), 0).is_empty());
+    let chosen = choose(relays.clone(), 3);
+    assert_eq!(chosen.len(), 3);
+    let unique = BTreeSet::from_iter(chosen);
+    assert_eq!(unique.len(), 3);
+    assert!(unique.is_subset(&relays));
+    assert_eq!(BTreeSet::from_iter(choose(relays.clone(), 10)), relays);
   }
 }

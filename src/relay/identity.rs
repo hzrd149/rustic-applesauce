@@ -3,7 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
-use url::{Host, Url};
+use url::{Position, Url};
 
 /// An immutable canonical identity for a single WebSocket relay.
 ///
@@ -46,13 +46,18 @@ impl RelayIdentity {
   /// Parses and selectively canonicalizes a WebSocket relay URL.
   pub fn try_new(input: impl AsRef<str>) -> Result<Self, RelayIdentityError> {
     let input = input.as_ref();
-    if input
+    let (_, authority_and_suffix) = input
       .split_once("://")
-      .is_some_and(|(_, authority_and_suffix)| {
-        authority_and_suffix.starts_with(['/', '?', '#']) || authority_and_suffix.is_empty()
-      })
-    {
+      .ok_or_else(|| RelayIdentityError::InvalidUrl("missing authority separator".into()))?;
+    if authority_and_suffix.starts_with(['/', '?', '#']) || authority_and_suffix.is_empty() {
       return Err(RelayIdentityError::MissingHost);
+    }
+    // URL parsers treat backslashes as separators and silently discard some
+    // control characters. Reject these before taking any raw path bytes.
+    if input.contains('\\') || input.chars().any(|c| c.is_ascii_control() || c == ' ') {
+      return Err(RelayIdentityError::InvalidUrl(
+        "invalid URL character".into(),
+      ));
     }
     let parsed = match Url::parse(input) {
       Ok(parsed) => parsed,
@@ -63,29 +68,21 @@ impl RelayIdentity {
     if scheme != "ws" && scheme != "wss" {
       return Err(RelayIdentityError::UnsupportedScheme(scheme));
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    // URL normalizers discard an empty userinfo prefix. Detect it in the
+    // original authority while allowing literal '@' in paths and queries.
+    let authority = authority_and_suffix
+      .split(['/', '?', '#'])
+      .next()
+      .unwrap_or_default();
+    if authority.contains('@') {
       return Err(RelayIdentityError::Credentials);
     }
     if parsed.fragment().is_some() {
       return Err(RelayIdentityError::Fragment);
     }
-    let host = match parsed.host() {
-      Some(Host::Domain(host)) => host.to_ascii_lowercase(),
-      Some(Host::Ipv4(host)) => host.to_string(),
-      Some(Host::Ipv6(host)) => format!("[{host}]"),
-      None => return Err(RelayIdentityError::MissingHost),
-    };
-    let port = parsed.port().filter(|port| match scheme.as_str() {
-      "ws" => *port != 80,
-      "wss" => *port != 443,
-      _ => true,
-    });
-    let (path, query) = raw_path_and_query(input)?;
-    let mut canonical = format!("{scheme}://{host}");
-    if let Some(port) = port {
-      canonical.push(':');
-      canonical.push_str(&port.to_string());
-    }
+    // url already normalizes the host, IPv6 brackets and default ports.
+    let (path, query) = raw_path_and_query(authority_and_suffix);
+    let mut canonical = parsed[..Position::BeforePath].to_owned();
     canonical.push_str(&normalize_path(path));
     if let Some(query) = query {
       canonical.push('?');
@@ -100,21 +97,16 @@ impl RelayIdentity {
   }
 }
 
-fn raw_path_and_query(input: &str) -> Result<(&str, Option<&str>), RelayIdentityError> {
-  let scheme_end = input
-    .find("://")
-    .ok_or_else(|| RelayIdentityError::InvalidUrl("missing authority separator".into()))?;
-  let after_authority = &input[scheme_end + 3..];
+fn raw_path_and_query(after_authority: &str) -> (&str, Option<&str>) {
   let suffix_start = after_authority
     .char_indices()
     .find_map(|(index, character)| matches!(character, '/' | '?' | '#').then_some(index))
     .unwrap_or(after_authority.len());
   let suffix = &after_authority[suffix_start..];
-  let (path, query) = match suffix.split_once('?') {
+  match suffix.split_once('?') {
     Some((path, query)) => (path, Some(query)),
     None => (suffix, None),
-  };
-  Ok((path, query))
+  }
 }
 
 fn normalize_path(raw_path: &str) -> String {
@@ -135,10 +127,19 @@ fn normalize_path(raw_path: &str) -> String {
   }
   let mut normalized = String::from("/");
   normalized.push_str(&segments.join("/"));
-  if raw_path.ends_with('/') && !normalized.ends_with('/') {
-    normalized.push('/');
-  }
   normalized
+}
+
+impl AsRef<str> for RelayIdentity {
+  fn as_ref(&self) -> &str {
+    self.as_str()
+  }
+}
+
+impl std::borrow::Borrow<str> for RelayIdentity {
+  fn borrow(&self) -> &str {
+    self.as_str()
+  }
 }
 
 impl fmt::Display for RelayIdentity {
@@ -222,25 +223,77 @@ mod tests {
 
   #[test]
   fn invalid_identity_contract_table() {
-    assert!(matches!(
-      RelayIdentity::try_new("relay.example"),
-      Err(RelayIdentityError::InvalidUrl(_))
-    ));
-    assert!(matches!(
-      RelayIdentity::try_new("https://relay.example"),
-      Err(RelayIdentityError::UnsupportedScheme(_))
-    ));
-    assert!(matches!(
-      RelayIdentity::try_new("wss:///path"),
-      Err(RelayIdentityError::MissingHost)
-    ));
-    assert!(matches!(
-      RelayIdentity::try_new("wss://user:pass@relay.example"),
-      Err(RelayIdentityError::Credentials)
-    ));
-    assert!(matches!(
-      RelayIdentity::try_new("wss://relay.example/#fragment"),
-      Err(RelayIdentityError::Fragment)
-    ));
+    for (url, failure) in [
+      (
+        "relay.example",
+        RelayIdentityError::InvalidUrl("missing authority separator".into()),
+      ),
+      (
+        "https://relay.example",
+        RelayIdentityError::UnsupportedScheme("https".into()),
+      ),
+      ("wss:///path", RelayIdentityError::MissingHost),
+      (
+        "wss://user:pass@relay.example",
+        RelayIdentityError::Credentials,
+      ),
+      (
+        "wss://relay.example/#fragment",
+        RelayIdentityError::Fragment,
+      ),
+    ] {
+      assert_eq!(RelayIdentity::try_new(url), Err(failure));
+    }
+  }
+
+  #[test]
+  fn canonical_identity_preserves_network_addresses_ports_and_suffixes() {
+    for (input, expected) in [
+      ("ws://127.0.0.1:8080/a/", "ws://127.0.0.1:8080/a/"),
+      ("wss://[::1]:444?x=?/", "wss://[::1]:444/?x=?/"),
+      ("ws://[::1]:80", "ws://[::1]/"),
+      (
+        "wss://host/@channel?tag=@team",
+        "wss://host/@channel?tag=@team",
+      ),
+      (
+        "WSS://Relay.Example/a/./../b/?x=%2f",
+        "wss://relay.example/b/?x=%2f",
+      ),
+      (
+        "wss://relay.example/a/%2E%2E/b",
+        "wss://relay.example/a/%2E%2E/b",
+      ),
+    ] {
+      let parsed: RelayIdentity = input.parse().unwrap();
+      assert_eq!(parsed.as_ref(), expected);
+      assert_eq!(parsed, RelayIdentity::try_from(expected).unwrap());
+      let keys = std::collections::BTreeSet::from([parsed]);
+      assert!(keys.contains(expected));
+    }
+  }
+
+  #[test]
+  fn invalid_inputs_never_round_trip_as_a_different_identity() {
+    for (input, detail) in [
+      ("wss://", "host"),
+      ("wss://:123", "host"),
+      ("wss://host:99999", "invalid relay URL"),
+      ("wss:/host", "authority separator"),
+      ("file://host", "unsupported relay URL scheme"),
+      ("ws://user@host", "credentials"),
+      ("ws://@host", "credentials"),
+      ("ws://:@host", "credentials"),
+      ("ws://:pass@host", "credentials"),
+      ("ws://host/#x", "fragment"),
+      ("ws://host\\other", "character"),
+      ("ws://host/line\nbreak", "character"),
+      ("ws://host/a b", "character"),
+    ] {
+      let error = RelayIdentity::try_new(input).unwrap_err();
+      assert!(error.to_string().contains(detail), "{error}");
+      assert!(serde_json::from_value::<RelayIdentity>(input.into()).is_err());
+    }
+    assert!(serde_json::from_str::<RelayIdentity>("42").is_err());
   }
 }

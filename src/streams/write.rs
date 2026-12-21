@@ -51,3 +51,22 @@ impl fmt::Display for SendError {
 }
 
 impl std::error::Error for SendError {}
+
+#[cfg(test)]
+mod tests {
+  use super::SendError;
+
+  #[test]
+  fn send_errors_identify_the_failure_and_preserve_backend_details() {
+    assert_eq!(SendError::NotOpen.to_string(), "socket is not open");
+    assert_eq!(
+      SendError::Stale.to_string(),
+      "socket connection changed before the write"
+    );
+    assert_eq!(SendError::Stopped.to_string(), "socket driver stopped");
+    assert_eq!(
+      SendError::Failed("peer reset".into()).to_string(),
+      "peer reset"
+    );
+  }
+}
