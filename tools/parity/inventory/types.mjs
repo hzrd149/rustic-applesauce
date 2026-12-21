@@ -4,18 +4,19 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { compilerArtifacts, dependencyDirectories } from '../cargo.mjs';
 import { readInventory, revision, root, snapshot } from './pin.mjs';
 
 const path = { type: 'string' };
 const { values } = parseArgs({ options: {
-  help: { type: 'boolean' }, project: { ...path, default: root }, rmeta: path, deps: path, json: path,
+  help: { type: 'boolean' }, project: { ...path, default: root }, rmeta: path, deps: { ...path, multiple: true }, json: path,
 } });
 if (values.help) {
   console.log(`node tools/parity/inventory/types.mjs [--project PATH] [--json FILE]
 Checks an external consumer against cargo check --locked --all-features --lib.
 Positive controls must compile. Every negative probe must fail at its own line
-with the expected diagnostic. Use --rmeta FILE [--deps PATH] only to reuse current
-Rust metadata and its dependency directory. This does not execute TypeScript.`);
+with the expected diagnostic. Use --rmeta FILE [--deps PATH]... to reuse
+Rust metadata and its dependency directories. This does not execute TypeScript.`);
   process.exit(0);
 }
 
@@ -43,19 +44,22 @@ function markers() {
 }
 
 function metadata() {
+  if (values.rmeta) return { rmeta: values.rmeta, dirs: [dirname(values.rmeta)] };
   const log = execFileSync('cargo', ['check', '--locked', '--all-features', '--lib', '--message-format=json-render-diagnostics'],
     { cwd: project, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 << 20 });
-  const artifact = log.trim().split('\n').map(line => JSON.parse(line))
-    .find(row => row.reason === 'compiler-artifact' && row.target.name === 'rustic_applesauce');
-  return artifact.filenames.find(f => f.endsWith('.rmeta'));
+  const artifacts = compilerArtifacts(log);
+  const target = artifacts.find(row => row.target.name === 'rustic_applesauce');
+  return {
+    rmeta: target.filenames.find(f => f.endsWith('.rmeta')),
+    dirs: dependencyDirectories(artifacts),
+  };
 }
 
 function run(temp) {
   const { probes, controls } = markers();
-  const rmeta = resolve(values.rmeta ?? metadata());
-  const deps = resolve(values.deps ?? dirname(rmeta));
-  const args = ['--edition=2024', '--crate-type=lib', '--emit=metadata', '--extern', 'rustic_applesauce=' + rmeta,
-    '-L', 'dependency=' + deps, '-o', join(temp, 'probe.rmeta'), file];
+  const { rmeta, dirs } = metadata();
+  const args = ['--edition=2024', '--crate-type=lib', '--emit=metadata', '--extern', 'rustic_applesauce=' + resolve(rmeta),
+    ...(values.deps ?? dirs).flatMap(dir => ['-L', 'dependency=' + resolve(dir)]), '-o', join(temp, 'probe.rmeta'), file];
   const options = { cwd: project, encoding: 'utf8', maxBuffer: 32 << 20 };
   const control = spawnSync('rustc', args, options);
   assert.equal(control.status, 0, 'Positive controls failed\n' + control.stderr);

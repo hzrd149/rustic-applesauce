@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cpSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { compilerArtifacts, dependencyDirectories } from '../../../tools/parity/cargo.mjs';
 import { audit, passedTests, publicPaths } from '../../../tools/parity/inventory/audit.mjs';
 import { root, snapshot, upstreamFiles } from '../../../tools/parity/inventory/pin.mjs';
 import { checkout } from '../../../tools/parity/upstream.mjs';
@@ -148,6 +149,14 @@ test('a passing test in an unrelated package cannot stand in for the mapped APIs
   const report = audit(data, [], proofs, [['cases.tsv', site + '\twrong']]);
   assert.match(report.errors[0], /Unrelated Rust test/);
   assert.equal(report.total.linkedSites, 0);
+  const integration = { ...proofs, tests: new Map([['roundtrip', 'roundtrip']]) };
+  for (const pkg of ['core', 'common', 'wallet']) {
+    const suite = pkg + '/__tests__/roundtrip.test';
+    const subject = { ...inventory, packages: { core: {}, [pkg]: {} }, cases: { [suite]: [1] } };
+    const result = audit(subject, [], integration, [['cases.tsv', suite + ':1\troundtrip']]);
+    if (pkg === 'wallet') assert.match(result.errors[0], /Unrelated Rust test/);
+    else assert.equal(result.total.linkedSites, 1);
+  }
   const shared = { ...inventory, cases: { 'core/observable/__tests__/map-events-to-store.test': [5] },
     packages: { core: {}, relay: {} }, api: { 'relay/group': { function: ['request'] } } };
   const link = 'relay/group#request\trelay::request\trequest\tcore/observable/__tests__/map-events-to-store.test:5';
@@ -430,17 +439,34 @@ test('the CLI follows compiler-visible aliases, macros and globs and retains all
   assert.match(run(['--inventory-only'], 1), /checksum/);
 });
 
+test('Cargo artifact directories include indirect crates and deduplicate shared outputs', () => {
+  const messages = [
+    { reason: 'compiler-artifact', filenames: ['shared dir/liba.rmeta', 'shared dir/liba.rlib'] },
+    { reason: 'compiler-message', message: { rendered: 'warning' } },
+    { reason: 'compiler-artifact', filenames: ['indirect/out/libb.rmeta'] },
+    { reason: 'compiler-artifact', filenames: ['shared dir/libc.so'] },
+    { reason: 'build-finished', success: true },
+  ];
+  const artifacts = compilerArtifacts(messages.map(row => JSON.stringify(row)).join('\r\n') + '\r\n');
+  assert.deepEqual(artifacts, [messages[0], messages[2], messages[3]]);
+  assert.deepEqual(dependencyDirectories(artifacts), ['shared dir', 'indirect/out']);
+});
+
 test('compile probes require passing controls and every expected error at its own line', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'rustic-consumer-'));
   t.after(() => rmSync(cwd, { force: true, recursive: true }));
   const cli = join(root, 'tools/parity/inventory/types.mjs');
   const source = join(cwd, 'tests/parity/types/contracts.rs');
-  const deps = join(cwd, 'target/debug/deps');
+  const target = join(cwd, 'target');
   mkdirSync(join(cwd, 'tests/parity/types'), { recursive: true });
   mkdirSync(join(cwd, 'src'));
-  writeFileSync(join(cwd, 'Cargo.toml'), '[package]\nname="rustic-applesauce"\nversion="0.0.0"\nedition="2024"\n');
-  writeFileSync(join(cwd, 'Cargo.lock'), 'version = 4\n[[package]]\nname = "rustic-applesauce"\nversion = "0.0.0"\n');
-  writeFileSync(join(cwd, 'src/lib.rs'), 'pub struct Consumer;');
+  // The consumer must find indirect crates in both shared and per-crate Cargo directories.
+  mkdirSync(join(cwd, 'support/src'), { recursive: true });
+  writeFileSync(join(cwd, 'support/Cargo.toml'), '[package]\nname="support"\nversion="0.0.0"\nedition="2024"\n');
+  writeFileSync(join(cwd, 'support/src/lib.rs'), 'pub struct Consumer;');
+  writeFileSync(join(cwd, 'Cargo.toml'), '[package]\nname="rustic-applesauce"\nversion="0.0.0"\nedition="2024"\n[dependencies]\nsupport={path="support"}\n');
+  writeFileSync(join(cwd, 'Cargo.lock'), 'version = 4\n[[package]]\nname = "rustic-applesauce"\nversion = "0.0.0"\ndependencies = ["support"]\n[[package]]\nname = "support"\nversion = "0.0.0"\n');
+  writeFileSync(join(cwd, 'src/lib.rs'), 'pub use support::Consumer;');
   function run(src, args, expected = 0) {
     writeFileSync(source, src);
     const env = { ...process.env, CARGO_TARGET_DIR: join(cwd, 'target') };
@@ -461,8 +487,10 @@ test('compile probes require passing controls and every expected error at its ow
   assert.equal(report.controls.length, 10);
   assert.equal(report.checks.length, 31);
   assert(report.checks.every(c => c.error === 'E0308'));
-  const rmeta = globSync('librustic_applesauce-*.rmeta', { cwd: deps })[0];
-  const reuse = ['--rmeta', join(deps, rmeta), '--deps', deps];
+  const metadata = name => join(target, globSync('**/lib' + name + '-*.rmeta', { cwd: target })[0]);
+  const rmeta = metadata('rustic_applesauce');
+  const reuse = ['--rmeta', rmeta, '--deps', dirname(rmeta), '--deps', dirname(metadata('support'))];
+  assert.match(run(src, reuse), /all 31/);
   assert.match(run(src.replace(controls[0], ''), reuse, 1), /Incorrect set of positive controls/);
   assert.match(run(src.replace(positive[0], controls[0]), reuse, 1), /Missing positive control/);
   assert.match(run(src.replace(ids[0], ids[1]), reuse, 1), /Incorrect set/);

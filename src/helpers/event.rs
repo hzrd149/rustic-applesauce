@@ -206,7 +206,8 @@ pub fn verify_rumor<E: StoreEvent + ?Sized>(event: &E) -> bool {
 
 pub use crate::factory::{EventTemplate, UnsignedEvent};
 pub use crate::signers::verify_event;
-pub use nostr::Kind;
+// The defining path keeps this re-export visible in rustdoc's public API data.
+pub use nostr::event::kind::Kind;
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rumor {

@@ -1,6 +1,6 @@
 # Applesauce port handoff
 
-Updated 2026-12-21 21:24 UTC. [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) is open against `master` for all 13 packages. The feature branch includes the port `24922a6`, conformance tools `8d35c87` and signed profile integration `fd884d5`.
+Updated 2026-12-21 21:47 UTC. [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) is open against `master` for all 13 packages. The feature branch includes the port `24922a6`, conformance tools `8d35c87` and signed profile integration `fd884d5`.
 
 ## What to resume
 
@@ -16,10 +16,10 @@ Follow `AGENTS.md`. The GSD quick task is recorded under `.planning/quick/261221
 |---|---|
 | Upstream | 4,828 distinct library cases in 406 files passed on Node, Bun and browsers. The total including examples and scripts is 4,850. Pin 40060f5b adds 11 upstream commits since the first pass. |
 | API inventory | All 5,103 runtime entries and 891 types have a public Rust target and a passing test link. 4,085 executable test declarations link to Rust, 10 have explicit differences. One empty and one compiler-only site are separate. 2,588 runtime entries also link directly to TypeScript tests. The table counts 1,711 distinct Rust tests linked to runtime entries. |
-| Rust coverage | The clean `verified-coverage.json` recorded 2,358 passes, 104,112/104,112 lines, 14,942/14,942 functions and 164,221/164,221 regions. The benchmark separately covered 200/200 lines, 42/42 functions and 369/369 regions. Four doctests passed. The repeated clean run in `final-coverage.json` produced the same totals after expanding the signed-publish test. |
+| Rust coverage | The clean Rust 1.100.1 run in `r100-final-coverage.json` recorded 2,358 passes, 101,189/101,189 lines, 15,152/15,152 functions and 113,650/113,650 regions. The benchmark separately covered 190/190 lines, 42/42 functions and 249/249 regions. Four doctests passed. Rust 1.99.1 also reached 100% in all three metrics, with different LLVM totals. |
 | Typed API | The external compiler checks passed 10 positive controls and 31 expected rejections. Three core and seven wallet kinds, 69 named common templates, five Wallet Connect templates, wallet envelopes and DNS results have checked projections. |
-| Kehto | Kehto stays in JavaScript. Playwright runs @kehto/shell 0.38.0 in Chromium, using a sandboxed frame and MessageChannel with Rust host services. The ten-service check exchanged 54 inbound and 63 outbound messages with no external requests. It passed ten repeats including denied and allowed publishing, NIP-19, bytes, live events, EOSE, close, Blob and ArrayBuffer uploads, and reload revocation. |
-| Quality | Strict Clippy and formatting passed. All 22 JS tool tests passed with 100% of lines, functions and branches in 12 first-party modules. Cargo and npm audit reported zero vulnerabilities. Cargo warns about two transitive packages marked unmaintained, chrono and instant. |
+| Kehto | Playwright runs the JavaScript @kehto/shell 0.38.0 in Chromium. A sandboxed frame and MessageChannel bridge exercise nine Applesauce services and an injected intent handler. The test exchanged 54 inbound and 63 outbound messages without external requests. Repeats covered publish permission changes, NIP-19, live events, EOSE, close, Blob and ArrayBuffer uploads, and reload revocation. |
+| Quality | Strict Clippy and formatting passed. All 23 JS tool tests passed with 100% of lines, functions and branches in 13 first-party modules. Cargo and npm audit reported zero vulnerabilities. Cargo warns about two transitive packages marked unmaintained, chrono and instant. |
 | Interop | Compared 1,387,201 filter cases, 2,400 generated store operations, 4,000 query sets and 12,000 ordered projections. Rust and JS clients exchanged 16 signed NDR events locally against 0.0.190. Also tested 0.0.185 group delivery. The loopback relay trace passed 100 repeats alongside the signed profile test. Updated fixtures also exercise impossible filters. |
 | Benchmarks | All eight paired workloads have checksum comparisons. The PR includes release medians for the matched workloads. The scratch JSON includes each sample and quartiles. |
 
@@ -28,6 +28,8 @@ Count case declarations separately from expanded Vitest runs. Report platform an
 ## Delivery
 
 Check [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) with `gh pr view 2` and `gh pr checks 2` for live review and Linux results. Use the same feature branch for follow-up fixes. The local verification results are in the quick-task summary. The PR table separates upstream test cases from Rust API links.
+
+The first Linux run used Rust 1.100.1. Cargo can now give each dependency a separate artifact directory. The type checker and Kehto harness read the full Cargo artifact list. The benchmark check searches the debug tree. The defining path of `nostr::event::kind::Kind` keeps the public re-export visible to rustdoc JSON. The external profile test imports it. Three new coverage assertions exercise sorted tag summaries, a key extractor for empty and populated streams, and an invalid URL with a pinned mint. All coverage thresholds stay at zero misses.
 
 ## Decisions that matter
 
@@ -67,6 +69,9 @@ export CARGO_LLVM_COV_TARGET_DIR="$WORK/final-coverage"
 cargo llvm-cov --locked --workspace --all-features --all-targets \
   --fail-uncovered-lines 0 --fail-uncovered-functions 0 --fail-uncovered-regions 0
 cargo llvm-cov report --json --output-path "$WORK/verified-coverage.json"
+bench=$(find "$CARGO_LLVM_COV_TARGET_DIR/debug" -name 'applesauce-*' -type f ! -name '*.*' -print -quit)
+"$(rustc --print target-libdir)/../bin/llvm-cov" report \
+  -instr-profile="$CARGO_LLVM_COV_TARGET_DIR/rustic-applesauce.profdata" "$bench" benches/applesauce.rs
 node tools/parity/bench/run.mjs --json > "$WORK/bench-results.json"
 ```
 

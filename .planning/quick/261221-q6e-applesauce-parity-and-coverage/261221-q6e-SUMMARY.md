@@ -21,18 +21,19 @@ status: complete
 - `24922a6` implements all 13 packages. The port uses `rx-rust` 4.0.0 on Tokio with RxJS-compatible subscription, switching, notifier and replay behavior. Native transports preserve typed lag and explicit connection drivers.
 - `8d35c87` adds the pinned TypeScript inventory, trace generators, type checks, upstream baseline, Kehto browser harness and CI coverage gates.
 - `fd884d5` tests profile publication and subscription on one socket with SQLite replacement, restart and verified rejection. Both loopback tests passed 100 consecutive runs.
+- The Rust 1.100.1 follow-up uses Cargo artifact paths for downstream compilation and checks the public `Kind` re-export in a consumer. Tests exercise tag sorting, extractor calls and pinned mint URL rejection under both LLVM versions.
 
 ## Local verification
 
 | Gate | Result |
 |---|---|
 | Rust | 2,358 unit and integration passes, four doctests, formatting and strict Clippy |
-| LLVM | 104,112/104,112 lines, 14,942/14,942 functions, 164,221/164,221 regions |
-| Benchmark harness | 200/200 lines, 42/42 functions, 369/369 regions, eight matching paired checksums |
+| LLVM on Rust 1.100.1 | 101,189/101,189 lines, 15,152/15,152 functions, 113,650/113,650 regions |
+| Benchmark harness | 190/190 lines, 42/42 functions, 249/249 regions, eight matching paired checksums |
 | Upstream | 4,828 distinct library passes across Node, Bun, Chromium and Firefox, 4,850 with examples and scripts |
 | API evidence | 5,103 runtime and 891 type entries resolved publicly with passing test links, 10 compiler controls and 31 expected rejections |
-| TypeScript tooling | 22 passes at 100% line, branch and function coverage across 12 modules |
-| Browser | Real JavaScript Kehto SDK, 117 messages across ten services, no external requests |
+| TypeScript tooling | 23 passes at 100% line, branch and function coverage across 13 modules |
+| Browser | JavaScript Kehto SDK, 117 messages across nine Applesauce services and one injected handler, no external requests |
 
 ## Boundaries
 

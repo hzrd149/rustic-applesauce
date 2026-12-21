@@ -6,6 +6,7 @@ use rustic_applesauce::{
   accounts::PrivateKeyAccount,
   casts::{EventCast, cast_user},
   factory::EventFactory,
+  helpers::Kind,
   relay::{Relay, RelayReqMessage, RelayReqOptions, client::RelayPool},
   rx::{self, ObservableExt},
   signers::verify_event,
@@ -26,7 +27,7 @@ impl Drop for DatabaseFile {
 }
 
 async fn profile(account: &Arc<PrivateKeyAccount>, created_at: u64, name: &str) -> Event {
-  let event = EventFactory::from_kind(0)
+  let event = EventFactory::from_kind(Kind::Metadata.as_u16().into())
     .created(created_at)
     .content(json!({"name": name}).to_string())
     .sign_with(account.clone())

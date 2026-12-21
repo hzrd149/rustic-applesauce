@@ -520,7 +520,11 @@ fn auth_log_summaries_expose_counts_instead_of_filter_values() {
     ..Default::default()
   };
   filter.tags.insert("#p".into(), vec!["secret label".into()]);
-  let expected = "kinds=[1,2] ids=1 authors=1 #p=1 since=2 until=8 limit=4 search=2chars order=1";
+  filter
+    .tags
+    .insert("#e".into(), vec!["root".into(), "reply".into()]);
+  let expected =
+    "kinds=[1,2] ids=1 authors=1 #e=2 #p=1 since=2 until=8 limit=4 search=2chars order=1";
   assert_eq!(summarize_filters(&[filter.clone()]), expected);
   assert_eq!(summarize_filters(&[Filter::default()]), "(empty filter)");
   assert_eq!(

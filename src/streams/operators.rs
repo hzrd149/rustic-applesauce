@@ -953,16 +953,23 @@ mod tests {
   #[tokio::test]
   async fn dedup_lru_by_keeps_empty_single_and_independent_activations() {
     let capacity = crate::streams::Capacity::new(1).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let key = |value: &u8| {
+      calls.set(calls.get() + 1);
+      Some(*value)
+    };
     assert!(
-      dedup_lru_by(iter::<[u8; 0]>([]), capacity, |_| Some(0u8))
+      dedup_lru_by(iter::<[u8; 0]>([]), capacity, key)
         .collect::<Vec<_>>()
         .await
         .is_empty()
     );
-    let first = dedup_lru_by(iter([1u8]), capacity, |value| Some(*value));
-    let second = dedup_lru_by(iter([1u8]), capacity, |value| Some(*value));
+    assert_eq!(calls.get(), 0);
+    let first = dedup_lru_by(iter([1u8]), capacity, key);
+    let second = dedup_lru_by(iter([1u8]), capacity, key);
     assert_eq!(first.collect::<Vec<_>>().await, vec![1]);
     assert_eq!(second.collect::<Vec<_>>().await, vec![1]);
+    assert_eq!(calls.get(), 2);
   }
 
   async fn collect<S: Stream>(source: S) -> Vec<S::Item> {

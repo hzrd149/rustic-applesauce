@@ -89,7 +89,7 @@ jobs:
             --fail-uncovered-lines 0 --fail-uncovered-functions 0 --fail-uncovered-regions 0
           # cargo-llvm-cov runs the benchmark but omits benches/ from its totals.
           target="$CARGO_LLVM_COV_TARGET_DIR"
-          bench=$(find "$target/debug/deps" -name 'applesauce-*' -type f ! -name '*.*' -print -quit)
+          bench=$(find "$target/debug" -name 'applesauce-*' -type f ! -name '*.*' -print -quit)
           test -n "$bench"
           "$(rustc --print target-libdir)/../bin/llvm-cov" export -summary-only \
             -instr-profile="$target/rustic-applesauce.profdata" "$bench" benches/applesauce.rs \

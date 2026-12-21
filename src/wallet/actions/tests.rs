@@ -509,7 +509,15 @@ async fn mint_and_receive_save_the_original_proofs_until_their_encrypted_events_
     wallet: Some(wallet.clone()),
     ..f.client()
   };
-  assert!(options.load(OTHER).await.is_err());
+  assert!(Arc::ptr_eq(&wallet, &options.load(MINT).await.unwrap()));
+  assert!(matches!(
+    options.load(OTHER).await,
+    Err(wallet::WalletError::Invalid("wallet mint mismatch"))
+  ));
+  assert!(matches!(
+    options.load("not a mint URL").await,
+    Err(wallet::WalletError::Invalid("mint URL"))
+  ));
   let issued = f.issue(MINT, 8, false).await;
   f.run(receive_token(issued, false, options.clone())).await;
   assert_eq!(

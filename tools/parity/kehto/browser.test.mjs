@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -13,6 +13,7 @@ import { build } from "esbuild";
 import * as nip19 from "nostr-tools/nip19";
 import { finalizeEvent, getPublicKey, verifyEvent } from "nostr-tools/pure";
 import { chromium } from "playwright";
+import { compilerArtifacts, dependencyDirectories } from "../cargo.mjs";
 
 const html = String.raw`<!doctype html><html><head><meta charset="utf-8"></head><body>
 <script>
@@ -95,22 +96,19 @@ function compileHost(work) {
     { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 32 * 1024 * 1024 },
   );
   const artifacts = new Map();
-  for (const line of cargo.trim().split("\n")) {
-    const entry = JSON.parse(line);
-    if (entry.reason !== "compiler-artifact") continue;
+  const outputs = compilerArtifacts(cargo);
+  for (const entry of outputs) {
     const library = entry.filenames.find((path) => /\.(rlib|dylib|so|dll)$/.test(path));
     if (library) artifacts.set(entry.target.name, library);
   }
   const executable = join(work, process.platform === "win32" ? "host.exe" : "host");
   const args = ["--edition=2024", join(import.meta.dirname, "host.rs"), "-o", executable];
-  const directories = new Set();
   for (const name of ["rustic_applesauce", "async_trait", "futures_util", "serde_json", "tokio"]) {
     const path = artifacts.get(name);
     assert(path, "Cargo did not build " + name);
     args.push("--extern", name + "=" + path);
-    directories.add(dirname(path));
   }
-  for (const dir of directories) args.push("-L", "dependency=" + dir);
+  for (const dir of dependencyDirectories(outputs)) args.push("-L", "dependency=" + dir);
   execFileSync(process.env.RUSTC || "rustc", args, { stdio: "inherit" });
   return executable;
 }
