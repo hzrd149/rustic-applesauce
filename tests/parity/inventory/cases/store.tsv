@@ -1,0 +1,1 @@
+core/event-store/__tests__/optimistic-verifier.test:46	store::tests::upstream::trusted_relay_sampling_skips_credit_but_still_rejects_an_invalid_signature	Rust verifies every uncached signature, including events from trusted relays. Sampling skips additional validation and evidence credit only.

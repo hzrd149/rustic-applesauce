@@ -1,0 +1,2 @@
+wallet/helpers/__tests__/animated-qr.test:50	animation_encodes_tokens_after_subscription_and_forwards_startup_errors	Rust links UR at compile time. Token encoding still begins on subscription and malformed tokens reach the subscriber as startup errors.
+wallet/helpers/__tests__/animated-qr.test:65	cancelled_scans_never_initialize_or_receive_errors_and_live_scans_do_both,incomplete_malformed_overlarge_and_source_failures_are_distinct	Rust links UR at compile time. Decoder creation waits for the first UR frame and reports constructor errors to active subscribers.
