@@ -6,7 +6,7 @@ use rustic_applesauce::{
   accounts::PrivateKeyAccount,
   casts::{EventCast, cast_user},
   factory::EventFactory,
-  relay::{Relay, RelayReqMessage, RelayReqOptions},
+  relay::{Relay, RelayReqMessage, RelayReqOptions, client::RelayPool},
   rx::{self, ObservableExt},
   signers::verify_event,
   sqlite::NativeSqliteEventDatabase,
@@ -82,14 +82,16 @@ async fn roundtrip() {
 
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let url = format!("ws://{}/", listener.local_addr().unwrap());
-  let (relay, driver) = Relay::websocket(url.clone(), Default::default()).unwrap();
+  let (pool, driver) = RelayPool::new().unwrap();
   let driver = tokio::spawn(driver);
+  let relay = pool.relay(&url).unwrap();
   let filter = Filter {
     authors: Some(vec![user.pubkey().into()]),
     kinds: Some(vec![0]),
     ..Default::default()
   };
-  let request = relay.req_with_options(
+  let request = Relay::req_with_options(
+    &relay,
     filter.clone(),
     RelayReqOptions::default().with_verification(),
   );
@@ -154,7 +156,20 @@ async fn roundtrip() {
   assert_eq!(next(&mut live).await, eose);
   assert_eq!(relay.reqs().len(), 1);
   drop(first);
-  send(&mut peer, json!(["EVENT", id, updated])).await;
+  // The publish acknowledgement and live update share one pooled socket.
+  let publisher = pool.relay(&url).unwrap();
+  let (published, ()) = tokio::join!(publisher.publish(updated.clone()), async {
+    let frame = receive(&mut peer).await;
+    assert_eq!(frame, json!(["EVENT", updated]));
+    let event: Event = serde_json::from_value(frame[1].clone()).unwrap();
+    assert!(verify_event(&event));
+    send(&mut peer, json!(["EVENT", id, event])).await;
+    send(&mut peer, json!(["OK", event.id, true, "saved"])).await;
+  });
+  let published = published.unwrap();
+  assert!(published.ok);
+  assert_eq!(published.from, url);
+  assert_eq!(published.message, "saved");
   assert_eq!(
     next(&mut live).await,
     RelayReqMessage::Event {
@@ -200,7 +215,7 @@ async fn roundtrip() {
   );
   drop(restarted);
   assert_eq!(receive(&mut peer).await, json!(["CLOSE", new_id]));
-  relay.shutdown();
+  assert!(pool.shutdown());
   driver.await.unwrap().unwrap();
 
   drop((profiles, current, user));
