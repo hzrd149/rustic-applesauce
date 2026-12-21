@@ -1,6 +1,6 @@
 # Applesauce port handoff
 
-Updated 2026-12-21 21:04 UTC. The PR is still pending. All 13 modules are in place. The immediate work is integration, coverage, final review and shipping.
+Updated 2026-12-21 21:20 UTC. The PR is pending. The port, conformance tools and integration tests are committed as `24922a6`, `8d35c87` and `fd884d5`. All 13 modules are in place and the independent review fixes are merged.
 
 ## What to resume
 
@@ -8,28 +8,28 @@ Work on `feat/applesauce-parity` in `rustic-applesauce`. The branch started clea
 
 The user asked for the complete Rust port, one Rx implementation, recognizable TypeScript APIs, 100% first-party test coverage, and a PR with a concise human summary, problem summary, solution philosophy, parity and test table, and useful JS vs Rust benchmarks. They explicitly authorized parallel work with at most four active agents and requested this handoff. Leave public docs untouched. Do not merge the PR.
 
-Follow `AGENTS.md`. This is an active GSD quick task under `.planning/quick/261221-q6e-applesauce-parity-and-coverage/`. The parent owns integration, commits, GSD state, push, and PR. Use the codebase-memory skill for structural exploration. The local `codebase-memory-mcp cli --quiet` CLI works if MCP disconnects. Check index coverage and read changed sources directly. The shared worktree contains substantial uncommitted changes. Inspect `git status -sb` before editing, preserve all work, and do not reset or clean the tree.
+Follow `AGENTS.md`. This is an active GSD quick task under `.planning/quick/261221-q6e-applesauce-parity-and-coverage/`. The parent owns integration, commits, GSD state, push, and PR. Use the codebase-memory skill for structural exploration. The local `codebase-memory-mcp cli --quiet` CLI works if MCP disconnects. Check index coverage and read changed sources directly. Inspect `git status -sb` before editing, preserve all work, and do not reset or clean the tree.
 
 ## Evidence so far
 
 | Area | Measured result |
 |---|---|
 | Upstream | 4,828 distinct library cases in 406 files passed on Node, Bun and browsers. The total including examples and scripts is 4,850. Pin 40060f5b adds 11 upstream commits since the first pass. |
-| API inventory | The strict checker passed with `workspace-v2f.log` and `inventory-v2f.json`. All 5,103 runtime entries and 891 types have a public Rust target and a passing test link. 4,085 executable test declarations link to Rust, 10 have explicit differences. One empty and one compiler-only site are separate. 2,589 runtime entries also link to TypeScript tests. |
-| Rust coverage | `workspace-cov8.json` reached 100% of lines, functions and regions with 2,330 passes. After typed additions, `workspace-cov9.json` has 2,338 passes, 103,752/103,752 lines, 14,920/14,920 functions and 163,540/163,542 regions. The two regions were in the typed factories. Their new shared implementation and tests need a fresh report. |
-| Typed API | The external compiler checks passed 10 positive controls and 31 expected rejections. Three core and seven wallet kinds now have checked templates, and the 69 named common templates are being integrated. |
-| Kehto | Kehto stays in JavaScript. Playwright runs the real @kehto/shell 0.38.0 in Chromium, using a sandboxed frame and MessageChannel with Rust host services. The ten-service check passed ten repeats including denied and allowed publishing, bytes, live events, EOSE, close and reload revocation. Test again after adding common NIP-19 operations. |
-| Interop | Compared 1,387,201 filter cases, 2,400 generated store operations, 4,000 query sets and 12,000 ordered projections. Rust and JS clients exchanged 16 signed NDR events locally against 0.0.190. Also tested 0.0.185 group delivery. The original loopback relay trace passed 100 repeats. Updated fixtures now exercise impossible filters. |
+| API inventory | All 5,103 runtime entries and 891 types have a public Rust target and a passing test link. 4,085 executable test declarations link to Rust, 10 have explicit differences. One empty and one compiler-only site are separate. 2,588 runtime entries also link directly to TypeScript tests. The final pass updates the Kehto, relay and profile evidence. |
+| Rust coverage | The clean `verified-coverage.json` recorded 2,358 passes, 104,112/104,112 lines, 14,942/14,942 functions and 164,221/164,221 regions. The benchmark separately covered 200/200 lines, 42/42 functions and 369/369 regions. Four doctests passed. Repeating as `final-coverage.json` with the expanded signed-publish test. |
+| Typed API | The external compiler checks passed 10 positive controls and 31 expected rejections. Three core and seven wallet kinds, 69 named common templates, five Wallet Connect templates, wallet envelopes and DNS results have checked projections. |
+| Kehto | Kehto stays in JavaScript. Playwright runs @kehto/shell 0.38.0 in Chromium, using a sandboxed frame and MessageChannel with Rust host services. The ten-service check exchanged 54 inbound and 63 outbound messages with no external requests. It passed ten repeats including denied and allowed publishing, NIP-19, bytes, live events, EOSE, close, Blob and ArrayBuffer uploads, and reload revocation. |
+| Quality | Strict Clippy and formatting passed. All 22 JS tool tests passed with 100% of lines, functions and branches in 12 first-party modules. Cargo and npm audit reported zero vulnerabilities. Cargo warns about two transitive packages marked unmaintained, chrono and instant. |
+| Interop | Compared 1,387,201 filter cases, 2,400 generated store operations, 4,000 query sets and 12,000 ordered projections. Rust and JS clients exchanged 16 signed NDR events locally against 0.0.190. Also tested 0.0.185 group delivery. The loopback relay trace passed 100 repeats alongside the signed profile test. Updated fixtures also exercise impossible filters. |
 | Benchmarks | All eight paired workloads have checksum comparisons. Measure release builds after the machine is quiet. |
 
 Count case declarations separately from expanded Vitest runs. Report platform and safety differences from `tests/parity/inventory/cases/*.tsv`. A mapped entry alone does not establish behavioral equality.
 
 ## Current priorities
 
-1. All 36 new or replaced cases and the new helper are merged. The four JSON traces match 40060f5b. Finish common typed aliases under `src/common/factories`, update `tests/parity/types/contracts.rs` and the TSV links from `$WORK/common-typed-*`. Check the Kehto JS SDK wire additions. The parent owns all TSV edits.
-2. Review the two independent audits on API evidence and relay client integration. Re-run the Rust tests and coverage after the typed helper consolidation in `src/factory/typed.rs`. Confirm the three-store regression, handle lifecycle, and Kehto browser harness.
-3. Run all gates below. Keep the final coverage target separate from temporary harnesses. Do not suppress lints, filter production files or count dependency code. Run the parity report against a complete successful test log. Check Linux CI after opening.
-4. Commit integrated Rust sources, tests, license and lockfile, then the parity tools, inventory and CI. Write the quick-task summary and record the result in `.planning/STATE.md`. Check the diff for generated artifacts, private paths, unrelated files and secrets. Keep the PR concise and use exact results.
+1. Finish `$WORK/final-{clippy,tests,coverage,parity}.log`. The round trip now publishes a signed profile on the live pool and receives the echo before the acknowledgement. Both loopback tests passed 100 consecutive runs.
+2. Run the eight paired release benchmarks with no other builds active. `$WORK/make-pr.py` reads `final-parity.json`, `final-coverage.json`, `bench-results.json`, `verified-doc.log` and `vitest-v2/packages.tsv`. Supply the code commit as the first positional argument. Review `$WORK/pr.md` before posting.
+3. Check the diff, push the branch, open the PR and follow Linux CI through completion. Write the quick-task summary and record the result in `.planning/STATE.md`. Use the same feature branch for any fixes and verify the final remote head.
 
 ## Decisions that matter
 
