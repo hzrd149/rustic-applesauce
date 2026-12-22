@@ -137,15 +137,18 @@ function render() {
   live.title = live.getAttribute("aria-label");
   live.classList.toggle("running", settings.live && !live.disabled && !feed.error);
   live.replaceChildren(el("span", "led"), label, icon(settings.live ? "pause" : "play"));
-  const description = demo ? "Sample feed" : "Public feed";
-  $("#account").replaceChildren(el("span", "visuallyHidden", "Choose feed"), avatar(owner, demo), el("span", "identity",
-    el("strong", "", owner.name || "Choose feed"), el("span", "", description)), icon("down"));
+  const description = state.access === "remote" ? "Remote signer" : "Read only";
+  $("#account").replaceChildren(el("span", "visuallyHidden", "Account"), avatar(owner, demo), el("span", "identity",
+    el("strong", "", owner.name || "Your feed"), el("span", "", description)), icon("down"));
   renderSidebar();
   const status = $("#status");
   status.classList.toggle("problem", offline || !!feed.error);
   status.textContent = offline ? "Connection lost. Trying again…" : feed.error ||
     (feed.loading ? "Looking up follows and write relays…" :
       total > follows.length ? "Showing the first " + follows.length + " of " + total + " follows." : "");
+  if (feed.failed_lookups && !feed.error && !offline) {
+    status.append(" Some profiles could not be loaded (" + feed.failed_lookups + "). Using fallback relays where available.");
+  }
   if (feed.error && !offline) status.append(button("retry", "Retry", null, "Retry"));
   renderItems();
 }
@@ -223,17 +226,11 @@ dialog.addEventListener("submit", async event => {
   const submit = form.querySelector(".submit");
   submit.disabled = true;
   try {
-    if (form.id === "profile") {
-      const key = data.get("key").trim();
-      if (!/^(nostr:)?(npub1|nprofile1|[a-f0-9]{64}$)/i.test(key)) throw Error("Enter a public key only.");
-      await post("profile", { key });
-    } else {
-      await update({
-        max_connections: Number(data.get("max_connections")),
-        max_per_author: Number(data.get("max_per_author")),
-        fallbacks: data.getAll("fallbacks"),
-      });
-    }
+    await update({
+      max_connections: Number(data.get("max_connections")),
+      max_per_author: Number(data.get("max_per_author")),
+      fallbacks: data.getAll("fallbacks"),
+    });
     dialog.close();
   } catch (error) {
     form.querySelector(".error").textContent = error.message;
@@ -266,10 +263,10 @@ const actions = {
   },
   live: () => update({ live: !state.settings.live }),
   more: () => update({ days: state.settings.days === 1 ? 3 : 7 }),
-  retry: () => post("profile", { key: state.demo ? null : state.pubkey }),
-  async sample() {
-    await post("profile", { key: null });
-    dialog.close();
+  retry: () => post("retry", {}),
+  async logout() {
+    await post("logout", {});
+    leaveFeed();
   },
 };
 
@@ -281,7 +278,7 @@ document.addEventListener("click", async event => {
   if (filter) return selectFilter(filter);
   if (!action || !state) return;
   try {
-    if (["live", "more", "sample", "retry"].includes(action)) node.disabled = true;
+    if (["live", "more", "logout", "retry"].includes(action)) node.disabled = true;
     await actions[action](value, node);
   } catch (error) {
     toast(error.message);
@@ -310,8 +307,13 @@ setInterval(() => {
 // The browser only consumes snapshots. Discovery, history and live subscriptions
 // all run in Rust and end when the last EventSource goes away.
 const stream = new EventSource("/api/events");
+function leaveFeed() {
+  stream.close();
+  location.replace("/");
+}
 stream.onmessage = event => {
   const next = JSON.parse(event.data);
+  if (!next) return leaveFeed();
   const switched = state && savedKey(state) !== savedKey(next);
   if (!state || switched) {
     saved = new Map(read(savedKey(next), []));

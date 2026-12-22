@@ -30,10 +30,14 @@ export async function collect(page) {
 
 if (process.env.OUTBOX_COVERAGE === "1") {
   after(() => {
+    const gaps = [];
     for (const [name, { source, covered }] of files) {
-      const missed = covered.indexOf(0);
-      const line = source.slice(0, missed).split("\n").length;
-      assert.equal(missed, -1, `Uncovered browser JavaScript in ${name} on line ${line}`);
+      for (let i = 0; i < covered.length; i++) {
+        if (covered[i] || (i > 0 && !covered[i - 1])) continue;
+        const line = source.slice(0, i).split("\n").length;
+        gaps.push(name + ":" + line);
+      }
     }
+    assert.deepEqual(gaps, [], "Uncovered browser JavaScript at " + gaps.join(", "));
   });
 }

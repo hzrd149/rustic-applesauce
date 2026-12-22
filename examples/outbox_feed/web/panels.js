@@ -22,26 +22,15 @@ function form(name, submit, ...fields) {
   return box;
 }
 
-export function accountPanel({ demo, feed }) {
-  const input = el("input");
-  input.name = "key";
-  input.type = "text";
-  input.required = true;
-  input.autocomplete = "off";
-  input.spellcheck = false;
-  input.placeholder = "npub1…, nprofile1… or hex";
-  input.maxLength = 4096;
-  const label = demo ? "Restart sample feed" : "Open sample feed";
-  const sample = button("sample", label, null, icon("home"), label);
-  sample.className = "secondary";
-  show("Choose a feed",
-    el("p", "", "You’re reading ", el("strong", "", feed.owner.name || "a public profile"),
-      demo ? "’s sample feed from five local relays." : "’s feed from public relays."),
-    form("profile", "Open public feed",
-      el("label", "", "Public key", input),
-      el("small", "", "This looks up public follows and notes on Nostr. Never enter a private key. All open tabs share the same feed.")),
-    sample);
-  input.focus();
+export function accountPanel({ access, feed, pubkey }) {
+  const logout = button("logout", "Sign out", null, "Sign out");
+  logout.className = "secondary";
+  show("Account",
+    el("p", "", el("strong", "", feed.owner.name || "Public profile"),
+      access === "remote" ? " · Signed in with a remote signer" : " · Read only"),
+    identifier(feed.owner.npub || pubkey),
+    el("small", "", "Signing out closes this feed in every tab. Saved notes stay in this browser."),
+    logout);
 }
 
 export function settingsPanel(state) {
@@ -136,6 +125,6 @@ export function aboutPanel() {
   show("About Outbox",
     el("p", "", "The feed reads your follows, looks up where each person publishes and selects relays to cover as many people as it can."),
     el("p", "", "Rustic Applesauce uses that selection for history and live notes. Choose a relay to see who it covers, or a note to see where it came from."),
-    el("p", "", "The sample uses fictional people and five local WebSocket relays. Public feeds read up to 300 follows and show the latest 250 notes. Saved notes stay in this browser."),
+    el("p", "", "The feed reads up to 1,000 follows and shows the latest 250 public notes. Saved notes stay in this browser."),
     source);
 }

@@ -50,7 +50,8 @@ async fn with_server(app: Arc<App>, test: impl AsyncFnOnce(Browser)) {
 }
 
 fn local(fixture: fixture::Fixture) -> Arc<App> {
-  App::new(fixture, None, vec![]).unwrap()
+  let npub = npub_encode(&fixture.source.pubkey).unwrap();
+  App::new(Some(fixture), Some(&npub), vec![]).unwrap()
 }
 
 #[tokio::test]
@@ -60,6 +61,9 @@ async fn embedded_assets_are_same_origin_and_static_reads_create_no_relay_demand
     for (path, mime) in [
       ("/", "text/html"),
       ("/app.js", "text/javascript"),
+      ("/login.js", "text/javascript"),
+      ("/login.css", "text/css"),
+      ("/sigport.mjs", "text/javascript"),
       ("/panels.js", "text/javascript"),
       ("/view.js", "text/javascript"),
       ("/icons.js", "text/javascript"),
@@ -98,8 +102,17 @@ async fn embedded_assets_are_same_origin_and_static_reads_create_no_relay_demand
       let response = request.json(&json!({"key":null})).send().await.unwrap();
       assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
-    assert_eq!(app.current.borrow().snapshots.receiver_count(), 0);
-    app.fixture.idle().await;
+    assert_eq!(
+      app
+        .current
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .snapshots
+        .receiver_count(),
+      0
+    );
+    app.fixture.as_ref().unwrap().idle().await;
   })
   .await;
 }
@@ -108,7 +121,7 @@ async fn embedded_assets_are_same_origin_and_static_reads_create_no_relay_demand
 async fn bad_settings_do_not_change_limits_or_admit_arbitrary_relays() {
   let app = local(fixture::start().await.unwrap());
   with_server(app.clone(), async |browser| {
-    let source = &app.fixture.source;
+    let source = &app.fixture.as_ref().unwrap().source;
     let initial = Settings::new(source);
     let fallback = &source.allowed[0];
     for (name, value) in [
@@ -125,7 +138,10 @@ async fn bad_settings_do_not_change_limits_or_admit_arbitrary_relays() {
         StatusCode::BAD_REQUEST
       );
     }
-    assert_eq!(*app.current.borrow().settings.borrow(), initial);
+    assert_eq!(
+      *app.current.borrow().as_ref().unwrap().settings.borrow(),
+      initial
+    );
     assert_eq!(
       browser.post("profile", &json!({"unknown":1})).await,
       StatusCode::UNPROCESSABLE_ENTITY
@@ -147,47 +163,42 @@ async fn bad_settings_do_not_change_limits_or_admit_arbitrary_relays() {
 }
 
 #[tokio::test]
-async fn only_operator_urls_are_used_even_for_a_profile_with_relay_hints() {
+async fn read_only_accepts_only_public_npubs_and_uses_operator_relays() {
   let key = "a2".repeat(32);
   let profile = ProfilePointer {
     pubkey: key.clone(),
     relays: vec!["wss://unlisted.example/".into()],
   };
+  let npub = npub_encode(&key).unwrap();
   let options = vec!["wss://OTHER.example".into(), "wss://other.example/".into()];
-  let app = App::new(
-    fixture::start().await.unwrap(),
-    Some(&key.to_uppercase()),
-    options,
-  )
-  .unwrap();
-  assert_eq!(app.current.borrow().source.pubkey, key);
-  with_server(app.clone(), async |browser| {
-    for input in [
-      format!("nostr:{}", npub_encode(&key).unwrap()),
-      nprofile_encode(&profile).unwrap(),
-    ] {
+  let app = App::new(None, Some(&npub), options).unwrap();
+  assert_eq!(app.current.borrow().as_ref().unwrap().source.pubkey, key);
+  with_server(app, async |browser| {
+    for input in [&key, &nprofile_encode(&profile).unwrap()] {
       assert_eq!(
         browser.post("profile", &json!({"key":input})).await,
-        StatusCode::NO_CONTENT
-      );
-      let view: Value = browser.get("/api/state").await.json().await.unwrap();
-      assert_eq!(view["pubkey"], key);
-      assert_eq!(view["demo"], false);
-      let relays = view["allowed"].as_array().unwrap();
-      assert!(!relays.contains(&json!(profile.relays[0])));
-      assert_eq!(
-        relays
-          .iter()
-          .filter(|url| *url == "wss://other.example/")
-          .count(),
-        1
+        StatusCode::BAD_REQUEST
       );
     }
     assert_eq!(
-      browser.post("profile", &json!({"key":null})).await,
+      browser
+        .post("profile", &json!({"key":format!("nostr:{npub}")}))
+        .await,
       StatusCode::NO_CONTENT
     );
-    assert!(app.current.borrow().demo);
+    let view: Value = browser.get("/api/state").await.json().await.unwrap();
+    assert_eq!(view["pubkey"], key);
+    assert_eq!(view["demo"], false);
+    assert_eq!(view["access"], "read-only");
+    let relays = view["allowed"].as_array().unwrap();
+    assert!(!relays.contains(&json!(profile.relays[0])));
+    assert_eq!(
+      relays
+        .iter()
+        .filter(|url| *url == "wss://other.example/")
+        .count(),
+      1
+    );
   })
   .await;
   for url in [
@@ -198,15 +209,8 @@ async fn only_operator_urls_are_used_even_for_a_profile_with_relay_hints() {
   ] {
     assert!(public_relays(vec![url.to_owned()]).is_err());
   }
-  assert!(
-    App::new(
-      fixture::start().await.unwrap(),
-      None,
-      vec!["invalid".into()]
-    )
-    .is_err()
-  );
-  assert!(App::new(fixture::start().await.unwrap(), Some("nsec1secret"), vec![]).is_err());
+  assert!(App::new(None, None, vec!["invalid".into()]).is_err());
+  assert!(App::new(None, Some("nsec1secret"), vec![]).is_err());
 }
 
 #[tokio::test]
@@ -234,18 +238,18 @@ async fn tabs_share_one_feed_and_reconnect_with_history_after_the_last_reader_le
     .await;
     drop(other);
 
-    let former = app.current.borrow().clone();
+    let former = app.current.borrow().clone().unwrap();
     assert_eq!(
-      browser.post("profile", &json!({"key":null})).await,
+      browser.post("retry", &json!({})).await,
       StatusCode::NO_CONTENT
     );
     former.snapshots.closed().await;
-    until(&mut tab, |v| populated(v) && v["settings"]["days"] == 1).await;
+    until(&mut tab, |v| populated(v) && v["settings"]["days"] == 7).await;
     drop(tab);
-    let reader = app.current.borrow().clone();
+    let reader = app.current.borrow().clone().unwrap();
     reader.snapshots.closed().await;
-    app.fixture.idle().await;
-    app.fixture.post().await;
+    app.fixture.as_ref().unwrap().idle().await;
+    app.fixture.as_ref().unwrap().post().await;
     let mut returning = views(browser.get("/api/events").await);
     until(&mut returning, |v| {
       v["feed"]["notes"][0]["content"] == sample::LIVE[0].1
@@ -279,7 +283,16 @@ async fn a_disconnected_first_tab_does_not_consume_the_next_tabs_demand() {
   app.opened.notify_one();
   let server = serve(app.clone(), 0).await.unwrap();
   tokio::task::yield_now().await;
-  assert_eq!(app.current.borrow().snapshots.receiver_count(), 0);
+  assert_eq!(
+    app
+      .current
+      .borrow()
+      .as_ref()
+      .unwrap()
+      .snapshots
+      .receiver_count(),
+    0
+  );
   let browser = Browser {
     client: Client::builder().no_proxy().build().unwrap(),
     url: server.url.clone(),
@@ -302,4 +315,145 @@ async fn a_disconnected_first_tab_does_not_consume_the_next_tabs_demand() {
   })
   .await
   .unwrap();
+}
+
+#[tokio::test]
+async fn the_reader_starts_signed_out_and_logout_stops_every_tab() {
+  let fixture = fixture::start().await.unwrap();
+  let npub = npub_encode(&fixture.source.pubkey).unwrap();
+  let initial = Settings::new(&fixture.source);
+  let app = App::new(Some(fixture), None, vec![]).unwrap();
+  with_server(app.clone(), async |browser| {
+    let page = browser.get("/").await;
+    assert_eq!(
+      page.headers()[header::CONTENT_SECURITY_POLICY],
+      web::LOGIN_POLICY
+    );
+    assert!(page.text().await.unwrap().contains("/login.js"));
+    assert_eq!(
+      browser
+        .get("/api/state")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap(),
+      Value::Null
+    );
+    assert_eq!(
+      browser.post("settings", &json!(initial)).await,
+      StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+      browser.post("retry", &json!({})).await,
+      StatusCode::UNAUTHORIZED
+    );
+    let mut tab = views(browser.get("/api/events").await);
+    until(&mut tab, Value::is_null).await;
+    assert_eq!(
+      browser.post("profile", &json!({"key":npub})).await,
+      StatusCode::NO_CONTENT
+    );
+    until(&mut tab, |v| v["feed"]["notes"][0].is_object()).await;
+    assert!(
+      browser
+        .get("/")
+        .await
+        .text()
+        .await
+        .unwrap()
+        .contains("/app.js")
+    );
+    let reader = app.current.borrow().clone().unwrap();
+    assert_eq!(
+      browser.post("logout", &json!({})).await,
+      StatusCode::NO_CONTENT
+    );
+    until(&mut tab, Value::is_null).await;
+    reader.snapshots.closed().await;
+    app.fixture.as_ref().unwrap().idle().await;
+  })
+  .await;
+}
+
+#[tokio::test]
+async fn a_remote_session_requires_a_signed_loopback_request_and_cannot_replay_it() {
+  use base64::{Engine as _, engine::general_purpose::STANDARD};
+  use rustic_applesauce::{
+    EventTemplate,
+    signers::{PrivateKeySigner, Signer},
+  };
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  with_server(App::new(None, None, vec![]).unwrap(), async |browser| {
+    let signer = PrivateKeySigner::new();
+    let request = |path: &str| {
+      browser
+        .client
+        .post(format!("{}/api/{path}", browser.url))
+        .header(header::ORIGIN, &browser.url)
+    };
+    for login in [request("login?x"), request("login").body("body")] {
+      assert_eq!(
+        login.send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+      );
+    }
+    assert_eq!(
+      request("login").send().await.unwrap().status(),
+      StatusCode::UNAUTHORIZED
+    );
+    let malformed = request("login")
+      .header(header::AUTHORIZATION, [0xff].as_slice())
+      .send()
+      .await
+      .unwrap();
+    assert_eq!(malformed.status(), StatusCode::UNAUTHORIZED);
+    for clear in [false, true] {
+      let nonce = request("challenge")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+      let proof = signer
+        .sign_event(EventTemplate {
+          kind: 27_235,
+          created_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+          content: String::new(),
+          tags: vec![
+            vec!["u".into(), format!("{}/api/login", browser.url)],
+            vec!["method".into(), "POST".into()],
+            vec!["challenge".into(), nonce],
+          ],
+        })
+        .await
+        .unwrap();
+      let auth = format!(
+        "Nostr {}",
+        STANDARD.encode(serde_json::to_vec(&proof).unwrap())
+      );
+      let submit = || request("login").header(header::AUTHORIZATION, &auth).send();
+      if !clear {
+        assert_eq!(submit().await.unwrap().status(), StatusCode::NO_CONTENT);
+        let view = browser
+          .get("/api/state")
+          .await
+          .json::<Value>()
+          .await
+          .unwrap();
+        assert_eq!(view["access"], "remote");
+        assert_eq!(view["pubkey"], signer.public_key());
+      }
+      assert_eq!(
+        request("logout").send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+      );
+      assert_eq!(submit().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+  })
+  .await;
 }

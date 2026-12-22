@@ -5,7 +5,7 @@ mod view;
 
 use std::{sync::Arc, time::Duration};
 
-use futures_util::{StreamExt, future::try_join_all};
+use futures_util::{StreamExt, stream};
 use rustic_applesauce::{
   Event, EventStore, Filter, ObservableExt, RelayPool, Rx,
   helpers::{
@@ -17,7 +17,8 @@ use rustic_applesauce::{
     create_outbox_timeline_loader,
   },
   relay::{
-    GroupSubscriptionOptions, PoolConfig, RelayGroupError, RelayLiveness, WebSocketRelayFactory,
+    CompleteAfterIdleOptions, GroupSubscriptionOptions, LiveRequestOptions, PoolConfig,
+    RelayGroupError, RelayLiveness, WebSocketRelayFactory, complete_after_idle,
     ignore_unhealthy_relays, ignore_unhealthy_relays_on_pointers,
   },
   rx::{
@@ -36,6 +37,10 @@ use crate::model::{Settings, Snapshot, Source};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+const FOLLOW_LIMIT: usize = 1_000;
+const PROFILE_BATCH: usize = 100;
+const CONCURRENT_LOOKUPS: usize = 3;
+const AUTHORS_PER_REQUEST: usize = 500;
 const NOTE_LIMIT: usize = 250;
 
 #[derive(Debug, thiserror::Error)]
@@ -97,16 +102,21 @@ pub async fn run(
 
 // Bootstrap from trusted lookup relays. No relay supplied by a contact gets
 // dialed by discovery, and the store verifies signatures before projection.
-async fn discover(session: &Session, source: &Source) -> Result<(Vec<ProfilePointer>, usize)> {
+async fn discover(
+  session: &Session,
+  source: &Source,
+  output: &watch::Sender<Snapshot>,
+) -> Result<(Vec<ProfilePointer>, usize)> {
   let Session { pool, store, .. } = session;
-  let lookup = async |authors, kinds, what| -> Result<()> {
+  let lookup = async |authors: Vec<String>, kinds: Vec<u64>, options, what| -> Result<()> {
     let filter = Filter {
+      limit: Some(authors.len() * kinds.len()),
       authors: Some(authors),
       kinds: Some(kinds),
       ..Default::default()
     };
     let events = pool
-      .request(source.lookup.clone(), filter.clone())
+      .request_with_options(source.lookup.clone(), filter.clone(), options)
       .filter(move |event| filter.matches(event))
       .into_cloneable_boxed();
     // Missing profiles and mailboxes are normal. Fallback routing handles them.
@@ -116,21 +126,61 @@ async fn discover(session: &Session, source: &Source) -> Result<(Vec<ProfilePoin
     }
     Ok(())
   };
-  lookup(vec![source.pubkey.clone()], vec![0, 3], "the follow list").await?;
+  lookup(
+    vec![source.pubkey.clone()],
+    vec![0, 3],
+    LiveRequestOptions::default(),
+    "the follow list",
+  )
+  .await?;
   let follows = store
     .get_replaceable(3, &source.pubkey, None)
     .ok_or("No verified follow list on the lookup relays")?;
   // Deduplicate the signed public contacts before bounding the work.
   let mut contacts = merge_contacts(get_public_contacts(&follows));
-  let total = contacts.len();
-  contacts.truncate(300);
-  // Up to three requests share the same sockets and run concurrently.
-  let batches = contacts.chunks(100).map(|group| {
-    let authors = group.iter().map(|p| p.pubkey.clone()).collect();
-    lookup(authors, vec![0, 10002], "profiles and write relays")
+  output.send_modify(|s| {
+    s.owner = view::profile(store, &source.pubkey);
+    s.total_follows = contacts.len();
   });
-  try_join_all(batches).await?;
-  Ok((contacts, total))
+  contacts.truncate(FOLLOW_LIMIT);
+
+  // The lookup sockets are already open. After the first EOSE, give slower
+  // relays time to contribute without waiting on a silent peer in each batch.
+  let options = LiveRequestOptions {
+    timeout: Some(Duration::from_secs(3)),
+    first_response_timeout: Some(Duration::from_secs(2)),
+    complete: complete_after_idle(CompleteAfterIdleOptions {
+      grace: Duration::from_millis(650),
+      idle: Duration::from_millis(300),
+      ..Default::default()
+    }),
+    ..Default::default()
+  };
+  let batches: Vec<_> = contacts
+    .chunks(PROFILE_BATCH)
+    .map(|group| {
+      let count = group.len();
+      let authors = group.iter().map(|p| p.pubkey.clone()).collect();
+      let pending = lookup(
+        authors,
+        vec![0, 10002],
+        options.clone(),
+        "profiles and write relays",
+      );
+      async move { (count, pending.await) }
+    })
+    .collect();
+  let mut requests = stream::iter(batches).buffer_unordered(CONCURRENT_LOOKUPS);
+  let mut failed = 0;
+  while let Some((count, result)) = requests.next().await {
+    if let Err(error) = result {
+      failed += count;
+      if failed == contacts.len() {
+        return Err(error);
+      }
+    }
+  }
+  Ok((contacts, failed))
 }
 
 pub(super) fn outbox_map(
@@ -168,6 +218,29 @@ pub(super) fn outbox_map(
   rx::share_replay(maps, 1, true)
 }
 
+// A popular relay (or the only fallback) can serve the entire follow list.
+// Keep each REQ below 64 KiB without changing the relay selection.
+fn request_maps(maps: &Rx<OutboxMap>, authors: usize) -> Vec<Rx<OutboxMap>> {
+  (0..authors.div_ceil(AUTHORS_PER_REQUEST).max(1))
+    .map(|page| {
+      let chunks = maps
+        .clone()
+        .map(move |map| {
+          map
+            .into_iter()
+            .filter_map(|(url, users)| {
+              let group = users.chunks(AUTHORS_PER_REQUEST).nth(page)?;
+              Some((url, group.to_vec()))
+            })
+            .collect()
+        })
+        .distinct_until_changed()
+        .into_cloneable_boxed();
+      rx::share_replay(chunks, 1, true)
+    })
+    .collect()
+}
+
 async fn read(
   session: &Session,
   source: &Source,
@@ -179,16 +252,15 @@ async fn read(
     store,
     health,
   } = session;
-  let (contacts, total_follows) = discover(session, source).await?;
+  let (contacts, failed_lookups) = discover(session, source, output).await?;
   let authors: Vec<_> = contacts.iter().map(|p| p.pubkey.clone()).collect();
   let people = authors
     .iter()
     .map(|key| view::profile(store, key))
     .collect();
   output.send_modify(|state| {
-    state.owner = view::profile(store, &source.pubkey);
     state.people = people;
-    state.total_follows = total_follows;
+    state.failed_lookups = failed_lookups;
     state.loading = !authors.is_empty();
   });
 
@@ -201,7 +273,8 @@ async fn read(
     source.allowed.clone(),
     limits.clone().into_cloneable_boxed(),
   );
-  let routes = view::activity(pool.client(), maps.clone(), health, source.allowed.clone());
+  let groups = request_maps(&maps, authors.len());
+  let routes = view::activity(pool.client(), maps, health, source.allowed.clone());
 
   let notes = Filter {
     kinds: Some(vec![1]),
@@ -211,35 +284,49 @@ async fn read(
   let range =
     |days: u64| TimelineWindow::new(until.saturating_sub(days.saturating_mul(86400)), until);
   let mut windows = BehaviorSubject::<TimelineWindow>::shared(range(current.days));
-  let history = create_outbox_timeline_loader(
-    pool.clone(),
-    maps.clone(),
-    notes.clone(),
-    TimelineLoaderOptions {
-      event_store: Some(store.clone()),
-      liveness: Some(Arc::new(health.clone())),
-      ..Default::default()
-    },
-  )
-  .expect("the default timeline limits are valid");
+  let history: Vec<_> = groups
+    .iter()
+    .map(|group| {
+      create_outbox_timeline_loader(
+        pool.clone(),
+        group.clone(),
+        notes.clone(),
+        TimelineLoaderOptions {
+          event_store: Some(store.clone()),
+          liveness: Some(Arc::new(health.clone())),
+          ..Default::default()
+        },
+      )
+      .expect("the default timeline limits are valid")
+    })
+    .collect();
   // Each history request targets one relay. Its failure belongs in the
   // inspector while the other routes can still supply notes.
-  let activity = (routes, history.status())
+  let statuses: Vec<_> = history.iter().map(|loader| loader.status()).collect();
+  let activity = (routes, statuses.combine())
     .combine()
     .map(|(mut routes, states)| {
       for route in &mut routes {
-        for entry in states.iter().filter(|entry| entry.source == route.url) {
+        for entry in states
+          .iter()
+          .flatten()
+          .filter(|entry| entry.source == route.url)
+        {
           route.unhealthy |= entry.reason == Some(TimelineReason::Request);
           route.partial |= entry.reason == Some(TimelineReason::Boundary);
         }
       }
       let loading = states
         .iter()
+        .flatten()
         .any(|entry| entry.state == TimelineState::Loading);
       (routes, loading)
     });
   let mut activity = rx::latest(activity.distinct_until_changed().into_cloneable_boxed());
-  let _history = consume(history.load(windows.clone().into_cloneable_boxed()), output);
+  let _history: Vec<_> = history
+    .iter()
+    .map(|loader| consume(loader.load(windows.clone().into_cloneable_boxed()), output))
+    .collect();
 
   let listen = |since| {
     let filter = Filter {
@@ -248,10 +335,15 @@ async fn read(
       ..notes.clone()
     };
     let options = GroupSubscriptionOptions::default().with_event_store(store.clone());
-    consume(
-      pool.outbox_subscription_with_options(maps.clone(), filter, options),
-      output,
-    )
+    groups
+      .iter()
+      .map(|group| {
+        consume(
+          pool.outbox_subscription_with_options(group.clone(), filter.clone(), options.clone()),
+          output,
+        )
+      })
+      .collect::<Vec<_>>()
   };
   let mut resume = until.saturating_sub(60);
   let mut live = current.live.then(|| listen(resume));

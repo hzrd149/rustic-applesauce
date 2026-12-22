@@ -142,7 +142,7 @@ export function network(state) {
       place(cluster, face, point);
     });
   });
-  const reader = button("account", "Change reader", null, avatar(owner, state.demo));
+  const reader = button("account", "View account", null, avatar(owner, state.demo));
   reader.className = "reader";
   place(map, reader, center);
   if (routes.length > groups.length) map.append(el("span", "mapLabel", "Top 6"));

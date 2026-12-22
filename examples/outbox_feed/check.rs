@@ -1,6 +1,7 @@
 //! Exercise the local feed through the same SSE endpoint as a browser.
 
 use futures_util::{Stream, StreamExt, TryStreamExt};
+use rustic_applesauce::helpers::npub_encode;
 use serde_json::Value;
 use tokio::io::AsyncBufReadExt;
 use tokio_stream::wrappers::LinesStream;
@@ -39,6 +40,16 @@ pub async fn run(url: &str, app: &App) {
     .no_proxy()
     .build()
     .expect("local HTTP client");
+  let fixture = app.fixture.as_ref().expect("offline relay network");
+  let key = npub_encode(&fixture.source.pubkey).expect("fixture public key");
+  client
+    .post(format!("{url}/api/profile"))
+    .header("Origin", url)
+    .json(&serde_json::json!({ "key": key }))
+    .send()
+    .await
+    .and_then(reqwest::Response::error_for_status)
+    .expect("open the offline feed read-only");
   let response = client
     .get(format!("{url}/api/events"))
     .send()
@@ -57,7 +68,7 @@ pub async fn run(url: &str, app: &App) {
       })
   })
   .await;
-  app.fixture.post().await;
+  fixture.post().await;
   until(&mut stream, |state| {
     let newest = &state["feed"]["notes"][0];
     newest["content"] == sample::LIVE[0].1 && newest["relays"][0].is_string()

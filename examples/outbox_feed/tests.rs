@@ -165,8 +165,9 @@ async fn large_follow_lists_load_in_batches_even_if_one_lookup_fails() {
   with_feed(&network, async |_controls, mut updates| {
     let feed = snapshot(&mut updates, |s| !s.notes.is_empty()).await;
     assert_eq!(feed.total_follows, 305);
-    assert_eq!(feed.people.len(), 300);
-    // Each batch contains real profiles mixed with unnamed follows.
+    assert_eq!(feed.people.len(), 305);
+    assert_eq!(feed.failed_lookups, 0);
+    // The sample mixes real profiles with unnamed follows.
     for &(name, _, _) in &PEOPLE[1..] {
       assert!(feed.people.iter().any(|person| person.name == name));
     }
@@ -204,13 +205,15 @@ async fn an_unknown_key_and_an_unavailable_lookup_have_different_errors() {
   );
 }
 
-#[tokio::test]
-async fn a_denied_profile_batch_is_distinct_from_a_missing_follow_list() {
+// This relay refuses the first profile batch. Only one author advertises it
+// explicitly. Everyone else relies on the reader's fallback.
+async fn restricted_relay(count: usize) -> (Source, tokio::task::JoinHandle<()>) {
   use std::sync::Arc;
 
   use futures_util::SinkExt;
   use rustic_applesauce::{
-    common::factories::ContactsFactory,
+    common::factories::{ContactsFactory, NoteFactory},
+    factory::{MailboxesFactory, ProfileFactory},
     relay::{ClientMessage, RelayMessage, decode_client_message},
     signers::PrivateKeySigner,
   };
@@ -218,48 +221,127 @@ async fn a_denied_profile_batch_is_distinct_from_a_missing_follow_list() {
   use tokio_tungstenite::{accept_async, tungstenite::Message};
 
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let url = format!("ws://{}", listener.local_addr().unwrap());
+  let url = format!("ws://{}/", listener.local_addr().unwrap());
   let owner = Arc::new(PrivateKeySigner::from_bytes(&[1; 32]).unwrap());
   let source = Source {
     pubkey: owner.public_key(),
     lookup: vec![url.clone()],
     allowed: vec![url],
   };
+  let writer = Arc::new(PrivateKeySigner::from_bytes(&[2; 32]).unwrap());
+  let author = writer.public_key();
   let follows = ContactsFactory::create()
-    .add_contact("ab".repeat(32), None)
+    .modify_public_tags(move |tags| {
+      for index in 1..=count {
+        let key = if index == 1_000 {
+          author.clone()
+        } else {
+          format!("{index:064x}")
+        };
+        tags.push(vec!["p".into(), key]);
+      }
+    })
     .sign_with(owner)
+    .await
+    .unwrap();
+  let profile = ProfileFactory::create()
+    .name("Last author")
+    .sign_with(writer.clone())
+    .await
+    .unwrap();
+  let mailbox = MailboxesFactory::create()
+    .outboxes(&source.allowed)
+    .sign_with(writer.clone())
+    .await
+    .unwrap();
+  let note = NoteFactory::create("At the end of the list")
+    .sign_with(writer)
     .await
     .unwrap();
   let relay = tokio::spawn(async move {
     let (client, _) = listener.accept().await.unwrap();
     let mut ws = accept_async(client).await.unwrap();
     while let Some(Ok(Message::Text(text))) = ws.next().await {
+      assert!(text.len() < 64 * 1024);
       let ClientMessage::Req { id, filters } = decode_client_message(&text).unwrap() else {
         continue;
       };
-      let reply = if filters.iter().any(|f| f.matches(&follows)) {
-        let event = RelayMessage::Event {
-          id: id.clone(),
-          event: follows.clone(),
-        };
-        ws.send(Message::text(event.to_json().unwrap()))
-          .await
-          .unwrap();
-        RelayMessage::Eose { id }
-      } else {
+      let authors = filters[0].authors.as_ref().unwrap();
+      let metadata = filters[0].kinds.as_ref().unwrap().contains(&10002);
+      assert!(authors.len() <= if metadata { 100 } else { 500 });
+      let reply = if metadata && authors.contains(&format!("{:064x}", 1)) {
         RelayMessage::Closed {
           id,
           message: "restricted: profile requests disabled".into(),
         }
+      } else {
+        for event in [&follows, &profile, &mailbox, &note] {
+          if filters[0].matches(event) {
+            let response = RelayMessage::Event {
+              id: id.clone(),
+              event: event.clone(),
+            };
+            ws.send(Message::text(response.to_json().unwrap()))
+              .await
+              .unwrap();
+          }
+        }
+        RelayMessage::Eose { id }
       };
       ws.send(Message::text(reply.to_json().unwrap()))
         .await
         .unwrap();
     }
   });
+  (source, relay)
+}
+
+#[tokio::test]
+async fn a_denied_profile_batch_is_distinct_from_a_missing_follow_list() {
+  let (source, relay) = restricted_relay(1).await;
   let error = discovery_error(source).await;
   relay.await.unwrap();
   assert!(error.contains("couldn't load profiles and write relays"));
+}
+
+#[tokio::test]
+async fn a_partial_profile_failure_keeps_the_thousandth_author_in_the_feed() {
+  let (source, relay) = restricted_relay(1_005).await;
+  let (controls, input) = watch::channel(Settings::new(&source));
+  let (output, mut updates) = watch::channel(Snapshot::default());
+  let reader = tokio::spawn(feed::run(source, input, output));
+  let feed = timeout(
+    Duration::from_secs(12),
+    snapshot(&mut updates, |s| {
+      !s.notes.is_empty() && s.relays.iter().any(|r| r.requests >= 2)
+    }),
+  )
+  .await
+  .unwrap();
+  assert_eq!(feed.total_follows, 1_005);
+  assert_eq!(feed.people.len(), 1_000);
+  assert_eq!(feed.failed_lookups, 100);
+  assert_eq!(feed.people[999].name, "Last author");
+  assert_eq!(feed.notes[0].pubkey, feed.people[999].pubkey);
+  assert_eq!(feed.relays[0].authors.len(), 1_000);
+
+  // Shrinking a route across the page boundary must close the second REQ.
+  controls.send_modify(|settings| settings.fallbacks.clear());
+  let narrow = timeout(
+    Duration::from_secs(5),
+    snapshot(&mut updates, |s| {
+      s.relays
+        .iter()
+        .any(|r| r.authors.len() == 1 && r.requests == 1)
+    }),
+  )
+  .await
+  .unwrap();
+  assert_eq!(narrow.relays[0].authors[0], feed.people[999].pubkey);
+  drop(controls);
+  drop(updates);
+  reader.await.unwrap().unwrap();
+  relay.await.unwrap();
 }
 
 #[tokio::test]

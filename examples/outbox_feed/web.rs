@@ -1,11 +1,28 @@
-use axum::{Router, http::header, response::Html, routing::get};
+use axum::{Router, http::header, routing::get};
 
 pub const POLICY: &str = "default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'";
+// Only the sign-in page can talk to a user-selected NIP-46 signer relay.
+pub const LOGIN_POLICY: &str = "default-src 'self'; img-src 'self' data:; connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'";
 
 // All assets ship with the example. No bundler, CDNs or network image requests.
 pub fn assets<S: Clone + Send + Sync + 'static>() -> Router<S> {
-  let mut router = Router::new().route("/", get(|| async { Html(include_str!("web/index.html")) }));
+  let mut router = Router::new();
   for (path, mime, body) in [
+    (
+      "/login.js",
+      "text/javascript",
+      include_bytes!("web/login.js").as_slice(),
+    ),
+    (
+      "/login.css",
+      "text/css",
+      include_bytes!("web/login.css").as_slice(),
+    ),
+    (
+      "/sigport.mjs",
+      "text/javascript",
+      include_bytes!("web/sigport.mjs").as_slice(),
+    ),
     (
       "/styles.css",
       "text/css",

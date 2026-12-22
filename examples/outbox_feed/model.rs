@@ -1,4 +1,4 @@
-use rustic_applesauce::helpers::{DecodeResult, decode_pointer, is_hex_key, normalize_relay_url};
+use rustic_applesauce::helpers::{DecodeResult, decode_pointer, normalize_relay_url};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -46,23 +46,25 @@ pub fn public_relays(extra: Vec<String>) -> Result<Vec<String>, &'static str> {
   Ok(allowed)
 }
 
+// A raw 32-byte value could be either a public or a private key. Require
+// the explicit public encoding at both the HTTP and command-line boundaries.
+pub fn read_only_key(input: &str) -> Result<String, &'static str> {
+  let input = input.trim().strip_prefix("nostr:").unwrap_or(input.trim());
+  if input.starts_with("npub1")
+    && let Some(DecodeResult::Npub(pubkey)) = decode_pointer(input)
+  {
+    return Ok(pubkey);
+  }
+  Err("Enter a valid npub public key.")
+}
+
 impl Source {
-  pub fn public(input: &str, allowed: &[String]) -> Result<Self, &'static str> {
-    let input = input.trim().strip_prefix("nostr:").unwrap_or(input.trim());
-    let pubkey = match input {
-      s if is_hex_key(s) => s.to_ascii_lowercase(),
-      s if s.starts_with("npub1") || s.starts_with("nprofile1") => match decode_pointer(s) {
-        Some(DecodeResult::Npub(key)) => key,
-        Some(DecodeResult::Nprofile(profile)) => profile.pubkey,
-        _ => return Err("Check the checksum of your public key."),
-      },
-      _ => return Err("Enter an npub, nprofile or 64-digit public key."),
-    };
-    Ok(Self {
+  pub fn public(pubkey: String, allowed: &[String]) -> Self {
+    Self {
       pubkey,
       lookup: LOOKUP.iter().map(|s| s.to_string()).collect(),
       allowed: allowed.to_vec(),
-    })
+    }
   }
 }
 
@@ -112,6 +114,7 @@ impl Settings {
 pub struct Snapshot {
   pub owner: Person,
   pub total_follows: usize,
+  pub failed_lookups: usize,
   pub people: Vec<Person>,
   pub relays: Vec<Route>,
   pub notes: Vec<Note>,

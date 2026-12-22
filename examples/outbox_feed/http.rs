@@ -4,11 +4,12 @@ use std::{convert::Infallible, io, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use axum::{
   Json, Router,
+  body::Bytes,
   extract::{DefaultBodyLimit, Request, State},
-  http::{Method, StatusCode, header},
+  http::{HeaderMap, Method, StatusCode, Uri, header},
   middleware::{self, Next},
   response::{
-    IntoResponse, Sse,
+    Html, IntoResponse, Sse,
     sse::{Event, KeepAlive},
   },
   routing::{get, post},
@@ -21,9 +22,10 @@ use tokio::{
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
+  auth::Challenges,
   feed,
   fixture::Fixture,
-  model::{Settings, Snapshot, Source, public_relays},
+  model::{Settings, Snapshot, Source, public_relays, read_only_key},
   web,
 };
 
@@ -45,9 +47,16 @@ pub async fn serve(app: Arc<App>, port: u16) -> io::Result<Server> {
   })
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Access {
+  ReadOnly,
+  Remote,
+}
+
 struct Reader {
   source: Source,
-  demo: bool,
+  access: Access,
   settings: watch::Sender<Settings>,
   snapshots: watch::Sender<Snapshot>,
 }
@@ -57,6 +66,7 @@ struct Reader {
 #[derive(Serialize)]
 struct View<'a> {
   demo: bool,
+  access: Access,
   pubkey: &'a str,
   allowed: &'a [String],
   settings: &'a Settings,
@@ -64,9 +74,9 @@ struct View<'a> {
 }
 
 impl Reader {
-  fn new(source: Source, demo: bool) -> Arc<Self> {
+  fn new(source: Source, access: Access) -> Arc<Self> {
     Arc::new(Self {
-      demo,
+      access,
       settings: watch::Sender::new(Settings::new(&source)),
       snapshots: watch::Sender::new(Snapshot {
         loading: true,
@@ -76,9 +86,10 @@ impl Reader {
     })
   }
 
-  fn view(&self) -> String {
+  fn view(&self, demo: bool) -> String {
     serde_json::to_string(&View {
-      demo: self.demo,
+      demo,
+      access: self.access,
       pubkey: &self.source.pubkey,
       allowed: &self.source.allowed,
       settings: &self.settings.borrow(),
@@ -89,29 +100,63 @@ impl Reader {
 }
 
 pub struct App {
-  pub fixture: Fixture,
+  pub fixture: Option<Fixture>,
   public_relays: Vec<String>,
-  current: watch::Sender<Arc<Reader>>,
+  current: watch::Sender<Option<Arc<Reader>>>,
+  challenges: Challenges,
   opened: Notify,
 }
 
 impl App {
   pub fn new(
-    fixture: Fixture,
+    fixture: Option<Fixture>,
     key: Option<&str>,
     extra: Vec<String>,
   ) -> Result<Arc<Self>, &'static str> {
-    let public_relays = public_relays(extra)?;
-    let source = match key {
-      Some(key) => Source::public(key, &public_relays)?,
-      None => fixture.source.clone(),
-    };
-    Ok(Arc::new(Self {
+    let app = Arc::new(Self {
       fixture,
-      public_relays,
-      current: watch::Sender::new(Reader::new(source, key.is_none())),
+      public_relays: public_relays(extra)?,
+      current: watch::Sender::new(None),
+      challenges: Challenges::default(),
       opened: Notify::new(),
-    }))
+    });
+    if let Some(key) = key {
+      let reader = app.reader(read_only_key(key)?, Access::ReadOnly);
+      app.current.send_replace(Some(reader));
+    }
+    Ok(app)
+  }
+
+  fn reader(&self, pubkey: String, access: Access) -> Arc<Reader> {
+    let source = match &self.fixture {
+      Some(fixture) => Source {
+        pubkey,
+        ..fixture.source.clone()
+      },
+      None => Source::public(pubkey, &self.public_relays),
+    };
+    Reader::new(source, access)
+  }
+
+  // Serialize the proof check and session swap with logout. A late signature
+  // cannot reopen a reader after another tab has ended the session.
+  fn sign_in(&self, access: Access, identify: impl FnOnce() -> Option<String>) -> Update {
+    let changed = self.current.send_if_modified(|current| {
+      let Some(pubkey) = identify() else {
+        return false;
+      };
+      self.challenges.clear();
+      *current = Some(self.reader(pubkey, access));
+      true
+    });
+    if changed {
+      Ok(StatusCode::NO_CONTENT)
+    } else {
+      Err((
+        StatusCode::UNAUTHORIZED,
+        "Invalid or expired sign-in proof.",
+      ))
+    }
   }
 
   // Only an open event stream creates relay demand. Closing the last tab
@@ -120,10 +165,13 @@ impl App {
     let mut current = self.current.subscribe();
     loop {
       self.opened.notified().await;
-      let reader = current.borrow_and_update().clone();
-      if reader.snapshots.receiver_count() == 0 {
+      let Some(reader) = current
+        .borrow_and_update()
+        .clone()
+        .filter(|r| r.snapshots.receiver_count() > 0)
+      else {
         continue;
-      }
+      };
       let run = feed::run(
         reader.source.clone(),
         reader.settings.subscribe(),
@@ -146,8 +194,8 @@ impl App {
             break;
           }
           // The sample network keeps publishing while live reads are paused.
-          _ = tick.tick(), if reader.demo => {
-            self.fixture.post().await;
+          _ = tick.tick(), if self.fixture.is_some() => {
+            self.fixture.as_ref().expect("offline relay network").post().await;
           }
         }
       }
@@ -173,10 +221,10 @@ fn router(app: Arc<App>, address: std::net::SocketAddr) -> Router {
       }
       let mut response = next.run(request).await;
       let headers = response.headers_mut();
-      headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        web::POLICY.parse().unwrap(),
-      );
+      headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(web::POLICY.parse().unwrap());
+      headers.insert("cross-origin-opener-policy", "same-origin".parse().unwrap());
       headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
       headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
       headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -184,19 +232,39 @@ fn router(app: Arc<App>, address: std::net::SocketAddr) -> Router {
     }
   });
   web::assets()
+    .route("/", get(home))
     .route("/api/state", get(state))
     .route("/api/events", get(events))
     .route("/api/settings", post(settings))
     .route("/api/profile", post(profile))
+    .route("/api/challenge", post(challenge))
+    .route("/api/login", post(login))
+    .route("/api/logout", post(logout))
+    .route("/api/retry", post(retry))
     .layer(DefaultBodyLimit::max(8192))
     .layer(local)
     .with_state(app)
 }
 
+async fn home(State(app): State<Arc<App>>) -> impl IntoResponse {
+  if app.current.borrow().is_some() {
+    Html(include_str!("web/index.html")).into_response()
+  } else {
+    (
+      [(header::CONTENT_SECURITY_POLICY, web::LOGIN_POLICY)],
+      Html(include_str!("web/login.html")),
+    )
+      .into_response()
+  }
+}
+
 async fn state(State(app): State<Arc<App>>) -> impl IntoResponse {
   (
     [(header::CONTENT_TYPE, "application/json")],
-    app.current.borrow().view(),
+    app.current.borrow().as_ref().map_or_else(
+      || "null".to_owned(),
+      |reader| reader.view(app.fixture.is_some()),
+    ),
   )
 }
 
@@ -206,12 +274,17 @@ async fn events(State(app): State<Arc<App>>) -> impl IntoResponse {
   let updates = async_stream::stream! {
     let mut current = app.current.subscribe();
     loop {
-      let reader = current.borrow_and_update().clone();
+      let active = current.borrow_and_update().clone();
+      let Some(reader) = active else {
+        yield Ok::<_, Infallible>(Event::default().data("null"));
+        let _ = current.changed().await;
+        continue;
+      };
       let mut snapshots = reader.snapshots.subscribe();
       let mut settings = reader.settings.subscribe();
       app.opened.notify_one();
       loop {
-        yield Ok::<_, Infallible>(Event::default().data(reader.view()));
+        yield Ok::<_, Infallible>(Event::default().data(reader.view(app.fixture.is_some())));
         tokio::select! {
           _ = current.changed() => break,
           _ = snapshots.changed() => {},
@@ -229,8 +302,11 @@ async fn events(State(app): State<Arc<App>>) -> impl IntoResponse {
 
 type Update = Result<StatusCode, (StatusCode, &'static str)>;
 
+const SIGNED_OUT: (StatusCode, &str) = (StatusCode::UNAUTHORIZED, "Sign in first.");
+
 async fn settings(State(app): State<Arc<App>>, Json(value): Json<Settings>) -> Update {
-  let reader = app.current.borrow();
+  let current = app.current.borrow();
+  let reader = current.as_ref().ok_or(SIGNED_OUT)?;
   value.validate(&reader.source).map_err(invalid)?;
   reader.settings.send_replace(value);
   Ok(StatusCode::NO_CONTENT)
@@ -239,19 +315,50 @@ async fn settings(State(app): State<Arc<App>>, Json(value): Json<Settings>) -> U
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
-  key: Option<String>,
+  key: String,
 }
 
 async fn profile(State(app): State<Arc<App>>, Json(value): Json<Profile>) -> Update {
-  let reader = match value.key {
-    Some(key) => Reader::new(
-      Source::public(&key, &app.public_relays).map_err(invalid)?,
-      false,
-    ),
-    None => Reader::new(app.fixture.source.clone(), true),
-  };
-  app.current.send_replace(reader);
-  Ok(StatusCode::NO_CONTENT)
+  let pubkey = read_only_key(&value.key).map_err(invalid)?;
+  app.sign_in(Access::ReadOnly, || Some(pubkey))
+}
+
+async fn challenge(State(app): State<Arc<App>>) -> String {
+  app.challenges.issue()
+}
+
+async fn login(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Update {
+  if uri.query().is_some() || !body.is_empty() {
+    return Err(invalid("Sign-in requires an empty POST to /api/login."));
+  }
+  // The middleware has matched Host to the listener's exact loopback address.
+  let host = headers[header::HOST].to_str().expect("validated Host");
+  let url = format!("http://{host}/api/login");
+  app.sign_in(Access::Remote, || {
+    let header = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    app.challenges.verify(header, &url)
+  })
+}
+
+async fn logout(State(app): State<Arc<App>>) -> StatusCode {
+  app.current.send_modify(|current| {
+    app.challenges.clear();
+    *current = None;
+  });
+  StatusCode::NO_CONTENT
+}
+
+async fn retry(State(app): State<Arc<App>>) -> Update {
+  let restarted = app.current.send_if_modified(|current| {
+    let Some(reader) = current else { return false };
+    let next = Reader::new(reader.source.clone(), reader.access);
+    next.settings.send_replace(reader.settings.borrow().clone());
+    *reader = next;
+    true
+  });
+  restarted
+    .then_some(StatusCode::NO_CONTENT)
+    .ok_or(SIGNED_OUT)
 }
 
 fn invalid(message: &'static str) -> (StatusCode, &'static str) {

@@ -1,5 +1,6 @@
 //! Run with cargo run --example outbox_feed. See feed.rs for the outbox pipeline.
 
+mod auth;
 mod check;
 mod feed;
 mod fixture;
@@ -16,7 +17,11 @@ use std::{env, io, time::Duration};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const USAGE: &str =
-  "cargo run --example outbox_feed -- [--pubkey NPUB] [--relay WSS_URL] [--port PORT] [--check]";
+  "cargo run --example outbox_feed -- [--pubkey NPUB] [--relay WSS_URL] [--port PORT]
+  --pubkey NPUB   Open a public feed read-only
+  --relay WSS_URL Add an allowed public outbox relay
+  --test-relays   Use isolated loopback relays for browser tests
+  --check         Run the offline feed check and exit";
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -28,6 +33,7 @@ async fn run(
   stop: impl Future<Output = io::Result<()>>,
 ) -> Result<(), Error> {
   let (mut port, mut key, mut check) = (3100, None, false);
+  let mut test_relays = false;
   let mut extra = vec![];
   while let Some(arg) = args.next() {
     match arg.as_str() {
@@ -35,6 +41,7 @@ async fn run(
       "--pubkey" => key = Some(args.next().ok_or(USAGE)?),
       "--relay" => extra.push(args.next().ok_or(USAGE)?),
       "--check" => check = true,
+      "--test-relays" => test_relays = true,
       "--help" | "-h" => {
         println!("{USAGE}");
         return Ok(());
@@ -46,8 +53,13 @@ async fn run(
   if check && key.is_some() {
     return Err("--check uses the bundled offline feed".into());
   }
-  let app = fixture::start()
-    .await
+  // The normal application starts no sample relays and holds no signing keys.
+  let fixture = if check || test_relays {
+    fixture::start().await.map(Some)
+  } else {
+    Ok(None)
+  };
+  let app = fixture
     .map_err(Error::from)
     .and_then(|network| http::App::new(network, key.as_deref(), extra).map_err(Error::from))?;
   let server = http::serve(app.clone(), if check { 0 } else { port }).await?;
@@ -95,6 +107,7 @@ mod cli {
     let port = busy.local_addr().unwrap().port().to_string();
     assert!(command(&["--port", &port]).await.is_err());
     command(&["--port", "0"]).await.unwrap();
+    command(&["--test-relays", "--port", "0"]).await.unwrap();
     command(&["--help"]).await.unwrap();
   }
 }

@@ -3,13 +3,18 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import test from "node:test";
+import { getPublicKey, nip19 } from "nostr-tools";
 import { chromium } from "playwright";
+import { TestSigner, scan } from "./test-signer.mjs";
 import { collect } from "./coverage.mjs";
 
+const fixtureNpub = nip19.npubEncode(getPublicKey(new Uint8Array(32).fill(1)));
+
 // Each test owns a reader, including its signed sample network and relay settings.
-async function openFeed(t, { mobile = false, beforeLoad } = {}) {
+async function openFeed(t, { mobile = false, beforeLoad, signer, signedOut = false } = {}) {
   const server = spawn(process.env.CARGO || "cargo", [
-    "run", "--locked", "--example", "outbox_feed", "--", "--port", "0",
+    "run", "--locked", "--example", "outbox_feed", "--", "--port", "0", "--test-relays",
+    ...signedOut ? [] : ["--pubkey", fixtureNpub],
   ], { cwd: new URL("../../../", import.meta.url), stdio: ["ignore", "pipe", "inherit"] });
   const exit = once(server, "exit");
   const errors = [];
@@ -30,11 +35,12 @@ async function openFeed(t, { mobile = false, beforeLoad } = {}) {
   assert.ok(origin, "The reader did not announce a loopback address");
 
   browser = await chromium.launch();
-  page = await browser.newPage({
+  const context = await browser.newContext({
     viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 1100 },
     isMobile: mobile, hasTouch: mobile, reducedMotion: "reduce",
     permissions: ["clipboard-read", "clipboard-write"],
   });
+  page = await context.newPage();
   page.setDefaultTimeout(8000);
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => {
@@ -44,6 +50,7 @@ async function openFeed(t, { mobile = false, beforeLoad } = {}) {
     return route.abort();
   });
   await page.routeWebSocket("**/*", socket => {
+    if (signer) return signer.accept(socket);
     errors.push("The browser tried to open a relay socket " + socket.url());
     return socket.close();
   });
@@ -52,7 +59,7 @@ async function openFeed(t, { mobile = false, beforeLoad } = {}) {
   await page.coverage.startJSCoverage();
   await page.goto(origin);
   const notes = page.getByRole("article");
-  await notes.nth(12).waitFor();
+  if (!signedOut) await notes.nth(12).waitFor();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   const button = name => page.getByRole("button", { name, exact: typeof name === "string" });
   const link = name => page.getByRole("link", { name, exact: true });
@@ -153,6 +160,9 @@ test("mobile controls pause real subscriptions and narrow the outbox selection",
   await dialog.getByRole("slider", { name: /Connection limit/ }).press("Home");
   await dialog.getByRole("slider", { name: /Relays per person/ }).press("Home");
   await dialog.getByRole("checkbox", { name: "Cedar" }).uncheck();
+  await page.route("**/api/settings", route => route.fulfill({ status: 400, body: "Invalid selection." }), { times: 1 });
+  await button("Apply settings").tap();
+  await dialog.getByText("Invalid selection.").waitFor();
   await button("Apply settings").tap();
   await page.getByText("6/12 covered").waitFor();
   const { feed, settings } = await page.evaluate(async () => (await fetch("/api/state")).json());
@@ -169,14 +179,32 @@ test("mobile controls pause real subscriptions and narrow the outbox selection",
   await button(/^View Nico Reyes/).tap();
   await dialog.getByText(/No relay is selected/).waitFor();
   await button("Close").tap();
-  await button(/^Choose feed/).tap();
-  await dialog.getByRole("textbox").fill("invalid");
-  await button("Open public feed").tap();
-  await dialog.getByText("Enter a public key only.").waitFor();
-  await dialog.getByRole("textbox").fill("npub1bad");
-  await button("Open public feed").tap();
-  await dialog.getByText(/checksum/).waitFor();
-  await button("Restart sample feed").tap();
+  await button(/^Account/).tap();
+  await dialog.getByText(/Read only/).waitFor();
+  await collect(page);
+  await page.coverage.startJSCoverage();
+  await button("Sign out").tap();
+  const input = page.getByLabel("Public key");
+  await input.waitFor();
+  assert.equal(await page.evaluate(async () => (await fetch("/api/state")).json()), null);
+  const submits = [];
+  page.on("request", r => { if (r.method() === "POST") submits.push(r.postDataJSON()); });
+  for (const bad of ["nsec1secret", "11".repeat(32), "someone@example.com", "npub1bad"]) {
+    await input.fill(bad);
+    await button("Open feed").tap();
+    await page.getByText(/Enter a valid public/).waitFor();
+    assert.equal(await input.inputValue(), "");
+  }
+  assert.deepEqual(submits, []);
+  await page.route("**/api/profile", route => route.fulfill({ status: 503 }), { times: 1 });
+  await input.fill("nostr:" + fixtureNpub);
+  await button("Open feed").tap();
+  await page.getByText(/Check the local reader/).waitFor();
+  await collect(page);
+  await page.coverage.startJSCoverage();
+  await button("Open feed").tap();
+  await button(/^Account/).waitFor();
+  assert.deepEqual(submits, [{ key: fixtureNpub }, { key: fixtureNpub }]);
   await link("Relays").tap();
   await page.getByText("12/12 covered").waitFor();
   await button("Search notes and people").tap();
@@ -231,28 +259,21 @@ test("live arrivals keep the reading position and untrusted public content stays
   await page.getByText(/Connection lost/).waitFor();
   assert.ok(await button(/Pause live updates/).isDisabled());
 
-  const requests = [];
-  await page.route("**/api/profile", route => {
-    requests.push(route.request().postDataJSON().key);
-    return route.fulfill({ status: 204 });
-  });
+  const retry = page.waitForRequest("**/api/retry");
   await send({ ...state, feed: { ...feed, error: "Sample relay offline" } });
   await button("Retry").click();
-  await button(/^Choose feed/).click();
-  await dialog.getByRole("textbox").fill(feed.owner.npub);
-  await button("Open public feed").click();
-  await dialog.waitFor({ state: "hidden" });
-  assert.deepEqual(requests, [null, feed.owner.npub]);
+  assert.deepEqual((await retry).postDataJSON(), {});
 
   state.demo = false;
   state.pubkey = "ec".repeat(32);
   state.allowed = Array.from({ length: 7 }, (_, i) => "wss://relay" + i + ".example/");
   await send({ ...state, feed: { ...feed, notes: [], people: [], relays: [], owner: {}, total_follows: 0 } });
-  await button(/^Choose feed/).click();
-  await dialog.getByText(/a public profile/).waitFor();
+  await button(/^Account/).click();
+  await dialog.getByText(/Public profile/).waitFor();
   await page.mouse.click(5, 5);
   await dialog.waitFor({ state: "hidden" });
   feed.total_follows = 500;
+  feed.failed_lookups = 2;
   feed.relays = state.allowed.map((url, i) => ({
     ...feed.relays[i % 5], url, connected: i > 1, unhealthy: i === 1, partial: i === 2,
   }));
@@ -265,6 +286,7 @@ test("live arrivals keep the reading position and untrusted public content stays
   feed.notes = [arrival];
   await send(state);
   await page.getByText(/Showing the first 12 of 500/).waitFor();
+  await page.getByText(/Some profiles could not be loaded \(2\)/).waitFor();
   await notes.getByText(author.name, { exact: true }).waitFor();
   await notes.getByText(/<img src=x/).waitFor();
   assert.equal(await notes.locator("b, img").count(), 0);
@@ -301,13 +323,13 @@ test("live arrivals keep the reading position and untrusted public content stays
   assert.equal(await page.getByRole("searchbox").inputValue(), author.npub);
   await button("Close search").click();
   await page.getByText(/No notes yet/).waitFor();
-  await button(/^Choose feed/).click();
-  await dialog.getByText(/feed from public relays/).waitFor();
+  await button(/^Account/).click();
+  await dialog.getByText(/Read only/).waitFor();
   await button("Close").click();
 
   feed.error = "No verified follow list";
   await send(state);
-  await page.route("**/api/profile", route => route.fulfill({ status: 503, body: "" }));
+  await page.route("**/api/retry", route => route.fulfill({ status: 503, body: "" }));
   await button("Retry").click();
   await page.getByText("Could not update the feed.").waitFor();
 });
@@ -349,4 +371,147 @@ test("bookmarks and themes tolerate unavailable browser storage", async t => {
   await button("Save note").first().click();
   await link("Saved").click();
   await button("Remove from saved").waitFor();
+});
+
+test("Sigport QR pairing requests one sign-in proof and follows the signing identity", async t => {
+  const signer = new TestSigner();
+  const { page, button, notes, dialog } = await openFeed(t, { signedOut: true, signer });
+  const other = await page.context().newPage();
+  await button("Connect remote signer").click();
+  await button("Copy pairing link").click();
+  await page.getByText(/Pairing link copied/).waitFor();
+  const uri = await scan(page);
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), uri);
+  const proof = page.waitForRequest("**/api/login");
+  signer.pair(uri);
+  await notes.nth(12).waitFor();
+  const request = await proof;
+  assert.equal(request.postData(), null);
+  const token = (await request.allHeaders()).authorization;
+  assert.match(token, /^Nostr /);
+  const event = JSON.parse(Buffer.from(token.slice(6), "base64").toString("utf8"));
+  assert.deepEqual(event.tags.slice(0, 2), [["u", request.url()], ["method", "POST"]]);
+  assert.match(event.tags[2][1], /^[a-f0-9]{64}$/);
+  assert.deepEqual(signer.calls, ["get_public_key", "sign_event"]);
+  const session = await page.evaluate(async () => (await fetch("/api/state")).json());
+  assert.equal(session.access, "remote");
+  assert.equal(session.feed.owner.npub, fixtureNpub);
+  assert.equal(session.pubkey, event.pubkey);
+  assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
+  await other.goto(page.url());
+  await other.getByRole("article").first().waitFor();
+  await button(/^Account/).click();
+  await dialog.getByText(/Signed in with a remote signer/).waitFor();
+  await collect(page);
+  await page.coverage.startJSCoverage();
+  await button("Sign out").click();
+  await Promise.all([page, other].map(tab => tab.getByLabel("Public key").waitFor()));
+  assert.equal(await page.evaluate(async () => (await fetch("/api/state")).json()), null);
+});
+
+test("backing out during approval closes the signer without submitting a proof", { timeout: 30_000 }, async t => {
+  const signer = new TestSigner();
+  signer.waitForApproval = Promise.withResolvers();
+  const { page, button } = await openFeed(t, { signedOut: true, signer });
+  const requests = [];
+  page.on("request", r => { if (r.method() === "POST") requests.push(new URL(r.url()).pathname); });
+  await button("Connect remote signer").click();
+  await button("Copy pairing link").waitFor();
+  signer.pair(await scan(page));
+  await signer.waitForApproval.promise;
+  await button("Back").click();
+  await page.getByLabel("Public key").waitFor();
+  await page.clock.fastForward(181_000);
+  assert.equal(signer.subscriptions.size, 0);
+  assert.equal(await page.locator("#message").textContent(), "");
+  assert.deepEqual(requests, ["/api/challenge"]);
+  assert.equal(await page.evaluate(async () => (await fetch("/api/state")).json()), null);
+});
+
+test("pasted bunker URLs, rejection, cancellation and expiry stay within the sign-in page", async t => {
+  const signer = new TestSigner();
+  const { page, button, notes } = await openFeed(t, { mobile: true, signedOut: true, signer });
+  const connect = button("Connect remote signer");
+  const code = page.locator("#code");
+  await connect.click();
+  const copy = button("Copy pairing link");
+  await copy.waitFor();
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: async () => { throw Error("denied"); } } });
+  });
+  await copy.click();
+  await page.getByText(/Couldn’t copy/).waitFor();
+  for (const bad of ["nsec1secret", signer.bunker.replace("wss:", "ws:")]) {
+    await code.fill(bad);
+    await button("Connect").click();
+    await page.getByText(/Use a bunker/).waitFor();
+    assert.equal(await code.inputValue(), "");
+  }
+  await button("Back").click();
+  await connect.click();
+  await copy.waitFor();
+  await page.clock.fastForward(181_000);
+  await page.getByText(/Pairing timed out/).waitFor();
+  assert.deepEqual(signer.calls, []);
+  // Restore real time for NIP-98 freshness.
+  await page.clock.setSystemTime(new Date());
+  for (const mode of ["reject", "mismatch", "approve"]) {
+    if (mode === "approve") {
+      await collect(page);
+      await page.coverage.startJSCoverage();
+    }
+    signer.reject = mode === "reject";
+    signer.mismatch = mode === "mismatch";
+    await connect.click();
+    await code.fill(signer.bunker);
+    await button("Connect").click();
+    if (mode !== "approve") {
+      await page.getByText(/Sign-in didn’t finish/).waitFor();
+      assert.equal(await page.evaluate(async () => (await fetch("/api/state")).json()), null);
+    }
+  }
+  await notes.nth(12).waitFor();
+  assert.deepEqual(signer.calls, Array(3).fill(["connect", "get_public_key", "sign_event"]).flat());
+  assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
+});
+
+// A 204 on the next document request leaves the previous page mounted. This
+// makes it possible to assert that the signer is closed before page teardown.
+test("sign-in and sign-out finish even when the next document fails to load", async t => {
+  const signer = new TestSigner();
+  const { page, button, notes } = await openFeed(t, { signedOut: true, signer });
+  const origin = page.url();
+  const state = () => page.evaluate(async () => (await fetch("/api/state")).json());
+  async function interruptReload(action) {
+    await page.route(origin, route => route.fulfill({ status: 204 }), { times: 1 });
+    const redirected = page.waitForResponse(origin);
+    await action();
+    assert.equal((await redirected).status(), 204);
+    await collect(page);
+    await page.coverage.startJSCoverage();
+  }
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.reload();
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
+  await page.getByLabel("Public key").fill(fixtureNpub);
+  await interruptReload(() => button("Open feed").click());
+  assert.equal((await state()).access, "read-only");
+  await page.reload();
+  await notes.first().waitFor();
+  await button(/^Account/).click();
+  await interruptReload(() => button("Sign out").click());
+  assert.equal(await state(), null);
+
+  await page.reload();
+  await button("Connect remote signer").click();
+  await button("Copy pairing link").click();
+  await page.getByText(/Pairing link copied/).waitFor();
+  const uri = await scan(page);
+  await interruptReload(() => signer.pair(uri));
+  assert.equal((await state()).access, "remote");
+  assert.equal(signer.subscriptions.size, 0);
+  await page.reload();
+  await notes.first().waitFor();
+  await interruptReload(() => page.evaluate(() => fetch("/api/logout", { method: "POST" }).then(r => r.ok)));
+  assert.equal(await state(), null);
 });

@@ -1,5 +1,7 @@
 // A single set of strokes for buttons, navigation and relay badges.
 const paths = {
+  key: "M20.5 9.5a6 6 0 0 1-7.7 5.75l-2.7 2.7H7.2v2.9H3v-4.1l5.8-5.8a6 6 0 1 1 11.7-1.45Z M16 8h.1",
+  back: "M20 12H4m6-6-6 6 6 6",
   home: "M3 10 12 3l9 7v9a2 2 0 0 1-2 2h-4v-7H9v7H5a2 2 0 0 1-2-2Z",
   people: "M15 20v-1a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v1 M12.5 7.5a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M16 4a3.8 3.8 0 0 1 0 7.2 M18 14a5 5 0 0 1 4 5v1",
   person: "M16.5 7.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0 M4 21a8 7 0 0 1 16 0",

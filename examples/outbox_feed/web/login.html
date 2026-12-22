@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Sign in · Outbox</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/login.css">
+  <script type="module" src="/login.js"></script>
+</head>
+<body>
+  <main>
+    <div class="landscape" aria-hidden="true">
+      <img src="/images/lake.webp" alt="">
+      <svg viewBox="0 0 480 185" fill="none">
+        <path d="M-5 120C87 95 161 185 217 118C255 71 185 57 190 96S273 155 350 57" stroke="white" stroke-opacity=".86" stroke-width="1.8" stroke-dasharray="5 7" stroke-linecap="round"/>
+        <g transform="translate(347 12) scale(1.35)">
+          <path fill="#fff" d="M1 15 38 3 19 24 6 22z"/>
+          <path fill="#abbffd" d="m13 20 25-17-20 33z"/>
+          <path fill="#e1eaff" d="M18 25 39 2 32 33Z"/>
+          <path fill="#768fdd" d="m18 25 6 4-6 7z"/>
+        </g>
+      </svg>
+    </div>
+    <section>
+      <header class="brand">
+        <svg viewBox="0 0 42 40" width="38" height="38" aria-hidden="true">
+          <path fill="#8caafe" d="M1 15 38 3 19 24 6 22z"/>
+          <path fill="#2744bd" d="m13 20 25-17-20 33z"/>
+          <path fill="#4673ff" d="M18 25 39 2 32 33Z"/>
+          <path fill="#142d96" d="m18 25 6 4-6 7z"/>
+        </svg>Outbox
+      </header>
+      <div id="start">
+        <h1>Your Nostr feed</h1>
+        <p>Catch up with the people you follow, straight from the relays they publish to.</p>
+        <button id="remote" class="primaryButton"><i data-icon="key"></i>Connect remote signer</button>
+        <div class="divider">or read only</div>
+        <form id="readonly" autocomplete="off">
+          <label for="npub">Public key</label>
+          <input id="npub" required placeholder="npub1…" maxlength="80" spellcheck="false" autocapitalize="off" autocomplete="off">
+          <button>Open feed<i data-icon="arrow"></i></button>
+        </form>
+      </div>
+      <div id="pairing" hidden>
+        <button id="back"><i data-icon="back"></i>Back</button>
+        <h1>Remote signer</h1>
+        <p>Scan with your Nostr signer and approve one sign-in request. Your key stays in the signer.</p>
+        <div id="pair">
+          <canvas aria-label="Nostr Connect pairing QR code"></canvas>
+          <button id="copy"><i data-icon="copy"></i>Copy pairing link</button>
+        </div>
+        <form id="bunker" autocomplete="off">
+          <label for="code">Or paste a link from your signer</label>
+          <div class="row">
+            <input id="code" type="password" required placeholder="bunker://…" maxlength="4096" autocomplete="off">
+            <button class="primaryButton">Connect</button>
+          </div>
+        </form>
+      </div>
+      <p id="message" role="status"></p>
+      <noscript>Turn on JavaScript to open your feed.</noscript>
+      <small>Sign-in by <a href="https://sigport.dev/" target="_blank" rel="noopener noreferrer">Sigport</a> · Built with <a href="https://github.com/hzrd149/rustic-applesauce" target="_blank" rel="noopener noreferrer">Rustic Applesauce</a></small>
+    </section>
+  </main>
+</body>
+</html>
