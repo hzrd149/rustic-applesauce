@@ -266,8 +266,16 @@ pub fn short(value: &str, max: usize) -> String {
 }
 
 pub fn short_key(value: &str) -> String {
+  if value.chars().count() <= 14 {
+    return value.to_owned();
+  }
   let ending = value.chars().rev().take(5).collect::<Vec<_>>();
   short(value, 9) + &ending.into_iter().rev().collect::<String>()
+}
+
+pub fn count_label(n: usize, one: &str, many: &str) -> String {
+  let noun = if n == 1 { one } else { many };
+  format!("{n} {noun}")
 }
 
 pub fn avatar(reader: &Reader, person: &Person, size: u32) -> Element<'static> {

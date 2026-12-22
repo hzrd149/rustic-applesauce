@@ -164,18 +164,12 @@ fn controls(reader: &Reader, p: Palette) -> Element<'static> {
 }
 
 fn heading(reader: &Reader, p: Palette) -> Element<'static> {
-  let title = match reader.page {
-    Page::Feed => "Following",
-    Page::People => "People",
-    Page::Saved => "Saved",
-    Page::Relays => "Relay network",
-  };
   let mut heading = row![
-    text(title).size(29).font(STRONG).color(p.ink),
+    text(reader.page.title()).size(29).font(STRONG).color(p.ink),
     space::horizontal()
   ]
   .align_y(Center);
-  if reader.page == Page::Feed && !reader.feed.people.is_empty() {
+  if reader.page == Page::Feed && !reader.feed.people.is_empty() && reader.feed.error.is_none() {
     let (label, icon, tone, color) = if reader.session.settings().live {
       ("Live", icon::PAUSE, Tone::Running, p.success)
     } else {
@@ -244,6 +238,7 @@ pub fn timeline(reader: &Reader, size: Size, p: Palette) -> Element<'_> {
     list = list.push(feedback(reader, p));
   }
   let count;
+  let mut has_new = false;
   if reader.page == Page::People {
     let people = reader.people().collect::<Vec<_>>();
     count = people.len();
@@ -251,7 +246,7 @@ pub fn timeline(reader: &Reader, size: Size, p: Palette) -> Element<'_> {
       let row = row![
         p.person(reader, person),
         space::horizontal(),
-        text(format!("{} outboxes", person.outboxes.len()))
+        text(count_label(person.outboxes.len(), "outbox", "outboxes"))
           .size(13)
           .color(p.subtle),
       ]
@@ -260,13 +255,10 @@ pub fn timeline(reader: &Reader, size: Size, p: Palette) -> Element<'_> {
     }
   } else {
     let (notes, incoming) = reader.notes();
-    count = notes.len() + incoming;
+    count = notes.len();
+    has_new = incoming > 0;
     if incoming > 0 {
-      let label = if incoming == 1 {
-        "1 new note".into()
-      } else {
-        format!("{incoming} new notes")
-      };
+      let label = count_label(incoming, "new note", "new notes");
       let item = row![
         glyph(icon::UP, p.accent, 15),
         text(label).size(14).font(MEDIUM)
@@ -281,6 +273,7 @@ pub fn timeline(reader: &Reader, size: Size, p: Palette) -> Element<'_> {
     }
   }
   if count == 0
+    && !has_new
     && (reader.page == Page::Saved || (!reader.feed.loading && reader.feed.error.is_none()))
   {
     let empty = if !reader.query.is_empty() || reader.filter != Filter::All {
@@ -308,7 +301,11 @@ pub fn timeline(reader: &Reader, size: Size, p: Palette) -> Element<'_> {
       ))
       .center_x(Fill),
     );
-  } else if reader.page == Page::Feed && !reader.feed.people.is_empty() && !reader.feed.loading {
+  } else if reader.page == Page::Feed
+    && !reader.feed.people.is_empty()
+    && !reader.feed.loading
+    && reader.feed.error.is_none()
+  {
     let more: Element = if reader.feed.notes.len() >= 250 {
       text("Latest 250 notes").size(13).color(p.subtle).into()
     } else if reader.session.settings().days >= 7 {

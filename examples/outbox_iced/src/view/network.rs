@@ -199,7 +199,7 @@ pub fn network(reader: &Reader, p: Palette, full: bool) -> Element<'_> {
     .len();
   let settings = Action::Show(Panel::Settings(reader.session.settings()));
   let title = row![
-    text("Relay network").size(18).font(STRONG),
+    text(Page::Relays.title()).size(18).font(STRONG),
     space::horizontal(),
     p.tool(
       icon::INFO,

@@ -30,6 +30,17 @@ pub enum Page {
   Relays,
 }
 
+impl Page {
+  pub fn title(self) -> &'static str {
+    match self {
+      Self::Feed => "Following",
+      Self::People => "People",
+      Self::Saved => "Saved",
+      Self::Relays => "Relay network",
+    }
+  }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
   All,
@@ -129,6 +140,17 @@ impl Reader {
     if self.read_through == 0 && !self.feed.loading {
       self.mark_read();
     }
+  }
+
+  pub fn restart(&mut self, id: u64) {
+    self.session.id = id;
+    self.portraits = Portraits::default();
+    self.read_through = 0;
+    self.panel = None;
+    self.feed = Arc::new(Snapshot {
+      loading: true,
+      ..Snapshot::default()
+    });
   }
 
   fn mark_read(&mut self) {

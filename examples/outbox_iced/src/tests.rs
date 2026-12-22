@@ -86,12 +86,16 @@ fn read(app: &mut App, action: Action) {
   let _ = app.update(Message::Read(action));
 }
 
+pub(super) fn dispatch(app: &mut App, effect: Effect<Message>) {
+  if let Effect::Output(message) = effect {
+    let _ = app.update(message);
+  }
+}
+
 async fn run(app: &mut App, message: Message) {
   let mut actions = task::into_stream(app.update(message)).unwrap();
   while let Some(action) = actions.next().await {
-    if let Effect::Output(message) = action {
-      let _ = app.update(message);
-    }
+    dispatch(app, action);
   }
 }
 
@@ -145,7 +149,15 @@ async fn closing_or_replacing_a_pairing_discards_queued_credentials() {
   let _ = app.update(Message::Signed(id, Ok(key())));
   assert!(!app.login.waiting() && app.reader.is_none() && app.login.pairing.is_none());
   let _ = app.update(Message::Bunker("invalid link".into()));
-  run(&mut app, Message::Pair(true)).await;
+  // Both the result and the closed QR channel may be queued in one UI frame.
+  let queued = task::into_stream(app.update(Message::Pair(true)))
+    .unwrap()
+    .collect::<Vec<_>>()
+    .await;
+  assert_eq!(queued.len(), 2);
+  for effect in queued {
+    dispatch(&mut app, effect);
+  }
   assert!(app.login.error.is_some() && app.login.bunker.is_empty());
   let _ = app.update(Message::Pair(false));
   let _ = app.update(Message::Pairing(app.generation, Some("a".repeat(8_000))));
@@ -213,9 +225,53 @@ fn live_arrivals_wait_above_the_reading_position_and_ignore_old_sessions() {
   let _ = app.update(Message::Retry);
   let _ = app.update(Message::Snapshot(id, Arc::new(sample())));
   assert!(app.reader.as_ref().unwrap().feed.notes.is_empty());
+  let mut fresh = sample();
+  fresh.notes[0].created_at = unix_now() + 1;
+  let _ = app.update(Message::Snapshot(app.generation, Arc::new(fresh)));
+  assert_eq!(app.reader.as_ref().unwrap().notes().0.len(), 2);
   let _ = app.update(Message::SignOut);
   let _ = app.update(Message::Snapshot(id, Arc::new(sample())));
   assert!(app.reader.is_none());
+}
+
+#[test]
+fn delayed_controls_after_dismiss_or_sign_out_are_inert() {
+  let mut app = reader_app(Storage(None));
+  assert!(app.update(Message::Search).units() > 0);
+  let settings = app.reader.as_ref().unwrap().session.settings();
+  read(&mut app, Action::Change(Edit::Apply));
+  assert_eq!(app.reader.as_ref().unwrap().session.settings(), settings);
+  let _ = app.update(Message::SignOut);
+  for message in [
+    Message::Read(Action::ToggleLive),
+    Message::Retry,
+    Message::Search,
+    Message::LoadPortrait(0, "missing".into()),
+    Message::Portrait(0, "missing".into(), None),
+  ] {
+    assert_eq!(app.update(message).units(), 0);
+  }
+  assert!(app.reader.is_none());
+}
+
+#[test]
+fn failed_writes_leave_the_previous_saved_file_untouched() {
+  let output = tempfile::tempdir().unwrap();
+  let storage = Storage(Some(output.path().into()));
+  storage.save("saved.json", &42).unwrap();
+  let invalid = std::collections::BTreeMap::from([((1, 2), 3)]);
+  assert!(storage.save("saved.json", &invalid).is_err());
+  assert!(
+    storage
+      .save("saved.json", &"x".repeat(8 * 1024 * 1024))
+      .is_err()
+  );
+  let file_as_dir = Storage(Some(output.path().join("saved.json")));
+  assert!(file_as_dir.save("blocked", &42).is_err());
+  std::fs::create_dir(output.path().join("existing")).unwrap();
+  assert!(storage.save("existing", &42).is_err());
+  assert_eq!(storage.load::<usize>("saved.json"), 42);
+  assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 2);
 }
 
 #[test]
@@ -448,7 +504,7 @@ async fn missing_contacts_report_a_terminal_failure_and_large_lists_are_batched(
     let frame = until(&mut events, |s| s.people.len() == 305).await;
     assert_eq!(frame.total_follows, 305);
     drop(session);
-    while events.next().await.is_some() {}
+    let _ = events.count().await;
     network.idle().await;
   })
   .await

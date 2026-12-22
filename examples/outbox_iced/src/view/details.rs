@@ -228,9 +228,9 @@ fn relay<'a>(reader: &'a Reader, url: &'a str, p: Palette) -> Element<'a> {
     ""
   };
   let state = format!(
-    "{} · {} open requests{fallback}",
+    "{} · {}{fallback}",
     network::status(route),
-    route.requests
+    count_label(route.requests, "open request", "open requests")
   );
   body = body.push(text(state).size(14).color(p.subtle));
   if route.partial {

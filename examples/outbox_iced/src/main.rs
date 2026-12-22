@@ -37,7 +37,12 @@ use shared::{fixture, sample};
 use storage::Storage;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-  let options = Options::parse(env::args().skip(1))?;
+  Options::parse(env::args().skip(1))
+    .map_err(Into::into)
+    .and_then(launch)
+}
+
+fn launch(options: Options) -> Result<(), Box<dyn std::error::Error>> {
   let visible = !options.check;
   iced::application(
     move || App::boot(options.clone(), Storage::local()),
@@ -55,8 +60,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   .centered()
   .theme(App::theme)
   .subscription(App::subscription)
-  .run()?;
-  Ok(())
+  .run()
+  .map_err(Into::into)
 }
 
 #[derive(Clone, Default)]
@@ -241,12 +246,7 @@ impl App {
       Message::Retry => {
         if let Some(reader) = &mut self.reader {
           self.generation += 1;
-          reader.session.id = self.generation;
-          reader.portraits = Default::default();
-          reader.receive(Arc::new(model::Snapshot {
-            loading: true,
-            ..Default::default()
-          }));
+          reader.restart(self.generation);
         }
       }
       Message::Escape if self.reader.is_some() => {
@@ -280,9 +280,9 @@ impl App {
         if link.starts_with('#') {
           return self.update(Message::Read(Action::Find(link)));
         }
-        if webbrowser::open(&link).is_err() {
-          return self.notify("Could not open this link.");
-        }
+        return webbrowser::open(&link)
+          .err()
+          .map_or_else(Task::none, |_| self.notify("Could not open this link."));
       }
       Message::Notify(message) => return self.notify(message),
       Message::Hide(id) if id == self.notice_id => self.notice = None,
