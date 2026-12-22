@@ -166,6 +166,30 @@ fn memory_keeps_indexes_independent_and_removes_all_versions() {
 }
 
 #[test]
+fn indexed_queries_reject_unsupported_tag_constraints() {
+  let mut memory = EventMemory::new();
+  let event = memory.add(Event {
+    tags: vec![tag("t", "x"), tag("foo", "x")],
+    ..note(1)
+  });
+  for key in ["#foo", "&foo", "#", "&1", "#é"] {
+    let mut filter = Filter::default();
+    filter.tags.insert(key.into(), vec!["x".into()]);
+    let mut mixed = filter.clone();
+    mixed.tags.insert("#t".into(), vec!["x".into()]);
+    for filter in [filter, mixed] {
+      assert!(!filter.matches(&event));
+      assert!(
+        memory
+          .get_by_filters(std::slice::from_ref(&filter))
+          .is_empty(),
+        "{filter:?}"
+      );
+    }
+  }
+}
+
+#[test]
 fn query_conditions_limits_ties_and_unions_are_independent() {
   let mut memory = EventMemory::new();
   let mut a = note(1);

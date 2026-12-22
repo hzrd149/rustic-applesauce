@@ -1,0 +1,1 @@
+EventMemory now treats unsupported tag names as an empty condition. The #foo regression failed before the fix. All 2300 library tests and formatting checks passed afterward. Clippy completed with seven warnings.

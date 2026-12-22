@@ -511,18 +511,17 @@ impl EventMemory {
     if filter.tags.is_empty() {
       return Vec::new();
     }
-    let mut tag_names = filter
-      .tags
-      .keys()
-      .filter_map(|key| {
-        key
-          .as_bytes()
-          .get(1)
-          .copied()
-          .filter(|name| key.len() == 2 && name.is_ascii_alphabetic())
-      })
-      .map(char::from)
-      .collect::<Vec<_>>();
+    let mut tag_names = Vec::new();
+    for key in filter.tags.keys() {
+      let Some(name) = key.strip_prefix(['#', '&']) else {
+        continue;
+      };
+      if !crate::event::is_indexable_tag(name) {
+        // An empty union makes the entire intersection unsatisfiable.
+        return vec![Vec::new()];
+      }
+      tag_names.push(char::from(name.as_bytes()[0]));
+    }
     tag_names.sort_unstable_by_key(|name| (name.is_ascii_uppercase(), *name));
     tag_names.dedup();
     for &name in &tag_names {
