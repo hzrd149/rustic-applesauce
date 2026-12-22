@@ -98,16 +98,30 @@ impl<S: TypedRelaySocket> Relay<S> {
     close: Option<ClientMessage>,
     predicate: impl Fn(&RelayMessage) -> bool + Send + Sync + 'static,
   ) -> RelayOperation<RelayMessage, S::ParentEvent> {
+    self.multiplex_with_route(open, close, None, predicate)
+  }
+
+  pub(in crate::relay) fn multiplex_with_route(
+    &self,
+    open: ClientMessage,
+    close: Option<ClientMessage>,
+    route: Option<String>,
+    predicate: impl Fn(&RelayMessage) -> bool + Send + Sync + 'static,
+  ) -> RelayOperation<RelayMessage, S::ParentEvent> {
     let relay = self.clone();
     let predicate = Arc::new(predicate);
     OperationSpec::new(move || {
       let relay = relay.clone();
       let open = open.clone();
       let close = close.clone();
+      let route = route.clone();
       let predicate = predicate.clone();
       let values = stream! {
         relay.wait_ready().await?;
-        let mut events = relay.observed_events();
+        let mut events = match route {
+          Some(id) => relay.request_events(&[id], super::ReqMode::Request),
+          None => relay.observed_events(),
+        };
         relay.send(open).await.map_err(RelayClientError::Admission)?;
         let mut cleanup = CloseOnDrop { socket: relay.socket.clone(), close };
         loop {
@@ -301,7 +315,8 @@ impl<S: TypedRelaySocket> Relay<S> {
           let mut retries = 0;
           loop {
             relay.wait_ready().await?;
-            let mut events = relay.observed_events();
+            let mut events =
+              relay.request_events(std::slice::from_ref(&id), super::ReqMode::Request);
             if let Some(on_sent) = &options.on_sent {
               on_sent();
             }
@@ -368,7 +383,7 @@ impl<S: TypedRelaySocket> Relay<S> {
       let event = event.clone();
       let values = stream! {
         relay.wait_ready().await?;
-        let mut events = relay.observed_events();
+        let mut events = relay.request_events(std::slice::from_ref(&event.id), super::ReqMode::Request);
         let response = relay
           .exchange(&mut events, &event, false, relay.options().event_timeout)
           .await;
@@ -446,7 +461,8 @@ impl<S: TypedRelaySocket> Relay<S> {
           let mut retries = 0;
           loop {
             relay.wait_ready().await?;
-            let mut events = relay.observed_events();
+            let mut events =
+              relay.request_events(std::slice::from_ref(&event.id), super::ReqMode::Request);
             match relay
               .exchange(&mut events, &event, false, options.event_timeout)
               .await

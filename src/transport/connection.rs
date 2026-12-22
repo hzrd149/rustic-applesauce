@@ -5,6 +5,8 @@
 //! does not run until the caller spawns or awaits it.
 
 mod driver;
+mod routing;
+pub(crate) use routing::FrameRouter;
 
 use crate::streams::{
   BoxStream, Capacity, DriverError, Duplex, Latest, Multicast, SendError, Sender, Source,
@@ -393,7 +395,8 @@ pub struct ConnectionConfig {
   pub connect_timeout: Duration,
   /// Number of outbound commands buffered by the driver.
   pub command_capacity: usize,
-  /// Number of multicast events retained for slow subscribers.
+  /// Number of multicast events retained for slow subscribers. Also bounds
+  /// the inbox of each routed finite operation on this connection.
   pub event_capacity: usize,
   /// Retry schedule applied while connection demand remains.
   pub backoff: BackoffConfig,
@@ -546,6 +549,7 @@ type SessionGate = Latest<Option<Result<mpsc::Sender<Command>, LeaseSendError>>>
 struct Session {
   gate: Arc<SessionGate>,
   events: Multicast<ConnectionEvent>,
+  router: Option<Box<dyn FrameRouter>>,
   demand: usize,
 }
 
@@ -554,6 +558,7 @@ impl Session {
     Self {
       gate: Arc::new(Latest::new(None)),
       events: Multicast::new(event_capacity),
+      router: None,
       demand: 0,
     }
   }
@@ -582,22 +587,38 @@ impl ManagerState {
       || (self.handles.load(Ordering::Acquire) == 0 && !self.has_demand())
   }
 
-  fn emit(&self, active: &Multicast<ConnectionEvent>, event: ConnectionEvent) {
+  fn observe(
+    &self,
+    session: &mut Session,
+    event: &ConnectionEvent,
+  ) -> Option<BoxFuture<'static, ()>> {
     if let Some(passive) = self.passive.get() {
       passive.send(event.clone());
     }
-    active.send(event);
+    session
+      .router
+      .as_mut()
+      .and_then(|router| router.dispatch(event))
+  }
+
+  fn emit(&self, session: &mut Session, event: ConnectionEvent) -> Option<BoxFuture<'static, ()>> {
+    let pending = self.observe(session, &event);
+    session.events.send(event);
+    pending
   }
 
   fn retire(&self, session: &mut Session, cause: LeaseSendError) {
     session.gate.set(Some(Err(cause)));
-    *session = Session::new(self.event_capacity);
+    *session = Session {
+      router: session.router.take(),
+      ..Session::new(self.event_capacity)
+    };
     self.state.set(ConnectionState::Dormant);
   }
 
   fn disconnect(&self, session: &mut Session, cause: Arc<ConnectionError>) {
     self.emit(
-      &session.events,
+      session,
       ConnectionEvent::Disconnected {
         cause: cause.clone(),
         will_retry: false,
@@ -609,15 +630,16 @@ impl ManagerState {
   fn finish_clean(&self, session: &mut Session) {
     // Active streams complete at EOF. The passive stream spans sessions,
     // so it needs an explicit normal end to clear relay state on idle too.
-    if let Some(passive) = self.passive.get() {
-      passive.send(ConnectionEvent::Disconnected {
+    self.observe(
+      session,
+      &ConnectionEvent::Disconnected {
         cause: Arc::new(ConnectionError::RemoteClose {
           code: 1000,
           reason: String::new(),
         }),
         will_retry: false,
-      });
-    }
+      },
+    );
     self.retire(session, LeaseSendError::NotOpen);
   }
 

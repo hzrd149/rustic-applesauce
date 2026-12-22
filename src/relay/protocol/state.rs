@@ -699,8 +699,25 @@ impl<S: TypedRelaySocket> Relay<S> {
   }
 
   pub fn observed_events(&self) -> BoxStream<RelayEvent<S::ParentEvent>> {
+    self.observe(self.socket.relay_events())
+  }
+
+  pub(super) fn request_events(
+    &self,
+    ids: &[String],
+    mode: super::ReqMode,
+  ) -> BoxStream<RelayEvent<S::ParentEvent>> {
+    match self.socket.request_router() {
+      Some(route) => self.observe(route(ids, mode)),
+      None => self.observed_events(),
+    }
+  }
+
+  fn observe(
+    &self,
+    events: BoxStream<RelayEvent<S::ParentEvent>>,
+  ) -> BoxStream<RelayEvent<S::ParentEvent>> {
     let runtime = self.runtime.clone();
-    let events = self.socket.relay_events();
     let active = runtime.active_observer(&self.socket);
     self.monitor(Box::pin(events.inspect(move |event| {
       if runtime.passive.is_some() || active.is_some() {

@@ -511,7 +511,7 @@ where
           options.first_response_timeout = first_response;
           options.timeout = None;
         }
-        relay.req_lifecycle(filters, options)
+        relay.req_lifecycle(filters, options, finite)
       });
       let messages = settled_messages(source, completion, gate, timeout, ready);
       stored_events(
