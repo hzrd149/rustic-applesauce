@@ -9,6 +9,11 @@ pub fn assets<S: Clone + Send + Sync + 'static>() -> Router<S> {
   let mut router = Router::new();
   for (path, mime, body) in [
     (
+      "/reader.js",
+      "text/javascript",
+      include_bytes!("web/reader.js").as_slice(),
+    ),
+    (
       "/login.js",
       "text/javascript",
       include_bytes!("web/login.js").as_slice(),

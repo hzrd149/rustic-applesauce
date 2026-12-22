@@ -144,6 +144,7 @@ async fn embedded_assets_are_same_origin_and_static_reads_create_no_relay_demand
     for (path, mime) in [
       ("/", "text/html"),
       ("/app.js", "text/javascript"),
+      ("/reader.js", "text/javascript"),
       ("/login.js", "text/javascript"),
       ("/login.css", "text/css"),
       ("/sigport.mjs", "text/javascript"),

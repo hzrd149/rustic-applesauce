@@ -6,14 +6,18 @@ import { after } from "node:test";
 // Track V8 source ranges across pages, including the page before a reload.
 const dir = new URL("../../../examples/outbox_feed/web/", import.meta.url);
 const files = new Map();
-for (const name of readdirSync(dir).filter(name => name.endsWith(".js"))) {
-  const source = readFileSync(new URL(name, dir), "utf8");
-  files.set("/" + name, { source, covered: new Uint8Array(source.length) });
+function track(path, url) {
+  const source = readFileSync(url, "utf8");
+  files.set(path, { source, covered: new Uint8Array(source.length) });
 }
+for (const name of readdirSync(dir).filter(name => name.endsWith(".js"))) track("/" + name, new URL(name, dir));
+export const desktopReader = new URL("../../outbox_tauri/reader.js", dir);
+track("/desktop/reader.js", desktopReader);
 
-export async function collect(page) {
+export async function collect(page, { native = false } = {}) {
   for (const script of await page.coverage.stopJSCoverage()) {
-    const file = files.get(URL.parse(script.url)?.pathname);
+    const path = URL.parse(script.url)?.pathname;
+    const file = files.get(native && path === "/reader.js" ? "/desktop/reader.js" : path);
     if (!file) continue;
     assert.equal(script.source, file.source);
     const hits = new Uint8Array(file.source.length);
