@@ -4,11 +4,11 @@ milestone: v0.1.0
 current_phase: 2
 current_phase_name: Demand-Driven WebSocket Lifecycle
 status: planning
-stopped_at: "Outbox feed example submitted in PR #3 on top of PR #2. Phase planning is unchanged."
-last_updated: "2026-12-22T00:33:12Z"
+stopped_at: "Sigport sign-in and public outbox data verified for PR #3. Phase planning is unchanged."
+last_updated: "2026-12-22T01:58:08Z"
 last_activity: 2026-12-22
-last_activity_desc: "Quick task 261222-0qb completed, outbox feed example in PR #3"
-state_head: 06a563f13e5716a6f3e1b03735df18582836d5cd
+last_activity_desc: "Quick task 261222-35t completed, Sigport login and live outbox data in PR #3"
+state_head: 5f8b9ce467bedc9670fa0de34da590e182360e0b
 progress:
   total_phases: 5
   completed_phases: 4
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 Phase: 2 — Demand-Driven WebSocket Lifecycle
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-22 — Quick task 261222-0qb completed, outbox feed example in PR #3
+Last activity: 2026-12-22 — Quick task 261222-35t completed, Sigport login and live outbox data in PR #3
 
 Progress: [████████░░] 80%
 
@@ -180,3 +180,4 @@ Resume file: .planning/HANDOFF.md
 | 260907-g90 | Rewrite README.md as a quick, simple overview of the library and its features, with streaming examples in pseudo-Rust | 2026-09-07 |
 | 261221-q6e | Port Applesauce, verify parity and coverage, and open [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) | 2026-12-21 |
 | 261222-0qb | Build and verify the outbox feed example in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) on top of #2 | 2026-12-22 |
+| 261222-35t | Add Sigport remote sign-in, read-only npub access and verify real public feeds for [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
