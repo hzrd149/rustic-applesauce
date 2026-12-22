@@ -123,7 +123,7 @@ pub struct Snapshot {
   pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
   pub pubkey: String,
   pub npub: String,
@@ -143,7 +143,7 @@ pub struct Route {
   pub partial: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
   pub id: String,
   pub pubkey: String,

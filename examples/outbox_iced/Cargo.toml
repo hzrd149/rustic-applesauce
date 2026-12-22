@@ -1,0 +1,41 @@
+[package]
+name = "outbox-iced"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "A native Iced reader for the Rustic Applesauce outbox feed"
+
+[workspace]
+
+[dependencies]
+rustic-applesauce = { path = "../.." }
+iced = { version = "0.14.0", default-features = false, features = [
+  "tokio", "tiny-skia", "x11", "wayland", "crisp", "advanced-shaping",
+  "qr_code", "svg", "image-without-codecs",
+] }
+image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+lru = "0.18.4"
+dirs = "6"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tempfile = "3"
+time = "0.3"
+regex = "1"
+webbrowser = { version = "1.2.8", features = ["hardened"] }
+tokio = { version = "1", features = ["full"] }
+unicode-segmentation = "1"
+url = "2.5.9"
+
+[dev-dependencies]
+iced_test = "0.14"
+http = "1"
+async-stream = "0.3"
+tokio = { version = "1", features = ["test-util"] }
+parking_lot = "0.12"
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
