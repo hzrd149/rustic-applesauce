@@ -158,7 +158,7 @@ impl App {
     };
     let png = reader.avatars.load(&url).await?;
     // Discard a delayed result if the reader signed out or switched profiles.
-    (!current.has_changed().ok()?)
+    (!current.has_changed().unwrap_or(true))
       .then(|| format!("data:image/png;base64,{}", STANDARD.encode(png)))
   }
 

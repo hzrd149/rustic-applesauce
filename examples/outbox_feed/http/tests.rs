@@ -61,6 +61,7 @@ async fn portraits_only_resolve_profiles_visible_to_the_current_reader() {
   let owner = "11".repeat(32);
   let follow = "22".repeat(32);
   let missing = "33".repeat(32);
+  let blocked = "44".repeat(32);
   let npub = npub_encode(&owner).unwrap();
   let app = App::new(None, Some(&npub), vec![]).unwrap();
   let reader = app.current.borrow().clone().unwrap();
@@ -80,6 +81,11 @@ async fn portraits_only_resolve_profiles_visible_to_the_current_reader() {
       },
       Person {
         pubkey: missing.clone(),
+        ..Default::default()
+      },
+      Person {
+        pubkey: blocked.clone(),
+        picture: Some("https://127.0.0.1/private".into()),
         ..Default::default()
       },
     ];
@@ -107,6 +113,7 @@ async fn portraits_only_resolve_profiles_visible_to_the_current_reader() {
     );
     for unknown in [
       missing.as_str(),
+      blocked.as_str(),
       "other",
       "https%3A%2F%2Favatars.example.org",
     ] {
