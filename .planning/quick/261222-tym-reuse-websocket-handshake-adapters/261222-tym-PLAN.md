@@ -1,0 +1,1 @@
+Verify whether a custom TransportConnector can reuse the native WebSocket adapter and validated frame bounds. Exercise a caller-owned handshake against a local peer, keep the default connector unchanged, and document the public boundary.
