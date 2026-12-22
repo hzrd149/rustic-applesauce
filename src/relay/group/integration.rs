@@ -26,6 +26,7 @@ const DENY: &str = "wss://deny.local/";
 const AUTH: &str = "wss://auth.local/";
 const UNSUPPORTED: &str = "wss://unsupported.local/";
 const BROKEN: &str = "wss://broken.local/";
+const DELAYED: &str = "wss://delayed.local/";
 const WAIT: Duration = Duration::from_secs(3);
 
 type Parent = crate::transport::ManagedSocketEvent;
@@ -36,6 +37,7 @@ struct MockSocket {
   messages: broadcast::Sender<RelayEvent<Parent>>,
   sent: mpsc::Sender<ClientMessage>,
   outbox: Arc<Mutex<mpsc::Receiver<ClientMessage>>>,
+  req_gate: Option<Arc<tokio::sync::Notify>>,
   closed: CancellationToken,
 }
 
@@ -125,7 +127,13 @@ impl TypedRelaySocket for MockSocket {
     _: ReqMode,
   ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
     let result = self.try_send_message(ClientMessage::Req { id, filters });
-    Box::pin(async move { result.map_err(ReqAdmissionError::Transport) })
+    let gate = self.req_gate.clone();
+    Box::pin(async move {
+      if let Some(gate) = gate {
+        gate.notified().await;
+      }
+      result.map_err(ReqAdmissionError::Transport)
+    })
   }
   fn close_req(&self, id: String) -> Result<(), SendError> {
     self.try_send_message(ClientMessage::Close { id })
@@ -209,6 +217,7 @@ impl RelayFactory for MockFactory {
       messages: broadcast::channel(128).0,
       sent,
       outbox: Arc::new(Mutex::new(received)),
+      req_gate: (identity.as_str() == DELAYED).then(Default::default),
       closed: closed.clone(),
     };
     let relay = Relay::new(socket).with_information_cache(Arc::new(MockFactory::default()));
@@ -269,6 +278,77 @@ async fn failed<T: fmt::Debug>(stream: &mut GroupStream<T>) -> RelayGroupError {
   let error = error.into();
   assert!(stream.next().await.is_none());
   error
+}
+
+#[tokio::test(start_paused = true)]
+async fn subscription_waits_for_each_relay_and_keeps_early_events() {
+  use crate::signers::{NostrPool, SignerError};
+
+  let pool = pool();
+  let fast = socket(&pool, ONE);
+  let delayed = socket(&pool, DELAYED);
+  let urls = [ONE.into(), BROKEN.into(), DELAYED.into(), ONE.into()];
+  let filters = [Filter::default()];
+  let mut opening = NostrPool::subscribe(&pool, &urls, &filters);
+  assert!(opening.as_mut().now_or_never().is_none());
+  let (first, _) = fast.request().await;
+  let (second, _) = delayed.request().await;
+  fast.event(&first, "early");
+  fast.eose(&first);
+  tokio::task::yield_now().await;
+  assert!(opening.as_mut().now_or_never().is_none());
+  // The working inbox ends the initial connection deadline. Give a slow
+  // sibling time to finish its own connection attempt before publishing.
+  advance(pool.config().connection_config().connect_timeout).await;
+  assert!(opening.as_mut().now_or_never().is_none());
+  delayed.req_gate.as_ref().unwrap().notify_one();
+  let mut events = timeout(WAIT, opening).await.unwrap().unwrap();
+  assert_eq!(
+    timeout(WAIT, events.next()).await.unwrap(),
+    Some(Ok(sample("early")))
+  );
+  delayed.event(&second, "later");
+  assert_eq!(
+    timeout(WAIT, events.next()).await.unwrap(),
+    Some(Ok(sample("later")))
+  );
+  drop(events);
+  fast.close(&first).await;
+  delayed.close(&second).await;
+
+  for urls in [vec![], vec![BROKEN.into(), DOWN.into()]] {
+    let result = timeout(WAIT, NostrPool::subscribe(&pool, &urls, &filters))
+      .await
+      .unwrap();
+    assert_eq!(result.err(), Some(SignerError::Unavailable));
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn subscription_startup_obeys_the_configured_connection_timeout() {
+  use crate::signers::{NostrPool, SignerError};
+  use crate::transport::ConnectionConfig;
+
+  let connect_timeout = Duration::from_secs(2);
+  let config = PoolConfig::default().with_connection_config(ConnectionConfig {
+    connect_timeout,
+    ..Default::default()
+  });
+  let (pool, _driver) = RelayPool::new(MockFactory::default(), config).unwrap();
+  let start = Instant::now();
+  let result = NostrPool::subscribe(&pool, &[DELAYED.into()], &[Filter::default()]).await;
+  assert_eq!(result.err(), Some(SignerError::Timeout));
+  assert_eq!(start.elapsed(), connect_timeout);
+
+  // A custom socket might never resolve its write, even with a healthy peer.
+  let start = Instant::now();
+  let urls = [ONE.into(), DELAYED.into()];
+  let result = NostrPool::subscribe(&pool, &urls, &[Filter::default()]).await;
+  assert_eq!(result.err(), Some(SignerError::Timeout));
+  assert_eq!(
+    start.elapsed(),
+    pool.config().relay_config().request_timeout
+  );
 }
 
 #[tokio::test(start_paused = true)]

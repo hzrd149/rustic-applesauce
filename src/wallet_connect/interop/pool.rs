@@ -1,7 +1,7 @@
 use std::fmt::Debug;
 
 use async_trait::async_trait;
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 
 use super::{NostrPool, NostrSubscription};
 use crate::{
@@ -20,23 +20,35 @@ impl<F: RelayFactory> NostrPool for RelayPool<F>
 where
   <F::Socket as TypedRelaySocket>::ParentEvent: Debug + Sync,
 {
+  async fn subscribe(
+    &self,
+    relays: &[String],
+    filters: &[Filter],
+  ) -> Result<NostrSubscription, SignerError> {
+    let (source, first, ready) = self.subscription_with_ready(relays, filters);
+    // Let each remaining relay report its own connection failure once we
+    // have a working inbox. A stalled sibling must not discard that inbox.
+    let first = tokio::time::timeout(self.config().connection_config().connect_timeout, first);
+    let ready = tokio::time::timeout(self.config().relay_config().request_timeout, ready);
+    let events = response_stream(source, self.config().operation_capacity());
+    // The primed, bounded stream retains any replies arriving from a faster
+    // relay while the other subscriptions open.
+    for milestone in [first, ready] {
+      milestone
+        .await
+        .map_err(|_| SignerError::Timeout)?
+        .map_err(|_| SignerError::Unavailable)?;
+    }
+    Ok(events)
+  }
+
   fn subscription(
     &self,
     relays: &[String],
     filters: &[Filter],
   ) -> Result<NostrSubscription, SignerError> {
     let source = RelayPool::subscription(self, relays, filters.to_vec());
-    let capacity =
-      Capacity::new(self.config().operation_capacity()).expect("validated pool capacity");
-    // The Rx bridge is lazy. Acquire its subscription before the caller can
-    // publish an event, retaining an immediately available first response.
-    let mut events = Box::pin(
-      rx::try_bounded(source, capacity)
-        .map(|event| event.map_err(subscription_error))
-        .peekable(),
-    );
-    let _ = events.as_mut().peek().now_or_never();
-    Ok(events)
+    Ok(response_stream(source, self.config().operation_capacity()))
   }
 
   async fn publish(&self, relays: &[String], event: Event) -> Result<(), SignerError> {
@@ -64,6 +76,14 @@ where
   }
 }
 
+fn response_stream(
+  source: rx::Rx<Event, crate::relay::RelayGroupError>,
+  capacity: usize,
+) -> NostrSubscription {
+  let capacity = Capacity::new(capacity).expect("validated pool capacity");
+  rx::primed(rx::try_bounded(source, capacity).map(|event| event.map_err(subscription_error)))
+}
+
 fn subscription_error(error: DeliveryError<crate::relay::RelayGroupError>) -> SignerError {
   match error {
     DeliveryError::Lagged { missed } => SignerError::Lagged { missed },
@@ -76,7 +96,7 @@ mod tests {
   use super::*;
   use crate::{
     relay::{PoolConfig, WebSocketRelayFactory},
-    signers::verify_event,
+    signers::{NOSTR_CONNECT_KIND, NostrConnectSigner, NostrConnectSignerOptions, verify_event},
     wallet_connect::{
       WALLET_INFO_KIND, WALLET_REQUEST_KIND, WalletConnect, WalletConnectError,
       WalletConnectOptions,
@@ -90,6 +110,48 @@ mod tests {
   use serde_json::{Value, json};
   use tokio::{net::TcpListener, sync::oneshot, time::timeout};
   use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+  #[tokio::test]
+  async fn nostr_connect_subscribes_before_publishing_a_bunker_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = format!("ws://{}", listener.local_addr().unwrap());
+    let (pool, driver) = RelayPool::new(WebSocketRelayFactory, PoolConfig::default()).unwrap();
+    let pool = Arc::new(pool);
+    let driver = tokio::spawn(driver);
+    let signer = Arc::new(
+      NostrConnectSigner::new(
+        pool.clone(),
+        NostrConnectSignerOptions {
+          remote: Some(key(2).public_key()),
+          relays: vec![relay],
+          ..Default::default()
+        },
+      )
+      .unwrap(),
+    );
+    let client = signer.clone();
+    let attempt = tokio::spawn(async move { client.connect(None, &[]).await });
+    timeout(Duration::from_secs(5), async {
+      let mut socket = accept_async(listener.accept().await.unwrap().0)
+        .await
+        .unwrap();
+      // No EOSE or other server reply is needed to start the RPC.
+      let req = socket.next().await.unwrap().unwrap();
+      let req: Value = serde_json::from_slice(&req.into_data()).unwrap();
+      assert_eq!(req[0], "REQ");
+      assert_eq!(req[2]["kinds"], json!([NOSTR_CONNECT_KIND]));
+      let event = socket.next().await.unwrap().unwrap();
+      let event: Value = serde_json::from_slice(&event.into_data()).unwrap();
+      assert_eq!(event[0], "EVENT");
+      assert_eq!(req[2]["#p"], json!([event[1]["pubkey"]]));
+      signer.close().await;
+      assert_eq!(attempt.await.unwrap(), Err(SignerError::Aborted));
+      pool.shutdown();
+      driver.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+  }
 
   #[tokio::test]
   async fn wallet_relay_pool_adapter_reports_invalid_urls_and_consumer_lag() {

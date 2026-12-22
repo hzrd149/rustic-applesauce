@@ -24,6 +24,7 @@ use std::fmt::Debug;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 type FilterSource = Arc<
@@ -173,11 +174,49 @@ fn raw_messages(
   })
 }
 
+// A signer needs both milestones. The first open ends the connection deadline,
+// but publication must still wait for every other relay to open or fail.
+struct SubscriptionStart {
+  opened: BTreeSet<RelayIdentity>,
+  first: Option<oneshot::Sender<()>>,
+  ready: oneshot::Sender<()>,
+}
+
+impl SubscriptionStart {
+  fn observe(&mut self, next: &Cohort<RelayReqMessage>) {
+    match next {
+      Cohort::Delivery {
+        from,
+        outcome: Ok(RelayReqMessage::Open { .. }),
+      } => {
+        self.opened.insert(from.clone());
+        if let Some(first) = self.first.take() {
+          let _ = first.send(());
+        }
+      }
+      Cohort::Changed { replaced, .. } => {
+        for url in replaced {
+          self.opened.remove(url);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  fn settled(&self, cohort: &Settlement) -> bool {
+    cohort
+      .members
+      .iter()
+      .all(|url| self.opened.contains(url) || cohort.failures.contains_key(url))
+  }
+}
+
 fn settled_messages(
   mut source: CohortStream<RelayReqMessage>,
   mut completion: Option<CompletionClock>,
   gate: AuthPhaseGate,
   timeout: Option<Duration>,
+  mut starting: Option<SubscriptionStart>,
 ) -> BoxStream<Result<(Event, String), RelayGroupError>> {
   Box::pin(try_stream! {
     let mut cohort = Settlement::default();
@@ -211,7 +250,19 @@ fn settled_messages(
         source_open = false;
         continue;
       };
-      let message = cohort.update(next?, completion.is_some())?;
+      let next = next?;
+      if let Some(start) = &mut starting { start.observe(&next); }
+      let message = cohort.update(next, completion.is_some())?;
+      // An all-failed group exits above. Dropping the sender also rejects an
+      // empty group or an invalid input without losing the live stream's error.
+      if let Some(start) = starting.take() {
+        if cohort.members.is_empty() { return; }
+        if start.settled(&cohort) {
+          let _ = start.ready.send(());
+        } else {
+          starting = Some(start);
+        }
+      }
       if let Some(GroupReqMessage::Message(RelayReqMessage::Event { event, from, .. })) = &message {
         yield (event.clone(), from.clone());
       }
@@ -396,6 +447,7 @@ where
       QueryFilters::from(filters.into()),
       options.subscription.clone(),
       Some(options),
+      None,
     )
   }
 
@@ -408,7 +460,7 @@ where
     filters: impl Into<FilterInput>,
     options: GroupSubscriptionOptions,
   ) -> Rx<Event, RelayGroupError> {
-    self.query(QueryFilters::from(filters.into()), options, None)
+    self.query(QueryFilters::from(filters.into()), options, None, None)
   }
 
   fn query(
@@ -416,10 +468,14 @@ where
     filters: QueryFilters,
     options: GroupSubscriptionOptions,
     request: Option<LiveRequestOptions>,
+    ready: Option<SubscriptionStart>,
   ) -> Rx<Event, RelayGroupError> {
     let group = self.clone();
     let capacity = self.config.dedup_capacity();
+    // Only the first activation owns the signal. A terminal error drops it.
+    let ready = ready.map(|signal| parking_lot::Mutex::new(Some(signal)));
     rx::try_cold(move || {
+      let ready = ready.as_ref().and_then(|signal| signal.lock().take());
       let completion = request
         .as_ref()
         .map(|options| CompletionClock::new(&options.complete, capacity));
@@ -457,7 +513,7 @@ where
         }
         relay.req_lifecycle(filters, options)
       });
-      let messages = settled_messages(source, completion, gate, timeout);
+      let messages = settled_messages(source, completion, gate, timeout, ready);
       stored_events(
         messages,
         options.clone(),
@@ -549,6 +605,30 @@ where
     self.operation_group(urls, true).subscription(filters)
   }
 
+  pub(crate) fn subscription_with_ready(
+    &self,
+    urls: &[String],
+    filters: &[Filter],
+  ) -> (
+    Rx<Event, RelayGroupError>,
+    oneshot::Receiver<()>,
+    oneshot::Receiver<()>,
+  ) {
+    let (first, connected) = oneshot::channel();
+    let (ready, settled) = oneshot::channel();
+    let events = self.operation_group(urls, true).query(
+      QueryFilters::from(FilterInput::from(filters.to_vec())),
+      GroupSubscriptionOptions::default(),
+      None,
+      Some(SubscriptionStart {
+        first: Some(first),
+        ready,
+        opened: BTreeSet::new(),
+      }),
+    );
+    (events, connected, settled)
+  }
+
   pub fn subscription_with_options<K>(
     &self,
     urls: impl PoolRelayInput<K>,
@@ -593,7 +673,7 @@ where
           .into_cloneable_boxed(),
       )
     }));
-    LiveRelayGroup::from_urls(self.clone(), urls, true).query(inputs, options, None)
+    LiveRelayGroup::from_urls(self.clone(), urls, true).query(inputs, options, None, None)
   }
 
   pub fn outbox_subscription(
