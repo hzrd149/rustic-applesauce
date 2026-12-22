@@ -22,10 +22,14 @@ export function button(action, label, value, ...content) {
 
 export const shortKey = key => key.slice(0, 10) + "…" + key.slice(-5);
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
 export function avatar(person, demo) {
-  const name = person?.name || "…";
+  const name = person?.name?.trim() || "…";
   const pic = demo && /^https:\/\/media\.example\/(\d+)$/.exec(person?.picture);
-  const initials = name.split(/\s+/).slice(0, 2).map(word => word[0]).join("").toUpperCase();
+  const initials = name.split(/\s+/, 2)
+    .map(word => graphemes.segment(word).containing(0).segment)
+    .join("").toUpperCase();
   const face = el("span", "avatar", pic ? "" : initials);
   if (pic) {
     face.classList.add("photo");

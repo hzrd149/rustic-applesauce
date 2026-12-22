@@ -283,7 +283,7 @@ test("live arrivals keep the reading position and untrusted public content stays
   }));
   feed.relays[2].authors = [arrival.pubkey];
   const author = feed.people.find(person => person.pubkey === arrival.pubkey);
-  author.name = "<b>Untrusted</b>";
+  author.name = "🧑🏽‍💻 Ada <b>Untrusted</b>";
   author.picture = "https://external.example/avatar.jpg";
   arrival.content = '<img src=x onerror="alert(1)"> https://external.example/test.jpg';
   arrival.relays = [state.allowed[0], state.allowed[1]];
@@ -292,6 +292,7 @@ test("live arrivals keep the reading position and untrusted public content stays
   await page.getByText(/Showing the first 12 of 500/).waitFor();
   await page.getByText(/Some profiles could not be loaded \(2\)/).waitFor();
   await notes.getByText(author.name, { exact: true }).waitFor();
+  assert.equal(await notes.locator(".avatar").textContent(), "🧑🏽‍💻A");
   await notes.getByText(/<img src=x/).waitFor();
   assert.equal(await notes.locator("b, img").count(), 0);
   assert.equal(await link("https://external.example/test.jpg").getAttribute("rel"), "noopener noreferrer");
