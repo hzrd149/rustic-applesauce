@@ -7,7 +7,7 @@ description = "Reactive Nostr relays, event stores, and application models for R
 license = "MIT"
 
 [dependencies]
-tokio = { version = "1.53.3", features = ["full"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
 tokio-stream = { version = "0.1", features = ["sync", "io-util"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 async-stream = "0.3"
@@ -19,7 +19,7 @@ serde_json = "1.0.157"
 url = "2.5.9"
 lru = "0.18.4"
 rx-rust = { version = "4.0.0", features = ["tokio-scheduler"] }
-nostr = { version = "0.44.8", features = ["all-nips"] }
+nostr = { version = "0.44.8", features = ["nip04", "nip06", "nip44", "nip49"] }
 # Extended NIP-44 payloads require 0.45. The pairwise client still uses the 0.44 types.
 nostr_nip44 = { package = "nostr", version = "0.45.11", features = ["nip44", "os-rng"] }
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
@@ -56,7 +56,7 @@ nostr-double-ratchet = "0.0.182"
 time = { version = "0.3.55", features = ["formatting", "macros", "parsing"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util", "process"] }
 rusqlite = { version = "0.43", features = ["hooks"] }
 
 [[bin]]
@@ -66,3 +66,9 @@ path = "src/main.rs"
 [[bench]]
 name = "applesauce"
 harness = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
