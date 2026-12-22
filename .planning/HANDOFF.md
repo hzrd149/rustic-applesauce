@@ -1,4 +1,14 @@
-# Applesauce port handoff
+# Rustic Applesauce handoff
+
+## Outbox social feed
+
+[PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) is open from `example/outbox-social-feed`, stacked on [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) at `7c8e79742a653fe7d20e3edf1aa5c56779b6d0b6`. The [Applesauce social feed](https://github.com/hzrd149/applesauce/blob/40060f5bc374c90fc6cba60fed01029f4f24b78a/apps/examples/src/examples/outbox/social-feed.tsx) was the reference. All four inline screenshots are served from commit `aceb228` on `assets/outbox-feed-261222`. Keep library bug fixes in their own worktrees and separate PRs. The issue where one failed history request hid surviving routes belonged to the example. No library change was needed.
+
+Run `cargo run --locked --example outbox_feed` and open the printed loopback address. Start in `examples/outbox_feed/feed.rs` to follow the relay and store code. The optional public mode only reads public events. Use the signed sample for screenshots. The offline checks are `cargo test --locked --example outbox_feed`, `cargo run --locked --example outbox_feed -- --check` and `node --test tools/parity/outbox/browser.test.mjs` with the existing Playwright setup. The CI workflow measures the example separately because the default LLVM report omits example targets.
+
+[Quick task 261222-0qb](./quick/261222-0qb-outbox-social-feed-example/261222-0qb-SUMMARY.md) records the source, checks and captures. For the latest CI results, run `gh pr checks 3`. The earlier port evidence below describes the base branch.
+
+## Applesauce port
 
 Updated 2026-12-21 21:47 UTC. [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) is open against `master` for all 13 packages. The feature branch includes the port `24922a6`, conformance tools `8d35c87` and signed profile integration `fd884d5`.
 
