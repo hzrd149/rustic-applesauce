@@ -1,6 +1,6 @@
 import { icon } from "./icons.js";
 
-// Relay text is always a text node. Only bundled media can load automatically.
+// Relay text is always a text node. Remote picture URLs never go into the DOM.
 export function el(tag, className = "", ...content) {
   const node = document.createElement(tag);
   node.className = className;
@@ -24,13 +24,95 @@ export const shortKey = key => key.slice(0, 10) + "…" + key.slice(-5);
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
+async function fetchAvatar(pubkey, signal) {
+  const response = await fetch("/api/avatar/" + pubkey, { signal });
+  return response.ok ? response.text() : null;
+}
+
+async function thumbnail(pubkey, signal) {
+  const data = await fetchAvatar(pubkey, signal);
+  if (!data?.startsWith("data:image/png;base64,")) return null;
+  const image = new Image();
+  image.alt = "";
+  image.src = data;
+  await image.decode();
+  return image;
+}
+
+// Keep one in-flight or decoded portrait per profile version. Rows can be
+// replaced as live notes arrive, so visibility belongs to each mounted face.
+const portraits = new Map(), waiting = new Set();
+let active = 0, session = new AbortController();
+const visible = new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    if (isIntersecting && target.isConnected) waiting.add(target);
+    else waiting.delete(target);
+  }
+  drain();
+});
+
+function drain() {
+  for (const face of waiting) {
+    if (active === 6) break;
+    waiting.delete(face);
+    visible.unobserve(face);
+    active++;
+    face.load().finally(() => { active--; drain(); });
+  }
+}
+
+customElements.define("outbox-avatar", class extends HTMLElement {
+  connectedCallback() {
+    if (this.firstElementChild) return;
+    const cached = portraits.get(this.version);
+    if (cached && !cached.retryAt) this.load();
+    else visible.observe(this);
+  }
+  disconnectedCallback() {
+    clearTimeout(this.retry);
+    visible.unobserve(this);
+    waiting.delete(this);
+  }
+  async load() {
+    const { signal } = session;
+    let entry = portraits.get(this.version);
+    if (!entry || entry.retryAt <= Date.now()) {
+      entry = { image: thumbnail(this.pubkey, signal).catch(() => null) };
+    }
+    portraits.delete(this.version);
+    portraits.set(this.version, entry);
+    if (portraits.size > 128) portraits.delete(portraits.keys().next().value);
+    const image = await entry.image;
+    if (!image) entry.retryAt ??= Date.now() + 60_000;
+    if (signal.aborted || !this.isConnected) return;
+    if (image) this.replaceChildren(image.cloneNode());
+    // Rust caches misses for one minute. Retry only when visible.
+    else this.retry = setTimeout(() => {
+      if (!signal.aborted) visible.observe(this);
+    }, entry.retryAt - Date.now());
+  }
+});
+
+export function clearAvatars() {
+  session.abort();
+  session = new AbortController();
+  visible.disconnect();
+  waiting.clear();
+  portraits.clear();
+}
+
 export function avatar(person, demo) {
   const name = person?.name?.trim() || "…";
   const pic = demo && /^https:\/\/media\.example\/(\d+)$/.exec(person?.picture);
   const initials = name.split(/\s+/, 2)
     .map(word => graphemes.segment(word).containing(0).segment)
     .join("").toUpperCase();
-  const face = el("span", "avatar", pic ? "" : initials);
+  const live = !demo && person?.picture && /^[a-f0-9]{64}$/.test(person.pubkey);
+  const face = el(live ? "outbox-avatar" : "span", "avatar", pic ? "" : initials);
+  if (live) {
+    face.pubkey = person.pubkey;
+    face.version = person.pubkey + person.picture;
+  }
   if (pic) {
     face.classList.add("photo");
     face.style.backgroundPosition = (pic[1] % 4) * 100 / 3 + "% " + Math.floor(pic[1] / 4) * 100 / 3 + "%";

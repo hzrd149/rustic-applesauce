@@ -230,6 +230,9 @@ async function replay(t) {
     },
   });
   const { page } = browser;
+  // Replayed snapshots can look like public accounts. Never resolve their
+  // synthetic picture metadata outside the test.
+  await page.route("**/api/avatar/*", route => route.fulfill({ status: 404 }));
   const state = await page.evaluate(async () => {
     window.events.close();
     return (await fetch("/api/state")).json();
@@ -239,6 +242,128 @@ async function replay(t) {
   }, snapshot);
   return { ...browser, state, send };
 }
+
+async function thumbnail(page, color) {
+  return page.evaluate(color => {
+    const tile = document.createElement("canvas");
+    tile.width = 4;
+    tile.height = 2;
+    const pen = tile.getContext("2d");
+    pen.fillStyle = color;
+    pen.fillRect(0, 0, tile.width, tile.height);
+    return tile.toDataURL();
+  }, color);
+}
+
+test("the header, relay map, notes and people share local portraits across live updates", async t => {
+  const { state, page, send, button, link, dialog } = await replay(t);
+  const { feed } = state;
+  const { owner } = feed;
+  const first = feed.notes[0];
+  const author = feed.people.find(person => person.pubkey === first.pubkey);
+  const [missing, external, corrupt] = feed.people.filter(person => person !== author);
+  state.demo = false;
+  feed.people = [author, missing, external, corrupt];
+  feed.total_follows = feed.people.length;
+  feed.relays = [{ ...feed.relays[0], authors: feed.people.map(person => person.pubkey) }];
+  feed.notes = [first, { ...first, id: "ab".repeat(32) }];
+  missing.name = "🧑🏽‍💻 Ada";
+  for (const person of [owner, ...feed.people]) person.picture = "https://media.example/" + person.pubkey;
+
+  const pending = Promise.withResolvers(), requests = [];
+  let photo = await thumbnail(page, "#3355aa");
+  let recovered = false;
+  await page.route("**/api/avatar/*", async route => {
+    const key = new URL(route.request().url()).pathname.split("/").pop();
+    requests.push(key);
+    if (key === author.pubkey) await pending.promise;
+    if (key === missing.pubkey && !recovered) return route.fulfill({ status: 404 });
+    const body = key === external.pubkey ? "https://untrusted.example/portrait.png"
+      : key === corrupt.pubkey ? "data:image/png;base64,NA==" : photo;
+    return route.fulfill({ body });
+  });
+  const started = page.waitForRequest("**/api/avatar/" + author.pubkey);
+  const responses = [owner, ...feed.people].map(person => page.waitForResponse("**/api/avatar/" + person.pubkey));
+  await send(state);
+  await started;
+  author.name = "Updated Name";
+  feed.loading = true;
+  await send(state);
+  pending.resolve();
+  await Promise.all(responses);
+  assert.equal(await page.locator("#status").textContent(), "");
+  for (const id of ["#account", ".reader", ".satellite", "#follows", "article"]) {
+    const image = page.locator(id + " .avatar img").first();
+    await image.waitFor();
+    assert.equal(await image.getAttribute("src"), photo);
+    assert.equal(await image.evaluate(node => getComputedStyle(node).objectFit), "cover");
+  }
+  await button(/^Account/).click();
+  await dialog.locator(".avatar img").waitFor();
+  await page.keyboard.press("Escape");
+  await link("People").click();
+  const faces = page.locator("#items .personRow .avatar");
+  await faces.first().locator("img").waitFor();
+  assert.equal(await faces.nth(1).textContent(), "🧑🏽‍💻A");
+  assert.equal(await faces.locator("img").count(), 1);
+  await faces.first().click();
+  await dialog.locator(".avatar img").waitFor();
+  await page.keyboard.press("Escape");
+  assert.deepEqual(requests.sort(), [owner, ...feed.people].map(p => p.pubkey).sort());
+
+  const mounted = await faces.first().elementHandle();
+  feed.loading = false;
+  await send(state);
+  assert.ok(await mounted.evaluate(node => node.isConnected));
+  recovered = true;
+  await page.clock.fastForward(61_000);
+  await faces.nth(1).locator("img").waitFor();
+  assert.equal(requests.filter(key => key === missing.pubkey).length, 2);
+
+  photo = await thumbnail(page, "#aa5533");
+  author.picture += "/new";
+  await send(state);
+  await page.waitForFunction(url => document.querySelector("#items .avatar img")?.src === url, photo);
+  assert.equal(requests.filter(key => key === author.pubkey).length, 2);
+  state.pubkey = owner.pubkey = "ec".repeat(32);
+  await send(state);
+  await page.locator("article .avatar img").first().waitFor();
+  assert.equal(requests.filter(key => key === author.pubkey).length, 3);
+});
+
+test("hidden portraits stay idle and scrolling through many profiles bounds the cache", async t => {
+  const { page } = await replay(t);
+  const photo = await thumbnail(page, "#00aabb");
+  const requests = [];
+  await page.route("**/api/avatar/*", route => {
+    requests.push(route.request().url());
+    return route.fulfill({ body: photo });
+  });
+  await page.evaluate(async () => {
+    const { avatar } = await import("/view.js");
+    const grid = document.createElement("section");
+    grid.id = "portraits";
+    grid.style.cssText = "position:fixed;inset:0;display:grid;grid-template-columns:repeat(16,40px)";
+    window.face = i => avatar({
+      name: "Profile " + i, pubkey: i.toString(16).padStart(64, "0"), picture: "https://media.example/" + i,
+    }, false);
+    for (let i = 0; i <= 130; i++) grid.append(face(i));
+    grid.lastChild.style.display = "none";
+    document.body.append(grid);
+  });
+  await page.waitForFunction(() => document.querySelectorAll("#portraits img").length === 130);
+  assert.equal(requests.length, 130);
+  await page.evaluate(() => {
+    const grid = document.querySelector("#portraits");
+    const mounted = grid.children[1];
+    mounted.remove();
+    grid.insertBefore(mounted, grid.children[1]);
+    grid.lastChild.style.display = "grid";
+    grid.replaceChild(face(0), grid.firstChild);
+  });
+  await page.waitForFunction(() => document.querySelectorAll("#portraits img").length === 131);
+  assert.equal(requests.length, 132);
+});
 
 test("live arrivals keep the reading position and untrusted public content stays inert", async t => {
   const { state, send, page, button, link, notes, dialog } = await replay(t);

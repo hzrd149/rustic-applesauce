@@ -1,5 +1,5 @@
 import { icon } from "./icons.js";
-import { el, button, avatar, networkPanel, followingPanel, noteCard, personRow, hasMedia, relative } from "./view.js";
+import { el, button, avatar, clearAvatars, networkPanel, followingPanel, noteCard, personRow, hasMedia, relative } from "./view.js";
 import { accountPanel, settingsPanel, notePanel, personPanel, relayPanel, photoPanel, aboutPanel } from "./panels.js";
 
 const $ = selector => document.querySelector(selector);
@@ -67,7 +67,14 @@ function matches(person, term) {
   return [person.name, person.npub, person.pubkey].some(text => text.toLowerCase().includes(term));
 }
 
-// Keep individual articles mounted across relay activity and live updates.
+// Preserve mounted portraits and focused controls across live updates.
+function reconcile(list, rows) {
+  for (let index = 0; index < rows.length; index++) {
+    if (list.children[index] !== rows[index]) list.insertBefore(rows[index], list.children[index] || null);
+  }
+  while (list.children.length > rows.length) list.lastChild.remove();
+}
+
 function renderItems() {
   if (!state) return;
   const { feed, settings } = state;
@@ -78,16 +85,25 @@ function renderItems() {
   $("#more").replaceChildren();
   $("#new").replaceChildren();
   if (isPeople) {
-    list.replaceChildren(...feed.people.filter(p => matches(p, term)).map(p => personRow(p, state)));
+    const previous = new Map([...list.children].map(node => [node.dataset.value, node]));
+    const rows = feed.people.filter(person => matches(person, term)).map(person => {
+      const current = previous.get(person.pubkey);
+      const version = JSON.stringify([person.name, person.picture]);
+      if (current?.version === version) return current;
+      const row = personRow(person, state);
+      row.version = version;
+      return row;
+    });
+    reconcile(list, rows);
   } else {
-    const entries = page === "saved" ? [...saved.values()].reverse()
-      : feed.notes.map(note => ({ note, author: people.get(note.pubkey) }));
+    const notes = page === "saved" ? [...saved.values()].reverse().map(entry => entry.note) : feed.notes;
     const previous = new Map([...list.children].map(node => [node.dataset.id, node]));
     const focused = document.activeElement;
     const focusedNote = focused.closest("article");
     const articles = [];
     let incoming = 0;
-    for (const { note, author } of entries) {
+    for (const note of notes) {
+      const author = people.get(note.pubkey);
       if (!author || !filters[filter](note)) continue;
       if (!matches(author, term) && !note.content.toLowerCase().includes(term)) continue;
       if (isFeed && readThrough && note.created_at > readThrough) {
@@ -104,10 +120,7 @@ function renderItems() {
       const label = incoming + (incoming === 1 ? " new note" : " new notes");
       $("#new").append(button("new", label, null, icon("up"), label));
     }
-    for (let index = 0; index < articles.length; index++) {
-      if (list.children[index] !== articles[index]) list.insertBefore(articles[index], list.children[index] || null);
-    }
-    while (list.children.length > articles.length) list.lastChild.remove();
+    reconcile(list, articles);
     if (focusedNote && !focused.isConnected) {
       const card = articles.find(item => item.dataset.id === focusedNote.dataset.id);
       (card?.querySelector('[data-action="' + focused.dataset.action + '"]') || $("#title")).focus({ preventScroll: true });
@@ -144,7 +157,7 @@ function render() {
   const status = $("#status");
   status.classList.toggle("problem", offline || !!feed.error);
   status.textContent = offline ? "Connection lost. Trying again…" : feed.error ||
-    (feed.loading ? "Looking up follows and write relays…" :
+    (feed.loading && !feed.notes.length ? "Looking up follows and write relays…" :
       total > follows.length ? "Showing the first " + follows.length + " of " + total + " follows." : "");
   if (feed.failed_lookups && !feed.error && !offline) {
     status.append(" Some profiles could not be loaded (" + feed.failed_lookups + "). Using fallback relays where available.");
@@ -313,6 +326,7 @@ function leaveFeed() {
   if (leaving) return;
   leaving = true;
   stream.close();
+  clearAvatars();
   location.replace("/");
 }
 stream.onmessage = event => {
@@ -331,6 +345,9 @@ stream.onmessage = event => {
   for (const { author } of saved.values()) people.set(author.pubkey, author);
   for (const person of state.feed.people) people.set(person.pubkey, person);
   if (switched) {
+    clearAvatars();
+    networkVersion = null;
+    $("#items").replaceChildren();
     dialog.close();
     history.replaceState(null, "", "#feed");
     navigate();

@@ -22,10 +22,10 @@ function form(name, submit, ...fields) {
   return box;
 }
 
-export function accountPanel({ access, feed, pubkey }) {
+export function accountPanel({ access, demo, feed, pubkey }) {
   const logout = button("logout", "Sign out", null, "Sign out");
   logout.className = "secondary";
-  show("Account",
+  show("Account", avatar(feed.owner, demo),
     el("p", "", el("strong", "", feed.owner.name || "Public profile"),
       access === "remote" ? " · Signed in with a remote signer" : " · Read only"),
     identifier(feed.owner.npub || pubkey),

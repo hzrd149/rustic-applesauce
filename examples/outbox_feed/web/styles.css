@@ -98,9 +98,10 @@ kbd { border: 1px solid var(--line); border-radius: 5px; background: var(--surfa
   display: grid; place-items: center; height: var(--size); width: var(--size); border-radius: 50%;
   font-size: calc(var(--size) * .34); font-weight: 680; flex: none;
   background-color: hsl(var(--hue, 220) 55% 87%); color: hsl(var(--hue, 220) 60% 31%);
-  box-shadow: inset 0 0 0 1px #1119320a;
+  overflow: hidden; box-shadow: inset 0 0 0 1px #1119320a;
 }
 .avatar.photo { background-image: url(/images/people.webp); background-size: 400% 400%; }
+.avatar img { display: block; width: var(--size); height: var(--size); border-radius: inherit; object-fit: cover; }
 .identity { display: grid; text-align: left; min-width: 0; color: var(--subtle); gap: 2px; line-height: 1.35; }
 .identity strong { color: var(--ink); letter-spacing: -.25px; font-weight: 650; }
 .identity > *, .relayRow strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
