@@ -1,0 +1,405 @@
+{
+  "upstream": "40060f5bc374c90fc6cba60fed01029f4f24b78a",
+  "sources": {
+    "catch-error-inline": "0c3ce7b5522bd72ca90afc53fd85801a7eeac880ee5549d7d4df88d3c02d0d4c",
+    "claim-events": "7892235016003bf1e75a422e641c4506b18db70b462adb38f050352cbaa4dbc4",
+    "claim-latest": "6e33a536a6acce93f65d22fe2d4a7cdba5fd8f8d8c42b8dfb770f15fe7498196",
+    "combine-latest-by": "3d0a5b63e8a6ab5a4cb4c9577442598ae4f44796c34032f1307558e8c835d1e2",
+    "combine-latest-by-index": "0acbf4ecece9535e559ac1a7fcc5613f27e02abcf7a01e7a0f8ea29d1a08f0d5",
+    "combine-latest-by-key": "8a285b661e15ec4d24e07522ef7691300ca4c4eca43e80e39a6d7526a09b07a9",
+    "combine-latest-by-value": "f5723b528490d6b168c148d0a7bda97d422b2948169286d693a3dfe9851c96a8",
+    "defined": "e7d6f0f610e8a22ae5dc66b2774b3b0a8cc12463776e66646ce42beea08cb79a",
+    "map-events-to-store": "2033356f85587586b4abb43ff93d2515fb33178de5c83cca8a73d3b40a1be542",
+    "keyed-router": "70d43a13a6b5ea4aeb5491ad7d5982d9dedaf776859ffb7a74f81778cf545be7",
+    "map-events-to-timeline": "8d897d1606bc9fb9105d25429269706868c985205b7bbe0ef58e0702635d2608",
+    "simple-timeout": "cef3022203bb6c3542dcb03e9381eb6121534e6cb881677cbf123f4769676d39",
+    "timeout-with-ignore": "fe1c151196f24532ca2e007304c2d48bfca77542bb152b5b8d8eb0e280be4f0e",
+    "watch-event-updates": "b33f602b7850068ce6adb709715cff10e7462e0c58527bb469d94c755479dbaa",
+    "with-immediate-value": "c28c5ad974bc61456275ac4a87d9f8829f4a211b83a496c07b0ceac93f69e793"
+  },
+  "rxjs": "7.8.2",
+  "nostrTools": "2.26.1",
+  "implementation": {
+    "crate": "rx-rust",
+    "version": "4.0.0",
+    "feature": "tokio-scheduler",
+    "criteria": [
+      "shared observers",
+      "drop cancellation",
+      "bounded stream adapters",
+      "virtual time",
+      "catch, timeout, replay"
+    ],
+    "alternatives": [
+      "rxrust@1.0.0-rc.6",
+      "rxr@0.1.11"
+    ]
+  },
+  "cold": {
+    "started": 3,
+    "released": 3,
+    "before": 0,
+    "runs": [
+      [
+        10,
+        30,
+        "complete"
+      ],
+      [
+        10,
+        30,
+        "complete"
+      ],
+      [
+        10,
+        "complete"
+      ]
+    ]
+  },
+  "hot": {
+    "started": 2,
+    "released": 2,
+    "runs": [
+      [
+        1,
+        2
+      ],
+      [
+        1,
+        2,
+        3
+      ],
+      [
+        5,
+        "complete"
+      ],
+      [
+        5,
+        "complete"
+      ]
+    ]
+  },
+  "errors": [
+    7,
+    {
+      "error": "relay closed"
+    }
+  ],
+  "inline": [
+    7,
+    {
+      "error": "relay closed"
+    },
+    "complete"
+  ],
+  "inlineThrown": [
+    {
+      "value": {
+        "message": "custom"
+      },
+      "notifications": [
+        {
+          "error": "custom"
+        },
+        "complete"
+      ]
+    },
+    {
+      "value": "string",
+      "notifications": [
+        {
+          "error": ""
+        },
+        "complete"
+      ]
+    },
+    {
+      "value": {
+        "message": [
+          1,
+          null,
+          "two"
+        ]
+      },
+      "notifications": [
+        {
+          "error": "1,,two"
+        },
+        "complete"
+      ]
+    },
+    {
+      "value": {
+        "message": {}
+      },
+      "notifications": [
+        {
+          "error": "[object Object]"
+        },
+        "complete"
+      ]
+    },
+    {
+      "value": {
+        "message": null
+      },
+      "notifications": [
+        {
+          "error": "null"
+        },
+        "complete"
+      ]
+    },
+    {
+      "value": null,
+      "notifications": [
+        {
+          "error": "Cannot read properties of null (reading 'message')"
+        }
+      ]
+    }
+  ],
+  "switchMap": [
+    0,
+    1,
+    10,
+    11,
+    "complete"
+  ],
+  "immediate": [
+    0,
+    1,
+    "complete"
+  ],
+  "branches": {
+    "static": [
+      [
+        1,
+        2
+      ],
+      [
+        2,
+        2
+      ],
+      [
+        2,
+        4
+      ],
+      "complete"
+    ],
+    "fields": [
+      {
+        "latest": 1,
+        "isEven": false,
+        "str": "1"
+      },
+      {
+        "latest": 2,
+        "isEven": false,
+        "str": "1"
+      },
+      {
+        "latest": 2,
+        "isEven": true,
+        "str": "1"
+      },
+      {
+        "latest": 2,
+        "isEven": true,
+        "str": "2"
+      },
+      "complete"
+    ],
+    "indices": [
+      [
+        1,
+        2
+      ],
+      [
+        3,
+        8
+      ],
+      [
+        5
+      ],
+      [],
+      "complete"
+    ],
+    "keys": [
+      {
+        "a": 2,
+        "bb": 4
+      },
+      {
+        "bb": 5
+      },
+      {},
+      "complete"
+    ],
+    "values": [
+      [
+        [
+          1,
+          2
+        ],
+        [
+          2,
+          4
+        ]
+      ],
+      [
+        [
+          2,
+          4
+        ],
+        [
+          1,
+          2
+        ]
+      ],
+      [
+        [
+          1,
+          2
+        ]
+      ],
+      [],
+      "complete"
+    ]
+  },
+  "mapped": [
+    "a",
+    "EOSE",
+    "b",
+    "CLOSED",
+    "complete"
+  ],
+  "asyncMapped": [
+    "EOSE",
+    "CLOSED",
+    "a",
+    "b",
+    "complete"
+  ],
+  "ignored": [
+    [
+      2,
+      "n"
+    ],
+    [
+      5,
+      "i"
+    ],
+    [
+      7,
+      "t"
+    ],
+    [
+      7,
+      "complete"
+    ]
+  ],
+  "immediateTimeout": [
+    "ok",
+    "complete"
+  ],
+  "bounded": {
+    "capacity": 2,
+    "input": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "missed": 3,
+    "retained": [
+      4,
+      5
+    ]
+  },
+  "switchOrder": [
+    "open 1",
+    "close 1",
+    "open 2",
+    "close 2"
+  ],
+  "until": {
+    "silent": [
+      1,
+      2,
+      "complete"
+    ],
+    "emitted": [
+      "complete"
+    ],
+    "error": [
+      {
+        "error": "failed"
+      }
+    ]
+  },
+  "timeline": [
+    [
+      "a"
+    ],
+    [
+      "b",
+      "a"
+    ],
+    [
+      "c",
+      "b",
+      "a"
+    ],
+    [
+      "c",
+      "b",
+      "a"
+    ],
+    [
+      "c",
+      "b",
+      "a"
+    ],
+    "complete"
+  ],
+  "claims": {
+    "batch": [
+      "+a",
+      "+b",
+      "+c",
+      "-a",
+      "-b",
+      "-c"
+    ],
+    "latest": [
+      "+a",
+      "-a",
+      "+b",
+      "-b",
+      "+c",
+      "-c"
+    ]
+  },
+  "routed": [
+    1,
+    3,
+    "complete"
+  ],
+  "watched": [
+    [
+      "a"
+    ],
+    [
+      "a"
+    ],
+    [
+      "b"
+    ],
+    [
+      "b"
+    ],
+    "complete"
+  ]
+}

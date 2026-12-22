@@ -97,9 +97,8 @@ impl Shutdown {
   /// Waits until shutdown is signalled without consuming a bounded queue slot.
   pub async fn cancelled(&self) {
     loop {
-      if self.is_shutdown() {
-        return;
-      }
+      // Register before checking the flag. notify_waiters also wakes Notified
+      // futures created before shutdown but not yet polled.
       let changed = self.shared.changed.notified();
       if self.is_shutdown() {
         return;
@@ -117,7 +116,8 @@ impl Default for Shutdown {
 
 #[cfg(test)]
 mod tests {
-  use super::{Driver, DriverStopped, Shutdown};
+  use super::{Driver, DriverError, DriverStopped, Shutdown};
+  use futures_util::FutureExt;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
   use tokio::sync::{mpsc, oneshot};
@@ -203,6 +203,29 @@ mod tests {
     (handle, driver)
   }
 
+  #[test]
+  fn stopped_and_fatal_driver_errors_preserve_their_messages() {
+    assert_eq!(DriverStopped.to_string(), "driver stopped");
+    assert_eq!(
+      DriverError("network failure".into()).to_string(),
+      "network failure"
+    );
+  }
+
+  #[tokio::test]
+  async fn shutdown_notifies_all_pending_and_future_waiters() {
+    let shutdown = Shutdown::default();
+    let clone = shutdown.clone();
+    let mut first = std::pin::pin!(shutdown.cancelled());
+    let mut second = std::pin::pin!(clone.cancelled());
+    assert!(first.as_mut().now_or_never().is_none());
+    assert!(second.as_mut().now_or_never().is_none());
+    shutdown.shutdown();
+    assert_eq!(first.now_or_never(), Some(()));
+    assert_eq!(second.now_or_never(), Some(()));
+    assert_eq!(clone.cancelled().now_or_never(), Some(()));
+  }
+
   #[tokio::test]
   async fn shutdown_is_synchronous_idempotent_and_permanent() {
     let (handle, driver) = harness(WaitState::Idle);
@@ -226,12 +249,12 @@ mod tests {
       WaitState::Idle,
       WaitState::Active,
     ] {
-      let (handle, driver) = harness(state);
+      let (handle, mut driver) = harness(state);
       if matches!(state, WaitState::Active) {
         let _active = handle.submit().expect("active request should be admitted");
-        tokio::task::yield_now().await;
       }
 
+      assert!(driver.as_mut().now_or_never().is_none());
       handle.shutdown();
       timeout(Duration::from_millis(50), driver)
         .await
@@ -261,6 +284,8 @@ mod tests {
     let (handle, driver) = harness(WaitState::Connect);
     let first = handle.submit().expect("first request should fill queue");
     let second = handle.submit().expect("second request should fill queue");
+    assert_eq!(handle.submit().unwrap_err(), DriverStopped);
+    assert_eq!(handle.releases.load(Ordering::SeqCst), 1);
 
     handle.shutdown();
     timeout(Duration::from_millis(50), driver)
@@ -270,5 +295,6 @@ mod tests {
 
     assert_eq!(first.await.unwrap(), Err(DriverStopped));
     assert_eq!(second.await.unwrap(), Err(DriverStopped));
+    assert_eq!(handle.releases.load(Ordering::SeqCst), 3);
   }
 }

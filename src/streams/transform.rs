@@ -66,3 +66,75 @@ impl<S: Duplex> Duplex for Multiplex<S> {
     self.inner.shutdown();
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::{BoxFuture, BoxStream, Duplex, Multiplex, MultiplexEvent, SendError, Sender, Source};
+  use crate::streams::{Multicast, Shutdown, StreamError};
+  use futures_util::{FutureExt, StreamExt};
+
+  #[derive(Clone)]
+  struct Loopback {
+    messages: Multicast<u8>,
+    shutdown: Shutdown,
+  }
+
+  impl Source for Loopback {
+    type Event = Result<u8, StreamError>;
+
+    fn events(&self) -> BoxStream<Self::Event> {
+      self.messages.subscribe()
+    }
+  }
+
+  impl Sender for Loopback {
+    type Outbound = u8;
+
+    fn send(&self, value: u8) -> BoxFuture<'static, Result<(), SendError>> {
+      let this = self.clone();
+      async move { this.try_send(value) }.boxed()
+    }
+
+    fn try_send(&self, value: u8) -> Result<(), SendError> {
+      if self.shutdown.is_shutdown() {
+        return Err(SendError::Stopped);
+      }
+      self.messages.send(value);
+      Ok(())
+    }
+  }
+
+  impl Duplex for Loopback {
+    fn shutdown(&self) {
+      self.shutdown.shutdown();
+    }
+  }
+
+  #[tokio::test]
+  async fn multiplex_forwards_writes_lag_and_shutdown_across_clones() {
+    let mux = Multiplex::new(Loopback {
+      messages: Multicast::new(1),
+      shutdown: Shutdown::default(),
+    });
+    let clone = mux.clone();
+    let mut fast = mux.events();
+    let mut slow = clone.events();
+    assert_eq!(mux.inner().messages.subscriber_count(), 2);
+
+    mux.try_send(1).unwrap();
+    let MultiplexEvent::Parent(first) = fast.next().await.unwrap();
+    assert_eq!(first, Ok(1));
+    clone.send(2).await.unwrap();
+    let MultiplexEvent::Parent(second) = fast.next().await.unwrap();
+    assert_eq!(second, Ok(2));
+    let MultiplexEvent::Parent(lagged) = slow.next().await.unwrap();
+    assert_eq!(lagged, Err(StreamError::Lagged { missed: 1 }));
+    let MultiplexEvent::Parent(resumed) = slow.next().await.unwrap();
+    assert_eq!(resumed, Ok(2));
+
+    clone.shutdown();
+    assert!(mux.inner().shutdown.is_shutdown());
+    assert_eq!(mux.try_send(3), Err(SendError::Stopped));
+    assert_eq!(mux.send(3).await, Err(SendError::Stopped));
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "gift": {
+    "kind": 1059,
+    "created_at": 1797877765,
+    "tags": [
+      [
+        "p",
+        "a8397a935f0dfceba6ba9618f6451ef4d80637abf4e6af2669fbc9de6a8fd2ac"
+      ],
+      [
+        "alt",
+        "A gift-wrapped event"
+      ]
+    ],
+    "content": "AjCvJJBtlb3kuIGdwvH+4WZNyMYkvJ205Qka/tJhi3Rg1JOGF373jM14EWVT/XWxC5lFvW5+wg4uUPh0qDB49r+gN1hqyY2fYnE2rfgCs9mBkZkrKmCjz5E7h6ZyPwHso4279wk2NanDkCU3g2MHn+H5kICSxQ79AN4UlqHLdDq2DIPhbcYl4SYPq0ezp78/qh2Mi7RE1vG7/5Lq+IN56HXP0a9z5LmU2CXIrFFKQEKP5sxk0hB9DaEttqsL1l5hB6BUYx41UtIkv6uazPaMfG6KK2C3zRwhgVxLW5vxfykLH1DhFhdLR4y+Wqz8PmiVDmT+piyrzMdMs7rQFZBGQONuPhKaatuJObFTecQ0/WWBEJpy8SOmfJaNcfx3SGOUoK4GlgiZLkIpk+Ci0W3SWjiMiljkWnXt62KVOHdDx/gcvJrAOujo3Kx1khaiLXUG2EDJ99sq4MCTf4lOe9fel6luC65N8cAKV/DxAxAzQpbWd4k5Xv0KWm4itXzbJHFTFSLYRibGPx43BxOSQNU+2WzXIk/OXCVnHyVGW/h6XgLJ3aTo0LAoZrtUHvQQFmcMhE4aen0tbJmS14LkfCWnqOKsQsvKmQkcZeZIDi5+QlnBDnMnD7v/wjYIrdfs+wxzEuXy9g/Fl6zBY2y1k3tqgWUp1Y47FybX08DjvoZHJghfeE41vT2H0FPnab5NHT8Xb5khn1sH4NOGaeKMxKuDiHt0PI7CkW3meTY5xKtgiN4zY1PhoakiQWkrMhHy+AjZt+MmGGxy+qSBWrWaA1d2Q1ATZbX3MBNNEYJzzEakE6AeTp5plowrC8cnM6PQAAhQrJ0pL1XV34vlqijCyf2fZPscA+rhzuHBb39FQR/4ZU/sIePVruMXmK12kbUUx1yWdFklUDUnwSWWngSd1KPcmfwXDUWB+5xagFRGAwJgX/Kg91FAngmjsaL6gDIY8fWE9G6MfjOmTwBU11ZwdjhfHrotb6Ze7L3WjT3UcmQRiJIZzW3LBgXc3yXQhWokVfqiRKLz6HT/h5HaCuuHy0aSqc9r8VYekqRrp8el6SYk1F154FZX7BP2vg4uG/J7uiCeJyV02ofAhg6dc+uQbtu3C8Hfw5nDaT5AwqSiJOYSLkE0szUj0tOJN+UIHFzWLQs7LS51ACC+g0ETHtTE8k3ckgXXTzWc+H7PUFgZN+8M0GDYKaSPomAzhX0aEnc2QiqWLZj/oOgZss48YtfXw8pije3XsbC30ysLuNfoUnaVqXLSlKxt8eqAfKpWxY4OBei8ObzQ",
+    "pubkey": "43169e9226c3d3cf090513352e18e2e97caab3b03b7cd14aafacf03e1aa8a9ca",
+    "id": "8bb6fc6d7c0d3d824cd4d3b8b01017f979d9070d38a6513681cba044dba927d5",
+    "sig": "9c6b2fb39739ad7c33df887b37bf3bacf17eb0f39467388524ce3e7525a1c5f6d982f276ec3edcd148884c87595ba5d63cacfb81d5ea14afcd08ed03c5125f4a"
+  },
+  "rumor": {
+    "kind": 1313,
+    "created_at": 1700000000,
+    "pubkey": "d793631af7aa0e709439dd47fc001acd0b0727670b6670ea528ac83cb0127f4a",
+    "tags": [
+      [
+        "t",
+        "gift"
+      ]
+    ],
+    "content": "A message from TypeScript 🦀",
+    "id": "ff59fd1789cd2bb29db8bff13eddb972fc81801063378c8116212b0f2f17e964"
+  }
+}

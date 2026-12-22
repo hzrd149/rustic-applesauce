@@ -1,0 +1,37 @@
+{
+  "profiles": {
+    "smoke": { "warmup": 0, "samples": 1 },
+    "bench": { "warmup": 5, "samples": 15 }
+  },
+  "event_count": 4096,
+  "scan_passes": 16,
+  "queries": 64,
+  "stream_count": 65536,
+  "subscribers": 8,
+  "watch_stride": 4,
+  "epoch": 1700000000,
+  "kinds": [1, 7, 6],
+  "languages": ["rust", "typescript", "rust", "wasm"],
+  "topics": ["client", "relay", "core", "extra", "content"],
+  "filter": {
+    "kinds": [1, 7],
+    "since": 1700000256,
+    "until": 1700003800,
+    "&t": ["nostr", "rust"],
+    "#t": ["rust", "client", "relay"]
+  },
+  "timeline": [{ "kinds": [1, 7], "#t": ["rust"], "limit": 50 }],
+  "input_sha256": "d038faea6d78b3abf7f76cf6cda7aef415ae878a3d495154040c1d9945a8b631",
+  "matched_ids_sha256": "b9fe10fbd246c168ac74010b712067218f7a40d67e840ee461ba31e2209d1997",
+  "timeline_ids_sha256": "26d9d6082ef58f04a03df01c6ea729f6de5795f9409703e8094aa451bcceb4c4",
+  "checksums": {
+    "matchFilter": 12892815418496,
+    "compileFilter": 12892815418496,
+    "defined": 2863267840,
+    "subject": 67125248,
+    "add": 6963208386560,
+    "event": 6964355074560,
+    "mapEventsToStore": 6963208386560,
+    "getTimeline": 325948800
+  }
+}

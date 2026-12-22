@@ -31,6 +31,7 @@ pub enum StreamError {
 pub enum CapacityError {
   /// Bounded primitives require room for at least one value.
   Zero,
+  TooLarge,
 }
 
 /// Validated non-zero capacity for bounded queues and fan-out sources.
@@ -40,6 +41,10 @@ pub struct Capacity(NonZeroUsize);
 impl Capacity {
   /// Validates a public capacity before it reaches a channel constructor.
   pub fn new(value: usize) -> Result<Self, CapacityError> {
+    // Both mpsc and broadcast accept capacities up to this limit.
+    if value > tokio::sync::Semaphore::MAX_PERMITS {
+      return Err(CapacityError::TooLarge);
+    }
     NonZeroUsize::new(value)
       .map(Self)
       .ok_or(CapacityError::Zero)
@@ -86,7 +91,10 @@ impl std::error::Error for StreamError {}
 
 impl fmt::Display for CapacityError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("capacity must be non-zero")
+    f.write_str(match self {
+      Self::Zero => "capacity must be non-zero",
+      Self::TooLarge => "capacity exceeds the channel limit",
+    })
   }
 }
 
@@ -130,15 +138,30 @@ mod tests {
   #[test]
   fn zero_capacity_is_rejected_without_panicking() {
     assert_eq!(Capacity::new(0), Err(CapacityError::Zero));
+    assert_eq!(CapacityError::Zero.to_string(), "capacity must be non-zero");
     assert_eq!(Capacity::new(1).map(Capacity::get), Ok(1));
   }
 
   #[test]
+  fn excessive_capacities_are_rejected_before_channel_creation() {
+    let max = tokio::sync::Semaphore::MAX_PERMITS;
+    assert_eq!(Capacity::new(max).map(Capacity::get), Ok(max));
+    assert_eq!(Capacity::new(max + 1), Err(CapacityError::TooLarge));
+    assert_eq!(
+      CapacityError::TooLarge.to_string(),
+      "capacity exceeds the channel limit"
+    );
+  }
+
+  #[test]
   fn producer_saturation_is_distinct_from_delivery_loss() {
-    assert_eq!(AdmissionError::Saturated, AdmissionError::Saturated);
-    assert_ne!(
+    assert_eq!(
       AdmissionError::Saturated.to_string(),
-      StreamError::Lagged { missed: 1 }.to_string()
+      "bounded producer path is saturated"
+    );
+    assert_eq!(
+      StreamError::Lagged { missed: 2 }.to_string(),
+      "subscriber lagged and missed 2 values"
     );
   }
 

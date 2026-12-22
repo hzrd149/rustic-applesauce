@@ -1,0 +1,96 @@
+name: Applesauce
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: applesauce-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: 2
+  RUST_TEST_THREADS: 4
+
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.14.0'
+          package-manager-cache: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - run: cargo fmt --all -- --check
+      - run: rustfmt --edition 2024 --check tests/parity/types/contracts.rs tools/parity/kehto/host.rs
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - &nspam
+        name: Verify the Nspam model and all 58 reference bundles
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --silent --show-error --retry 3 --max-time 120 \
+            https://huggingface.co/barrydeen/nspam/resolve/29f76c80010554f64ef385608b20aad50ea0498e/v2.4/model.txt \
+            --output model.txt
+          echo "0c6e63604b78a668b8bd282d5bc5ad07e54331dd27a6c3f5c06113b8b2c84960  model.txt" | sha256sum --check
+          curl --fail --location --silent --show-error --retry 3 --max-time 120 \
+            https://raw.githubusercontent.com/hzrd149/applesauce/40060f5bc374c90fc6cba60fed01029f4f24b78a/packages/extra/src/nspam/__tests__/fixtures/nspam-v2.4.json \
+            --output nspam-v2.4.json
+          echo "dc529de81d57c24551f8776a31268115ec2d0f1f010564b9884b02912cb8f800  nspam-v2.4.json" | sha256sum --check
+          echo "NSPAM_MODEL_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "NSPAM_VECTORS=$RUNNER_TEMP/nspam-v2.4.json" >> "$GITHUB_ENV"
+      - name: Run unit and integration tests
+        shell: bash
+        run: cargo test --locked --workspace --all-features --lib --bins --tests | tee "$RUNNER_TEMP/rust-tests.log"
+      - run: cargo test --locked --workspace --all-features --doc
+      - run: npm ci --ignore-scripts --prefix tools/parity
+      - name: Check typed usage and rejected calls
+        run: npm run types --prefix tools/parity
+      - name: Verify the API and test inventory
+        run: |
+          node tools/parity/inventory/check.mjs --test-log "$RUNNER_TEMP/rust-tests.log" \
+            --deny-unmapped --deny-unmapped-types --deny-untested --deny-untested-types \
+            --deny-unlinked-sites --types
+      - name: Compare TypeScript traces, benchmark checksums and test the parity tools
+        run: npm run test:coverage --prefix tools/parity
+
+      - name: Test the Rust Kehto host with the JavaScript SDK in Chromium
+        working-directory: tools/parity
+        run: |
+          ./node_modules/.bin/playwright install --with-deps --only-shell chromium
+          npm run test:kehto
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools-preview --no-self-update
+      - run: cargo install cargo-llvm-cov --locked --version '=0.9.1'
+      - *nspam
+      - name: Require 100% first-party line, function and region coverage
+        shell: bash
+        run: |
+          export CARGO_LLVM_COV_TARGET_DIR="$RUNNER_TEMP/llvm-cov"
+          cargo llvm-cov --locked --workspace --all-features --all-targets \
+            --fail-uncovered-lines 0 --fail-uncovered-functions 0 --fail-uncovered-regions 0
+          # cargo-llvm-cov runs the benchmark but omits benches/ from its totals.
+          target="$CARGO_LLVM_COV_TARGET_DIR"
+          bench=$(find "$target/debug" -name 'applesauce-*' -type f ! -name '*.*' -print -quit)
+          test -n "$bench"
+          "$(rustc --print target-libdir)/../bin/llvm-cov" export -summary-only \
+            -instr-profile="$target/rustic-applesauce.profdata" "$bench" benches/applesauce.rs \
+            | jq -e '.data[0].totals | [.lines, .functions, .regions] | all(.count > 0 and .count == .covered)'

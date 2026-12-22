@@ -55,27 +55,25 @@
 //! # }
 //! ```
 
+pub mod client;
 pub mod group;
 pub mod identity;
 pub mod pool;
 pub mod protocol;
+pub mod support;
+pub use client::Relay as RelayClient;
+pub use support::*;
 
 pub use group::{
-  DynamicRelayGroup, GroupConfig, GroupConfigError, GroupOperationError, GroupRelayError,
-  GroupRequestCondition, GroupRequestOptions, RelayGroup, RelayTagged, WebSocketRelayGroup,
-  all_conditions, all_current_relays_settled, any_condition, complete_after_first_eose,
+  CompleteAfterIdleOptions, DynamicRelayGroup, FilterInput as GroupFilterInput, GroupCompletion,
+  GroupConfig, GroupConfigError, GroupOperationError, GroupRelayError, GroupRelayInput,
+  GroupReqMessage, GroupRequestCondition, GroupRequestOptions, GroupSubscriptionOptions, GroupSync,
+  GroupSyncMessage, LiveRelayGroup, LiveRequestOptions, MapInput, PoolRelayInput, PublishResponse,
+  RelayCountOutcomes, RelayFailure, RelayGroup, RelayGroupError, RelayOutcome, RelayTagged,
+  WebSocketRelayGroup, all_conditions, all_current_relays_settled, any_condition,
+  complete_after_first_eose, complete_after_first_relay, complete_after_idle, complete_on_all,
+  complete_on_all_eose, complete_on_any, is_group_req_progress,
 };
 pub use identity::{RelayIdentity, RelayIdentityError};
-pub use pool::{
-  PoolConfig, PoolConfigError, PoolDriver, PoolDriverError, PoolRemoval, PoolTermination,
-  PooledRelay, PooledRelayError, RelayFactory, RelayPool, RelayPoolError, WebSocketPool,
-  WebSocketRelayFactory, WebSocketRelayFactoryError,
-};
-
-pub use protocol::{
-  ClientMessage, CloseReqOnDrop, Nip01Codec, Nip01DecodeError, Nip01EncodeError, ParentSignal,
-  PublishAck, PublishError, PublishIndeterminateCause, RawRelaySocket, Relay, RelayCapabilities,
-  RelayCapability, RelayConfig, RelayDiagnostic, RelayDiagnosticSource, RelayEvent, RelayMessage,
-  RelayMessageSource, RelayOperationError, ReqAdmissionError, ReqEvent, ReqMode, RequestEvent,
-  SubscriptionEvent, TypedRelaySocket, decode_client_message, decode_relay_message,
-};
+pub use pool::*;
+pub use protocol::*;

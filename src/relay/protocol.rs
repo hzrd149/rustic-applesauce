@@ -16,12 +16,71 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod auth;
+mod client;
+mod completion;
+mod count;
+mod information;
+mod liveness;
+mod log;
+mod observable;
+mod policy;
+mod request;
+mod router;
+mod state;
+pub use auth::*;
+pub use client::*;
+pub use completion::*;
+pub use count::*;
+pub use information::*;
+pub use liveness::*;
+pub use observable::*;
+pub use policy::*;
+pub use request::*;
+pub use router::*;
+use state::RelayRuntime;
+pub use state::*;
+
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_subscription_id() -> String {
+  format!(
+    "rust-streams:{}",
+    NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
+  )
+}
+
+pub fn build_wire_filter(filter: &Filter) -> Filter {
+  let mut wire = filter.clone();
+  for (key, values) in &filter.tags {
+    if let (Some(name), Some(first)) = (key.strip_prefix('&'), values.first()) {
+      // Preserve an existing OR predicate, especially when limit would let
+      // weaker matches crowd genuine results out of a legacy relay's prefix.
+      let or_values = wire.tags.entry(format!("#{name}")).or_default();
+      if or_values.is_empty() {
+        or_values.push(first.clone());
+      }
+    }
+  }
+  wire
+}
 
 /// Introspection exposed by a transport parent event to protocol operations.
 pub trait ParentSignal {
+  fn connection_failure(&self) -> Option<crate::transport::connection::ConnectionError> {
+    None
+  }
+
   fn disconnected(&self) -> bool {
     false
+  }
+
+  fn opened(&self) -> bool {
+    false
+  }
+
+  fn reconnectable(&self) -> bool {
+    self.disconnected() && !self.cancelled()
   }
 
   fn operation_finished(&self, _operation: &str) -> bool {
@@ -45,10 +104,25 @@ pub trait ParentSignal {
 }
 
 impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
+  fn connection_failure(&self) -> Option<crate::transport::connection::ConnectionError> {
+    let Self::Inner(parent) = self;
+    parent.connection_failure()
+  }
+
   fn disconnected(&self) -> bool {
     match self {
       Self::Inner(parent) => parent.disconnected(),
     }
+  }
+
+  fn opened(&self) -> bool {
+    let Self::Inner(parent) = self;
+    parent.opened()
+  }
+
+  fn reconnectable(&self) -> bool {
+    let Self::Inner(parent) = self;
+    parent.reconnectable()
   }
 
   fn operation_finished(&self, operation: &str) -> bool {
@@ -81,9 +155,46 @@ pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
   type ParentEvent: Clone + Send + ParentSignal + 'static;
 
   fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent>;
+
+  // Register before writing the request, even if the public Source view is
+  // first-poll lazy. A fast peer can answer during the write acknowledgement.
+  fn open_events(&self) -> BoxStream<Self::Event> {
+    self.events()
+  }
+
+  fn observe_frames(&self) -> Option<BoxStream<Self::Event>> {
+    None
+  }
+
+  fn relay_url(&self) -> &str {
+    ""
+  }
+
+  fn reconnect(&self) {}
+
+  fn advertised_capabilities(&self) -> RelayCapabilities {
+    RelayCapabilities::WIRE
+  }
 }
 
 impl ParentSignal for ManagedSocketEvent {
+  fn connection_failure(&self) -> Option<crate::transport::connection::ConnectionError> {
+    match self {
+      Self::Connection(ConnectionEvent::Disconnected { cause, .. }) => Some(cause.as_ref().clone()),
+      _ => None,
+    }
+  }
+
+  fn opened(&self) -> bool {
+    matches!(self, Self::Connection(ConnectionEvent::Opened))
+  }
+
+  fn reconnectable(&self) -> bool {
+    use crate::transport::connection::ConnectionError;
+    matches!(self, Self::Connection(ConnectionEvent::Disconnected { cause, .. })
+      if !matches!(cause.as_ref(), ConnectionError::RemoteClose {code:1000, ..}))
+  }
+
   fn disconnected(&self) -> bool {
     matches!(self, Self::Connection(ConnectionEvent::Disconnected { .. }))
   }
@@ -110,6 +221,22 @@ impl ParentSignal for ManagedSocketEvent {
 impl RawRelaySocket for ManagedSocket {
   type ParentEvent = ManagedSocketEvent;
 
+  fn relay_url(&self) -> &str {
+    self.url()
+  }
+
+  fn reconnect(&self) {
+    ManagedSocket::reconnect(self)
+  }
+
+  fn observe_frames(&self) -> Option<BoxStream<Self::Event>> {
+    Some(Box::pin(self.observe().map(managed_event)))
+  }
+
+  fn open_events(&self) -> BoxStream<Self::Event> {
+    Box::pin(self.subscribe().map(managed_event))
+  }
+
   fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent> {
     match event {
       ManagedSocketEvent::Connection(ConnectionEvent::Frame { frame }) => {
@@ -120,31 +247,91 @@ impl RawRelaySocket for ManagedSocket {
   }
 }
 
-#[derive(Clone, Debug)]
+fn managed_event(event: Result<ConnectionEvent, StreamError>) -> ManagedSocketEvent {
+  match event {
+    Ok(value) => ManagedSocketEvent::Connection(value),
+    Err(error) => ManagedSocketEvent::Delivery(error),
+  }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 /// Typed NIP-01 message sent from a client to a relay.
 pub enum ClientMessage {
-  Req { id: String, filters: Vec<Filter> },
-  Close { id: String },
+  Req {
+    id: String,
+    filters: Vec<Filter>,
+  },
+  Close {
+    id: String,
+  },
   Event(Event),
+  Auth(Event),
+  Count {
+    id: String,
+    filters: Vec<Filter>,
+  },
+  NegOpen {
+    id: String,
+    filter: Filter,
+    message: String,
+  },
+  NegMsg {
+    id: String,
+    message: String,
+  },
+  NegClose {
+    id: String,
+  },
+  Custom(Vec<Value>),
 }
 
 impl ClientMessage {
   /// Serializes this message as a compact NIP-01 JSON array.
   pub fn to_json(&self) -> Result<String, Nip01EncodeError> {
+    match self {
+      Self::Req { id, .. }
+      | Self::Count { id, .. }
+      | Self::Close { id }
+      | Self::NegOpen { id, .. }
+      | Self::NegMsg { id, .. }
+      | Self::NegClose { id } => validate_id(id)?,
+      _ => {}
+    }
     let value = match self {
-      Self::Req { id, filters } => {
+      Self::Req { id, filters } | Self::Count { id, filters } => {
         validate_req_filters(filters)?;
-        let mut values = vec![json!("REQ"), json!(id)];
-        for filter in filters {
-          values.push(serde_json::to_value(filter).map_err(Nip01EncodeError::from)?);
-        }
+        let verb = if matches!(self, Self::Req { .. }) {
+          "REQ"
+        } else {
+          "COUNT"
+        };
+        let mut values = vec![json!(verb), json!(id)];
+        values.extend(filters.iter().map(|filter| json!(filter)));
         Value::Array(values)
       }
       Self::Close { id } => json!(["CLOSE", id]),
       Self::Event(event) => json!(["EVENT", event]),
+      Self::Auth(event) => json!(["AUTH", event]),
+      Self::NegOpen {
+        id,
+        filter,
+        message,
+      } => json!(["NEG-OPEN", id, filter, message]),
+      Self::NegMsg { id, message } => json!(["NEG-MSG", id, message]),
+      Self::NegClose { id } => json!(["NEG-CLOSE", id]),
+      Self::Custom(values) => Value::Array(values.clone()),
     };
-    serde_json::to_string(&value).map_err(Nip01EncodeError::from)
+    Ok(value.to_string())
   }
+}
+
+fn validate_id(id: &str) -> Result<(), Nip01EncodeError> {
+  if id.is_empty() || id.chars().count() > 64 {
+    return Err(Nip01EncodeError(
+      "subscription id must contain between 1 and 64 characters".into(),
+    ));
+  }
+  Ok(())
 }
 
 fn validate_req_filters(filters: &[Filter]) -> Result<(), Nip01EncodeError> {
@@ -172,52 +359,63 @@ pub fn decode_client_message(raw: &str) -> Result<ClientMessage, Nip01DecodeErro
     .first()
     .and_then(Value::as_str)
     .ok_or_else(|| failure(raw, "client message has no string label"))?;
-  let id_at = |index: usize| {
-    let id = values
+  let string_at = |index: usize| {
+    values
       .get(index)
       .and_then(Value::as_str)
-      .ok_or_else(|| failure(raw, format!("{label} field {index} is not a string")))?;
-    if id.is_empty() || id.chars().count() > 64 {
-      return Err(failure(
-        raw,
-        "subscription id must contain between 1 and 64 characters",
-      ));
-    }
-    Ok(id.to_owned())
+      .map(str::to_owned)
+      .ok_or_else(|| failure(raw, format!("{label} field {index} is not a string")))
   };
-
-  match label {
-    "REQ" => {
-      let id = id_at(1)?;
-      if values.len() < 3 {
-        return Err(failure(raw, "REQ requires at least one filter"));
-      }
+  let id = || {
+    let id = string_at(1)?;
+    validate_id(&id).map_err(|error| failure(raw, error.0))?;
+    Ok::<_, Nip01DecodeError>(id)
+  };
+  let invalid = |error: serde_json::Error| failure(raw, error.to_string());
+  let filter = |value: &Value| serde_json::from_value::<Filter>(value.clone()).map_err(invalid);
+  match (label, values.len()) {
+    ("REQ" | "COUNT", 3..) => {
+      let id = id()?;
       let filters = values[2..]
         .iter()
-        .cloned()
-        .map(|value| serde_json::from_value(value).map_err(|error| failure(raw, error.to_string())))
+        .map(filter)
         .collect::<Result<Vec<_>, _>>()?;
-      Ok(ClientMessage::Req { id, filters })
+      Ok(if label == "REQ" {
+        ClientMessage::Req { id, filters }
+      } else {
+        ClientMessage::Count { id, filters }
+      })
     }
-    "CLOSE" => {
-      if values.len() != 2 {
-        return Err(failure(raw, "CLOSE requires exactly one subscription id"));
-      }
-      Ok(ClientMessage::Close { id: id_at(1)? })
+    ("CLOSE", 2) => Ok(ClientMessage::Close { id: id()? }),
+    ("EVENT" | "AUTH", 2) => {
+      let event = serde_json::from_value(values[1].clone()).map_err(invalid)?;
+      Ok(if label == "EVENT" {
+        ClientMessage::Event(event)
+      } else {
+        ClientMessage::Auth(event)
+      })
     }
-    "EVENT" => {
-      if values.len() != 2 {
-        return Err(failure(raw, "EVENT requires exactly one event object"));
-      }
-      let event = serde_json::from_value(values[1].clone())
-        .map_err(|error| failure(raw, error.to_string()))?;
-      Ok(ClientMessage::Event(event))
+    ("NEG-OPEN", 4) => Ok(ClientMessage::NegOpen {
+      id: id()?,
+      filter: filter(&values[2])?,
+      message: string_at(3)?,
+    }),
+    ("NEG-MSG", 3) => Ok(ClientMessage::NegMsg {
+      id: id()?,
+      message: string_at(2)?,
+    }),
+    ("NEG-CLOSE", 2) => Ok(ClientMessage::NegClose { id: id()? }),
+    ("REQ" | "COUNT" | "CLOSE" | "EVENT" | "AUTH" | "NEG-OPEN" | "NEG-MSG" | "NEG-CLOSE", _) => {
+      Err(failure(
+        raw,
+        format!("{label} has an invalid number of fields"),
+      ))
     }
-    other => Err(failure(raw, format!("unsupported client message {other}"))),
+    _ => Err(failure(raw, format!("unsupported client message {label}"))),
   }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 /// Typed NIP-01 message sent from a relay to a client.
 pub enum RelayMessage {
   Event {
@@ -237,6 +435,20 @@ pub enum RelayMessage {
     message: String,
   },
   Notice(String),
+  Auth(String),
+  Count {
+    id: String,
+    response: Value,
+  },
+  NegMsg {
+    id: String,
+    message: String,
+  },
+  NegErr {
+    id: String,
+    message: String,
+  },
+  Custom(Vec<Value>),
 }
 
 impl RelayMessage {
@@ -252,6 +464,11 @@ impl RelayMessage {
       Self::Eose { id } => json!(["EOSE", id]),
       Self::Closed { id, message } => json!(["CLOSED", id, message]),
       Self::Notice(message) => json!(["NOTICE", message]),
+      Self::Auth(challenge) => json!(["AUTH", challenge]),
+      Self::Count { id, response } => json!(["COUNT", id, response]),
+      Self::NegMsg { id, message } => json!(["NEG-MSG", id, message]),
+      Self::NegErr { id, message } => json!(["NEG-ERR", id, message]),
+      Self::Custom(values) => Value::Array(values.clone()),
     };
     serde_json::to_string(&value).map_err(Nip01EncodeError::from)
   }
@@ -294,6 +511,10 @@ impl std::error::Error for Nip01DecodeError {}
 
 /// Parses one relay-to-client NIP-01 JSON message.
 pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError> {
+  decode_incoming(raw, false)
+}
+
+fn decode_incoming(raw: &str, extensions: bool) -> Result<RelayMessage, Nip01DecodeError> {
   fn failure(raw: &str, error: impl Into<String>) -> Nip01DecodeError {
     Nip01DecodeError {
       raw: raw.to_owned(),
@@ -318,12 +539,7 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
   };
   let subscription_id_at = |index: usize| {
     let id = string_at(index)?;
-    if id.is_empty() || id.chars().count() > 64 {
-      return Err(failure(
-        raw,
-        "subscription id must contain between 1 and 64 characters",
-      ));
-    }
+    validate_id(&id).map_err(|error| failure(raw, error.0))?;
     Ok(id)
   };
 
@@ -336,11 +552,8 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
         ));
       }
       let id = subscription_id_at(1)?;
-      let event = values
-        .get(2)
-        .cloned()
-        .ok_or_else(|| failure(raw, "EVENT has no event object"))?;
-      let event = serde_json::from_value(event).map_err(|error| failure(raw, error.to_string()))?;
+      let event = serde_json::from_value(values[2].clone())
+        .map_err(|error| failure(raw, error.to_string()))?;
       Ok(RelayMessage::Event { id, event })
     }
     "OK" if values.len() == 4 => Ok(RelayMessage::Ok {
@@ -354,20 +567,50 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
     "EOSE" if values.len() == 2 => Ok(RelayMessage::Eose {
       id: subscription_id_at(1)?,
     }),
+    // The high-level client accepts the same omitted CLOSED reason as
+    // Applesauce. The public NIP-01 decoder remains strict about shape.
+    "CLOSED" if extensions && (values.len() == 2 || values.len() == 3 && values[2].is_null()) => {
+      Ok(RelayMessage::Closed {
+        id: subscription_id_at(1)?,
+        message: String::new(),
+      })
+    }
     "CLOSED" if values.len() == 3 => Ok(RelayMessage::Closed {
       id: subscription_id_at(1)?,
       message: string_at(2)?,
     }),
     "NOTICE" if values.len() == 2 => Ok(RelayMessage::Notice(string_at(1)?)),
-    "OK" | "EOSE" | "CLOSED" | "NOTICE" => Err(failure(
+    "AUTH" if values.len() == 2 => Ok(RelayMessage::Auth(string_at(1)?)),
+    // Preserve malformed COUNT bodies so only the operation identified by
+    // this frame fails validation. A bad payload must not become a timeout.
+    "COUNT" if extensions && values.len() == 2 => Ok(RelayMessage::Count {
+      id: subscription_id_at(1)?,
+      response: Value::Null,
+    }),
+    "COUNT" if values.len() == 3 => Ok(RelayMessage::Count {
+      id: subscription_id_at(1)?,
+      response: values[2].clone(),
+    }),
+    "NEG-MSG" if values.len() == 3 => Ok(RelayMessage::NegMsg {
+      id: subscription_id_at(1)?,
+      message: string_at(2)?,
+    }),
+    "NEG-ERR" if values.len() == 3 => Ok(RelayMessage::NegErr {
+      id: subscription_id_at(1)?,
+      message: string_at(2)?,
+    }),
+    "OK" | "EOSE" | "CLOSED" | "NOTICE" | "AUTH" | "COUNT" | "NEG-MSG" | "NEG-ERR" => Err(failure(
       raw,
       format!("{label} has an invalid number of fields"),
     )),
+    // Multiplexed clients may speak additional verbs. Keep unknown arrays
+    // intact, without treating malformed standard verbs as extensions.
+    _ if extensions => Ok(RelayMessage::Custom(values.clone())),
     other => Err(failure(raw, format!("unsupported relay message {other}"))),
   }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 /// A decoded relay message or a retained parent-layer value.
 pub enum RelayEvent<P> {
   Message(RelayMessage),
@@ -376,7 +619,7 @@ pub enum RelayEvent<P> {
 }
 
 /// Values emitted by one live subscription activation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubscriptionEvent {
   /// An event correlated to this activation's subscription identifier.
   Event(Event),
@@ -387,7 +630,7 @@ pub enum SubscriptionEvent {
 }
 
 /// Values emitted by one finite request activation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestEvent {
   /// An event correlated to this activation's subscription identifier.
   Event(Event),
@@ -395,6 +638,16 @@ pub enum RequestEvent {
   Eose,
   /// The relay closed the request with its reason.
   Closed { message: String },
+}
+
+impl From<SubscriptionEvent> for RequestEvent {
+  fn from(message: SubscriptionEvent) -> Self {
+    match message {
+      SubscriptionEvent::Event(event) => Self::Event(event),
+      SubscriptionEvent::Eose => Self::Eose,
+      SubscriptionEvent::Closed { message } => Self::Closed { message },
+    }
+  }
 }
 
 /// The relay's acknowledgement for one immutable event identifier.
@@ -407,7 +660,7 @@ pub struct PublishAck {
 }
 
 /// Concrete failure terminating one publish attempt.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishError<P> {
   /// The outbound EVENT could not be admitted by the socket.
   Admission(SendError),
@@ -426,7 +679,7 @@ pub enum PublishError<P> {
 }
 
 /// Concrete reason an admitted publish has an indeterminate outcome.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishIndeterminateCause<P> {
   /// The transport reported disconnection after admission.
   Transport(P),
@@ -458,7 +711,7 @@ impl<P: fmt::Debug> fmt::Display for PublishError<P> {
 impl<P: fmt::Debug> std::error::Error for PublishError<P> {}
 
 /// Concrete failure terminating one relay operation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelayOperationError<P> {
   /// The typed request was rejected before transport admission.
   InvalidInput(Nip01EncodeError),
@@ -488,19 +741,16 @@ pub enum RelayDiagnostic {
 /// Cloneable source of decoded, non-diagnostic relay messages.
 #[derive(Clone)]
 pub struct RelayMessageSource<S> {
-  socket: S,
+  relay: Relay<S>,
 }
 
 impl<S: TypedRelaySocket> Source for RelayMessageSource<S> {
   type Event = RelayMessage;
 
   fn events(&self) -> BoxStream<Self::Event> {
-    Box::pin(self.socket.relay_events().filter_map(|event| async move {
+    Box::pin(self.relay.observed_events().filter_map(|event| async move {
       match event {
-        RelayEvent::Message(message @ RelayMessage::Notice(_)) => {
-          let _ = message;
-          None
-        }
+        RelayEvent::Message(RelayMessage::Notice(_)) => None,
         RelayEvent::Message(message) => Some(message),
         RelayEvent::Parent(_) | RelayEvent::DecodeError(_) => None,
       }
@@ -511,14 +761,14 @@ impl<S: TypedRelaySocket> Source for RelayMessageSource<S> {
 /// Cloneable source of relay-wide notices and decode failures.
 #[derive(Clone)]
 pub struct RelayDiagnosticSource<S> {
-  socket: S,
+  relay: Relay<S>,
 }
 
 impl<S: TypedRelaySocket> Source for RelayDiagnosticSource<S> {
   type Event = RelayDiagnostic;
 
   fn events(&self) -> BoxStream<Self::Event> {
-    Box::pin(self.socket.relay_events().filter_map(|event| async move {
+    Box::pin(self.relay.observed_events().filter_map(|event| async move {
       match event {
         RelayEvent::Message(RelayMessage::Notice(message)) => {
           Some(RelayDiagnostic::Notice { message })
@@ -549,7 +799,7 @@ impl<P: fmt::Debug> fmt::Display for RelayOperationError<P> {
 impl<P: fmt::Debug> std::error::Error for RelayOperationError<P> {}
 
 /// Failure to admit a typed NIP-01 `REQ`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReqAdmissionError {
   /// The request was invalid and no transport send was attempted.
   InvalidInput(Nip01EncodeError),
@@ -612,6 +862,19 @@ pub struct RelayCapabilities {
 }
 
 impl RelayCapabilities {
+  fn check_req(self, filters: &[Filter]) -> Result<(), RelayCapability> {
+    if filters.len() > 1 && !self.multiple_filters {
+      return Err(RelayCapability::MultipleFilters);
+    }
+    if !self.eose {
+      return Err(RelayCapability::Eose);
+    }
+    if !self.closed_reason {
+      return Err(RelayCapability::ClosedReason);
+    }
+    Ok(())
+  }
+
   /// Capabilities provided by a normal NIP-01 wire connection.
   pub const WIRE: Self = Self {
     eose: true,
@@ -621,11 +884,28 @@ impl RelayCapabilities {
   };
 }
 
-/// A socket which already sends and receives typed NIP-01 messages.
 /// A socket that already exchanges typed NIP-01 messages.
 pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   /// Backend-specific values retained beside decoded relay replies.
   type ParentEvent: Clone + Send + ParentSignal + 'static;
+
+  /// A passive view must never acquire connection demand.
+  fn observe_relay(&self) -> Option<BoxStream<RelayEvent<Self::ParentEvent>>> {
+    None
+  }
+
+  // Broadcast adapters without a passive view can share one extra cursor
+  // for peer state while an operation is alive. Independent reply queues
+  // cannot safely provide that additional cursor.
+  fn observe_while_active(&self) -> Option<BoxStream<RelayEvent<Self::ParentEvent>>> {
+    None
+  }
+
+  fn relay_url(&self) -> &str {
+    ""
+  }
+
+  fn reconnect(&self) {}
 
   /// Opens a new view over typed replies and parent values.
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>>;
@@ -640,6 +920,26 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   fn close_req(&self, id: String) -> Result<(), SendError>;
   /// Publishes an event to the backend.
   fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>>;
+  /// Sends one extension frame. Legacy sockets can still handle standard NIP-01.
+  fn send_message(&self, message: ClientMessage) -> BoxFuture<'static, Result<(), SendError>> {
+    let socket = self.clone();
+    Box::pin(async move {
+      match message {
+        ClientMessage::Event(event) => socket.send_event(event).await,
+        ClientMessage::Req { id, filters } => socket
+          .send_req(id, filters, ReqMode::Subscribe)
+          .await
+          .map_err(|error| SendError::Failed(error.to_string())),
+        message => socket.try_send_message(message),
+      }
+    })
+  }
+  fn try_send_message(&self, message: ClientMessage) -> Result<(), SendError> {
+    match message {
+      ClientMessage::Close { id } => self.close_req(id),
+      _ => Err(SendError::Failed("unsupported relay message".into())),
+    }
+  }
   /// Describes which NIP-01 terminal signals this backend can prove.
   fn capabilities(&self) -> RelayCapabilities;
   /// Permanently stops this backend.
@@ -649,29 +949,24 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
 impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   type ParentEvent = S::ParentEvent;
 
+  fn relay_url(&self) -> &str {
+    self.inner.relay_url()
+  }
+
+  fn reconnect(&self) {
+    self.inner.reconnect()
+  }
+
+  fn observe_relay(&self) -> Option<BoxStream<RelayEvent<Self::ParentEvent>>> {
+    self.inner.observe_frames().map(decode_frames::<S>)
+  }
+
+  fn observe_while_active(&self) -> Option<BoxStream<RelayEvent<Self::ParentEvent>>> {
+    Some(self.relay_events())
+  }
+
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-    Box::pin(
-      self
-        .inner
-        .events()
-        .map(|event| match S::split_event(event) {
-          Ok(SocketFrame::Text(raw)) => match decode_relay_message(&raw) {
-            Ok(message) => RelayEvent::Message(message),
-            Err(error) => RelayEvent::DecodeError(error),
-          },
-          Ok(SocketFrame::Binary(bytes)) => match String::from_utf8(bytes) {
-            Ok(raw) => match decode_relay_message(&raw) {
-              Ok(message) => RelayEvent::Message(message),
-              Err(error) => RelayEvent::DecodeError(error),
-            },
-            Err(error) => RelayEvent::DecodeError(Nip01DecodeError {
-              raw: String::from_utf8_lossy(error.as_bytes()).into_owned(),
-              error: "binary relay frame is not UTF-8".into(),
-            }),
-          },
-          Err(parent) => RelayEvent::Parent(parent),
-        }),
-    )
+    decode_frames::<S>(self.inner.open_events())
   }
 
   fn send_req(
@@ -682,7 +977,6 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
     let socket = self.inner.clone();
     Box::pin(async move {
-      validate_req_filters(&filters).map_err(ReqAdmissionError::InvalidInput)?;
       let raw = ClientMessage::Req { id, filters }
         .to_json()
         .map_err(ReqAdmissionError::InvalidInput)?;
@@ -694,23 +988,55 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   }
 
   fn close_req(&self, id: String) -> Result<(), SendError> {
-    let raw = ClientMessage::Close { id }
-      .to_json()
-      .map_err(|error| SendError::Failed(error.to_string()))?;
-    self.inner.try_send(SocketFrame::Text(raw))
+    self.try_send_message(ClientMessage::Close { id })
   }
 
   fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
-    encode_and_send(&self.inner, ClientMessage::Event(event))
+    self.send_message(ClientMessage::Event(event))
+  }
+
+  fn send_message(&self, message: ClientMessage) -> BoxFuture<'static, Result<(), SendError>> {
+    encode_and_send(&self.inner, message)
+  }
+
+  fn try_send_message(&self, message: ClientMessage) -> Result<(), SendError> {
+    let raw = message
+      .to_json()
+      .map_err(|error| SendError::Failed(error.0))?;
+    self.inner.try_send(SocketFrame::Text(raw))
   }
 
   fn capabilities(&self) -> RelayCapabilities {
-    RelayCapabilities::WIRE
+    self.inner.advertised_capabilities()
   }
 
   fn shutdown(&self) {
     self.inner.shutdown();
   }
+}
+
+fn decode_frames<S: RawRelaySocket>(
+  events: BoxStream<S::Event>,
+) -> BoxStream<RelayEvent<S::ParentEvent>> {
+  Box::pin(events.map(|event| {
+    let raw = match S::split_event(event) {
+      Ok(SocketFrame::Text(raw)) => raw,
+      Ok(SocketFrame::Binary(bytes)) => match String::from_utf8(bytes) {
+        Ok(raw) => raw,
+        Err(error) => {
+          return RelayEvent::DecodeError(Nip01DecodeError {
+            raw: String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            error: "binary relay frame is not UTF-8".into(),
+          });
+        }
+      },
+      Err(parent) => return RelayEvent::Parent(parent),
+    };
+    match decode_incoming(&raw, true) {
+      Ok(message) => RelayEvent::Message(message),
+      Err(error) => RelayEvent::DecodeError(error),
+    }
+  }))
 }
 
 fn encode_and_send<S: Duplex<Outbound = SocketFrame>>(
@@ -726,15 +1052,37 @@ fn encode_and_send<S: Duplex<Outbound = SocketFrame>>(
   })
 }
 
+fn wrap_events<P: Send + 'static>(
+  events: BoxStream<RelayEvent<P>>,
+) -> BoxStream<RelayEvent<MultiplexParent<P>>> {
+  Box::pin(events.map(|event| match event {
+    RelayEvent::Message(message) => RelayEvent::Message(message),
+    RelayEvent::Parent(parent) => RelayEvent::Parent(MultiplexParent::Inner(parent)),
+    RelayEvent::DecodeError(error) => RelayEvent::DecodeError(error),
+  }))
+}
+
 impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
   type ParentEvent = MultiplexParent<S::ParentEvent>;
 
+  fn relay_url(&self) -> &str {
+    self.inner().relay_url()
+  }
+
+  fn reconnect(&self) {
+    self.inner().reconnect()
+  }
+
+  fn observe_relay(&self) -> Option<BoxStream<RelayEvent<Self::ParentEvent>>> {
+    self.inner().observe_relay().map(wrap_events)
+  }
+
+  fn observe_while_active(&self) -> Option<BoxStream<RelayEvent<Self::ParentEvent>>> {
+    self.inner().observe_while_active().map(wrap_events)
+  }
+
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-    Box::pin(self.inner().relay_events().map(|event| match event {
-      RelayEvent::Message(message) => RelayEvent::Message(message),
-      RelayEvent::Parent(parent) => RelayEvent::Parent(MultiplexParent::Inner(parent)),
-      RelayEvent::DecodeError(error) => RelayEvent::DecodeError(error),
-    }))
+    wrap_events(self.inner().relay_events())
   }
 
   fn send_req(
@@ -754,6 +1102,14 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
     self.inner().send_event(event)
   }
 
+  fn send_message(&self, message: ClientMessage) -> BoxFuture<'static, Result<(), SendError>> {
+    self.inner().send_message(message)
+  }
+
+  fn try_send_message(&self, message: ClientMessage) -> Result<(), SendError> {
+    self.inner().try_send_message(message)
+  }
+
   fn capabilities(&self) -> RelayCapabilities {
     self.inner().capabilities()
   }
@@ -763,7 +1119,7 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
   }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 /// Values produced by [`Relay::req`] and [`Relay::request`].
 pub enum ReqEvent<P> {
   /// The request was invalid and no activation resources were allocated.
@@ -782,7 +1138,7 @@ pub enum ReqEvent<P> {
   Completed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 /// Values produced by [`Relay::publish`].
 pub enum PublishEvent<P> {
   Parent(P),
@@ -800,6 +1156,8 @@ pub enum PublishEvent<P> {
 pub struct Relay<S> {
   socket: S,
   config: RelayConfig,
+  runtime: Arc<RelayRuntime>,
+  pub(super) group_entry: super::pool::GroupEntry<S>,
 }
 
 /// Default deadlines applied by the relay convenience operations.
@@ -836,13 +1194,14 @@ impl RelayConfig {
   }
 }
 
-impl<S> Relay<S> {
+impl<S: TypedRelaySocket> Relay<S> {
+  pub fn same_instance(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.runtime, &other.runtime)
+  }
+
   /// Creates a relay over the supplied typed socket stack.
   pub fn new(socket: S) -> Self {
-    Self {
-      socket,
-      config: RelayConfig::default(),
-    }
+    Self::with_options(socket, RelayOptions::default())
   }
 
   /// Creates a relay with explicit operation defaults.
@@ -855,7 +1214,9 @@ impl<S> Relay<S> {
       !config.publish_timeout.is_zero(),
       "publish timeout must be non-zero"
     );
-    Self { socket, config }
+    let mut relay = Self::new(socket);
+    relay.config = config;
+    relay
   }
 
   /// Returns the typed socket beneath this operation layer.
@@ -873,14 +1234,14 @@ impl<S: TypedRelaySocket> Relay<S> {
   /// Returns an inert, cloneable source of decoded correlated relay messages.
   pub fn messages(&self) -> RelayMessageSource<S> {
     RelayMessageSource {
-      socket: self.socket.clone(),
+      relay: self.clone(),
     }
   }
 
   /// Returns an inert, cloneable source of relay-wide diagnostics.
   pub fn diagnostics(&self) -> RelayDiagnosticSource<S> {
     RelayDiagnosticSource {
-      socket: self.socket.clone(),
+      relay: self.clone(),
     }
   }
 
@@ -893,84 +1254,10 @@ impl<S: TypedRelaySocket> Relay<S> {
     &self,
     filters: Vec<Filter>,
   ) -> OperationSpec<SubscriptionEvent, RelayOperationError<S::ParentEvent>, CloseReqOnDrop<S>> {
-    let socket = self.socket.clone();
-    OperationSpec::new(move || {
-      validate_req_filters(&filters).map_err(RelayOperationError::InvalidInput)?;
-      let capabilities = socket.capabilities();
-      if filters.len() > 1 && !capabilities.multiple_filters {
-        return Err(RelayOperationError::CapabilityMissing(
-          RelayCapability::MultipleFilters,
-        ));
-      }
-      if !capabilities.eose {
-        return Err(RelayOperationError::CapabilityMissing(
-          RelayCapability::Eose,
-        ));
-      }
-      if !capabilities.closed_reason {
-        return Err(RelayOperationError::CapabilityMissing(
-          RelayCapability::ClosedReason,
-        ));
-      }
-
-      let id = format!(
-        "rust-streams:{}",
-        NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
-      );
-      // Subscribe before admission so an immediate relay response cannot race
-      // past this activation's view.
-      let mut events = socket.relay_events();
-      let close = CloseReqOnDrop::new(socket.clone(), id.clone());
-      let cleanup = close.state.clone();
-      let operation_socket = socket.clone();
-      let operation_filters = filters.clone();
-      let operation_id = id.clone();
-      let values = stream! {
-        operation_socket
-          .send_req(operation_id.clone(), operation_filters, ReqMode::Subscribe)
-          .await
-          .map_err(|error| match error {
-            ReqAdmissionError::InvalidInput(error) => RelayOperationError::InvalidInput(error),
-            ReqAdmissionError::Transport(error) => RelayOperationError::Admission(error),
-          })?;
-        cleanup.lock().unwrap().armed = true;
-
-        while let Some(incoming) = events.next().await {
-          match incoming {
-            RelayEvent::Parent(parent) if parent.stream_error().is_some() => {
-              let missed = match parent.stream_error() {
-                Some(StreamError::Lagged { missed }) => missed,
-                None => unreachable!("guard established a stream error"),
-              };
-              yield Err(RelayOperationError::Lagged { missed });
-              return;
-            }
-            RelayEvent::Parent(parent) if parent.terminal() || parent.operation_finished(&operation_id) => {
-              cleanup.lock().unwrap().armed = false;
-              yield Err(RelayOperationError::Transport(parent));
-              return;
-            }
-            RelayEvent::Message(RelayMessage::Event { id, event }) if id == operation_id => {
-              yield Ok(SubscriptionEvent::Event(event));
-            }
-            RelayEvent::Message(RelayMessage::Eose { id }) if id == operation_id => {
-              yield Ok(SubscriptionEvent::Eose);
-            }
-            RelayEvent::Message(RelayMessage::Closed { id, message }) if id == operation_id => {
-              cleanup.lock().unwrap().armed = false;
-              yield Ok(SubscriptionEvent::Closed { message });
-              return;
-            }
-            RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
-          }
-        }
-        yield Err(RelayOperationError::ReplyViewExhausted);
-      };
-      Ok((close, Box::pin(values)))
-    })
+    self.checked_req(filters, ReqMode::Subscribe)
   }
 
-  /// Opens a live subscription stream.
+  /// Legacy raw subscription view retaining transport events.
   pub fn req(&self, filters: Vec<Filter>) -> BoxStream<ReqEvent<S::ParentEvent>> {
     self.req_with_mode(filters, ReqMode::Subscribe)
   }
@@ -990,47 +1277,37 @@ impl<S: TypedRelaySocket> Relay<S> {
     timeout: Duration,
   ) -> OperationSpec<RequestEvent, RelayOperationError<S::ParentEvent>, ()> {
     assert!(!timeout.is_zero(), "request timeout must be non-zero");
-    self
-      .request_attempt(filters)
-      .timeout(timeout, RelayOperationError::Timeout { duration: timeout })
+    let source = self
+      .checked_req(filters, ReqMode::Request)
+      .timeout(timeout, RelayOperationError::Timeout { duration: timeout });
+    OperationSpec::new(move || {
+      let events = source.activate().map(|item| item.map(RequestEvent::from));
+      Ok(((), Box::pin(events)))
+    })
   }
 
-  fn request_attempt(
+  fn checked_req(
     &self,
     filters: Vec<Filter>,
-  ) -> OperationSpec<RequestEvent, RelayOperationError<S::ParentEvent>, CloseReqOnDrop<S>> {
+    mode: ReqMode,
+  ) -> OperationSpec<SubscriptionEvent, RelayOperationError<S::ParentEvent>, CloseReqOnDrop<S>> {
+    let relay = self.clone();
     let socket = self.socket.clone();
     OperationSpec::new(move || {
       validate_req_filters(&filters).map_err(RelayOperationError::InvalidInput)?;
-      let capabilities = socket.capabilities();
-      if filters.len() > 1 && !capabilities.multiple_filters {
-        return Err(RelayOperationError::CapabilityMissing(
-          RelayCapability::MultipleFilters,
-        ));
-      }
-      if !capabilities.eose {
-        return Err(RelayOperationError::CapabilityMissing(
-          RelayCapability::Eose,
-        ));
-      }
-      if !capabilities.closed_reason {
-        return Err(RelayOperationError::CapabilityMissing(
-          RelayCapability::ClosedReason,
-        ));
-      }
-      let id = format!(
-        "rust-streams:{}",
-        NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
-      );
-      let mut events = socket.relay_events();
+      socket
+        .capabilities()
+        .check_req(&filters)
+        .map_err(RelayOperationError::CapabilityMissing)?;
+      let id = next_subscription_id();
+      // Subscribe before admission so an immediate response is already routed.
+      let mut events = relay.observed_events();
       let close = CloseReqOnDrop::new(socket.clone(), id.clone());
       let cleanup = close.state.clone();
-      let operation_socket = socket.clone();
-      let operation_filters = filters.clone();
-      let operation_id = id.clone();
+      let socket = socket.clone();
+      let filters = filters.clone();
       let values = stream! {
-        operation_socket
-          .send_req(operation_id.clone(), operation_filters, ReqMode::Request)
+        socket.send_req(id.clone(), filters, mode)
           .await
           .map_err(|error| match error {
             ReqAdmissionError::InvalidInput(error) => RelayOperationError::InvalidInput(error),
@@ -1039,39 +1316,38 @@ impl<S: TypedRelaySocket> Relay<S> {
         cleanup.lock().unwrap().armed = true;
         while let Some(incoming) = events.next().await {
           match incoming {
-            RelayEvent::Parent(parent) if parent.stream_error().is_some() => {
-              let missed = match parent.stream_error() {
-                Some(StreamError::Lagged { missed }) => missed,
-                None => unreachable!("guard established a stream error"),
-              };
-              yield Err(RelayOperationError::Lagged { missed });
-              return;
+            RelayEvent::Parent(parent) => {
+              if let Some(StreamError::Lagged { missed }) = parent.stream_error() {
+                yield Err(RelayOperationError::Lagged { missed });
+                return;
+              }
+              if parent.terminal() || parent.operation_finished(&id) {
+                cleanup.lock().unwrap().armed = false;
+                yield Err(RelayOperationError::Transport(parent));
+                return;
+              }
             }
-            RelayEvent::Parent(parent)
-              if parent.terminal() || parent.operation_finished(&operation_id) =>
-            {
+            RelayEvent::Message(RelayMessage::Event { id: incoming, event }) if incoming == id => {
+              yield Ok(SubscriptionEvent::Event(event));
+            }
+            RelayEvent::Message(RelayMessage::Eose { id: incoming }) if incoming == id => {
+              if mode == ReqMode::Request {
+                attempt_close(&socket, &id, &cleanup);
+                drop(events);
+                yield Ok(SubscriptionEvent::Eose);
+                return;
+              }
+              yield Ok(SubscriptionEvent::Eose);
+            }
+            RelayEvent::Message(RelayMessage::Closed { id: incoming, message }) if incoming == id => {
               cleanup.lock().unwrap().armed = false;
-              yield Err(RelayOperationError::Transport(parent));
+              yield Ok(SubscriptionEvent::Closed { message });
               return;
             }
-            RelayEvent::Message(RelayMessage::Event { id, event }) if id == operation_id => {
-              yield Ok(RequestEvent::Event(event));
-            }
-            RelayEvent::Message(RelayMessage::Eose { id }) if id == operation_id => {
-              attempt_close(&operation_socket, &operation_id, &cleanup);
-              drop(events);
-              yield Ok(RequestEvent::Eose);
-              return;
-            }
-            RelayEvent::Message(RelayMessage::Closed { id, message }) if id == operation_id => {
-              cleanup.lock().unwrap().armed = false;
-              yield Ok(RequestEvent::Closed { message });
-              return;
-            }
-            RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
+            RelayEvent::DecodeError(_) | RelayEvent::Message(_) => {}
           }
         }
-        attempt_close(&operation_socket, &operation_id, &cleanup);
+        attempt_close(&socket, &id, &cleanup);
         yield Err(RelayOperationError::ReplyViewExhausted);
       };
       Ok((close, Box::pin(values)))
@@ -1083,6 +1359,7 @@ impl<S: TypedRelaySocket> Relay<S> {
     filters: Vec<Filter>,
     mode: ReqMode,
   ) -> BoxStream<ReqEvent<S::ParentEvent>> {
+    let relay = self.clone();
     let socket = self.socket.clone();
     let capabilities = socket.capabilities();
     Box::pin(stream! {
@@ -1090,10 +1367,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         yield ReqEvent::InvalidInput(error);
         return;
       }
-      let id = format!(
-        "rust-streams:{}",
-        NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
-      );
+      let id = next_subscription_id();
       if filters.len() > 1 && !capabilities.multiple_filters {
         yield ReqEvent::CapabilityMissing(RelayCapability::MultipleFilters);
         return;
@@ -1106,7 +1380,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         yield ReqEvent::CapabilityMissing(RelayCapability::ClosedReason);
       }
 
-      let mut events = socket.relay_events();
+      let mut events = relay.observed_events();
       match socket.send_req(id.clone(), filters.clone(), mode).await {
         Ok(()) => {
           close.state.lock().unwrap().armed = true;
@@ -1201,6 +1475,7 @@ impl<S: TypedRelaySocket> Relay<S> {
     &self,
     event: Event,
   ) -> OperationSpec<PublishAck, PublishError<S::ParentEvent>, ()> {
+    let relay = self.clone();
     let socket = self.socket.clone();
     OperationSpec::new(move || {
       if !socket.capabilities().publish_ack {
@@ -1209,7 +1484,7 @@ impl<S: TypedRelaySocket> Relay<S> {
       let event = event.clone();
       let event_id = event.id.clone();
       // Open the view before admission so an immediate OK cannot race past it.
-      let mut events = socket.relay_events();
+      let mut events = relay.observed_events();
       let operation_socket = socket.clone();
       let values = stream! {
         operation_socket
@@ -1219,28 +1494,21 @@ impl<S: TypedRelaySocket> Relay<S> {
 
         while let Some(incoming) = events.next().await {
           match incoming {
-            RelayEvent::Parent(parent) if parent.stream_error().is_some() => {
-              let missed = match parent.stream_error() {
-                Some(StreamError::Lagged { missed }) => missed,
-                None => unreachable!("guard established a stream error"),
+            RelayEvent::Parent(parent) => {
+              let error = if let Some(StreamError::Lagged { missed }) = parent.stream_error() {
+                PublishError::Lagged { missed }
+              } else if parent.cancelled() {
+                PublishError::Cancelled(parent)
+              } else if parent.disconnected() {
+                PublishError::Indeterminate {
+                  cause: PublishIndeterminateCause::Transport(parent),
+                }
+              } else if parent.terminal() || parent.operation_finished(&event_id) {
+                PublishError::Transport(parent)
+              } else {
+                continue;
               };
-              yield Err(PublishError::Lagged { missed });
-              return;
-            }
-            RelayEvent::Parent(parent) if parent.cancelled() => {
-              yield Err(PublishError::Cancelled(parent));
-              return;
-            }
-            RelayEvent::Parent(parent) if parent.disconnected() => {
-              yield Err(PublishError::Indeterminate {
-                cause: PublishIndeterminateCause::Transport(parent),
-              });
-              return;
-            }
-            RelayEvent::Parent(parent)
-              if parent.terminal() || parent.operation_finished(&event_id) =>
-            {
-              yield Err(PublishError::Transport(parent));
+              yield Err(error);
               return;
             }
             RelayEvent::Message(RelayMessage::Ok {
@@ -1251,7 +1519,7 @@ impl<S: TypedRelaySocket> Relay<S> {
               yield Ok(PublishAck { accepted, message });
               return;
             }
-            RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
+            RelayEvent::DecodeError(_) | RelayEvent::Message(_) => {}
           }
         }
         yield Err(PublishError::Indeterminate {
@@ -1265,6 +1533,7 @@ impl<S: TypedRelaySocket> Relay<S> {
   /// Opens the legacy publication event stream.
   #[cfg(test)]
   fn legacy_publish(&self, event: Event) -> BoxStream<PublishEvent<S::ParentEvent>> {
+    let relay = self.clone();
     let socket = self.socket.clone();
     let capabilities = socket.capabilities();
     let event_id = event.id.clone();
@@ -1272,7 +1541,7 @@ impl<S: TypedRelaySocket> Relay<S> {
       if !capabilities.publish_ack {
         yield PublishEvent::CapabilityMissing(RelayCapability::PublishAck);
       }
-      let mut events = socket.relay_events();
+      let mut events = relay.observed_events();
       match socket.send_event(event.clone()).await {
         Ok(()) => yield PublishEvent::Sent { event_id: event_id.clone() },
         Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
@@ -1308,6 +1577,7 @@ impl<S: TypedRelaySocket> Relay<S> {
 
   /// Permanently stops the underlying backend.
   pub fn shutdown(&self) {
+    self.runtime.close();
     self.socket.shutdown();
   }
 }
@@ -1362,7 +1632,12 @@ impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
 }
 
 #[cfg(test)]
+mod parity;
+
+#[cfg(test)]
 mod tests {
+  mod contracts;
+
   use super::*;
   use futures_util::{FutureExt, Stream, StreamExt};
   use std::collections::VecDeque;
@@ -1371,7 +1646,7 @@ mod tests {
   use std::sync::{Arc, Mutex};
   use tokio::sync::mpsc;
 
-  #[derive(Clone, Debug)]
+  #[derive(Clone, Debug, PartialEq, Eq)]
   enum TreeEvent {
     Opened,
     Disconnected,
@@ -1382,6 +1657,10 @@ mod tests {
   impl ParentSignal for TreeEvent {
     fn disconnected(&self) -> bool {
       matches!(self, Self::Disconnected)
+    }
+
+    fn opened(&self) -> bool {
+      matches!(self, Self::Opened)
     }
 
     fn operation_finished(&self, operation: &str) -> bool {
@@ -1403,6 +1682,8 @@ mod tests {
     sends: Arc<Mutex<Vec<String>>>,
     close_ids: Arc<Mutex<Vec<String>>>,
     fail_req: Arc<AtomicBool>,
+    invalid_req: bool,
+    capabilities: RelayCapabilities,
     fail_publish: Arc<AtomicBool>,
     published: Arc<Mutex<Vec<String>>>,
     close_failure: Arc<AtomicU64>,
@@ -1431,8 +1712,14 @@ mod tests {
     ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
       let sends = self.sends.clone();
       let fail_req = self.fail_req.clone();
+      let invalid_req = self.invalid_req;
       Box::pin(async move {
         validate_req_filters(&filters).map_err(ReqAdmissionError::InvalidInput)?;
+        if invalid_req {
+          return Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(
+            "unsupported filter".into(),
+          )));
+        }
         if fail_req.load(Ordering::Relaxed) {
           return Err(ReqAdmissionError::Transport(SendError::Stopped));
         }
@@ -1461,7 +1748,7 @@ mod tests {
       })
     }
     fn capabilities(&self) -> RelayCapabilities {
-      RelayCapabilities::WIRE
+      self.capabilities
     }
     fn shutdown(&self) {
       self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
@@ -1489,6 +1776,8 @@ mod tests {
         sends: Arc::new(Mutex::new(Vec::new())),
         close_ids: Arc::new(Mutex::new(Vec::new())),
         fail_req: Arc::new(AtomicBool::new(false)),
+        invalid_req: false,
+        capabilities: RelayCapabilities::WIRE,
         fail_publish: Arc::new(AtomicBool::new(false)),
         published: Arc::new(Mutex::new(Vec::new())),
         close_failure: Arc::new(AtomicU64::new(0)),
@@ -1509,6 +1798,16 @@ mod tests {
       content: String::new(),
       sig: "signature".into(),
     }
+  }
+
+  async fn admitted_id(
+    request: &mut BoxStream<ReqEvent<TreeEvent>>,
+    socket: &FiniteSocket,
+  ) -> String {
+    let open = request.next().await;
+    let id = socket.sends.lock().unwrap().last().unwrap().clone();
+    assert_eq!(open, Some(ReqEvent::Opened { id: id.clone() }));
+    id
   }
 
   async fn activate_until_pending<T: Unpin, E: Unpin, L: Unpin>(
@@ -1540,10 +1839,7 @@ mod tests {
       .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
       .await
       .unwrap();
-    assert!(matches!(
-      subscription.next().await,
-      Some(Ok(SubscriptionEvent::Eose))
-    ));
+    assert_eq!(subscription.next().await, Some(Ok(SubscriptionEvent::Eose)));
     events
       .send(RelayEvent::Message(RelayMessage::Closed {
         id: id.clone(),
@@ -1634,7 +1930,7 @@ mod tests {
       request.next().await,
       Some(Ok(RequestEvent::Event(Event { id, .. }))) if id == "match"
     ));
-    assert!(matches!(request.next().await, Some(Ok(RequestEvent::Eose))));
+    assert_eq!(request.next().await, Some(Ok(RequestEvent::Eose)));
     assert!(request.next().await.is_none());
     assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
   }
@@ -1659,10 +1955,10 @@ mod tests {
       }))
       .await
       .unwrap();
-    assert!(matches!(
+    assert_eq!(
       request.next().await,
-      Some(Ok(RequestEvent::Event(_)))
-    ));
+      Some(Ok(RequestEvent::Event(event("late"))))
+    );
     assert!(request.next().now_or_never().is_none());
     tokio::time::advance(Duration::from_secs(3)).await;
     assert!(matches!(
@@ -1681,7 +1977,10 @@ mod tests {
       RelayConfig::default().with_request_timeout(Duration::from_secs(5)),
     );
     let spec = relay.request(vec![Filter::default()]).retry(1, |error| {
-      matches!(error, RelayOperationError::Timeout { .. })
+      *error
+        == RelayOperationError::Timeout {
+          duration: Duration::from_secs(5),
+        }
     });
     let mut request = spec.activate();
     activate_until_pending(&mut request).await;
@@ -1722,7 +2021,7 @@ mod tests {
       request.next().await,
       Some(Ok(RequestEvent::Event(Event { id, .. }))) if id == "second"
     ));
-    assert!(matches!(request.next().await, Some(Ok(RequestEvent::Eose))));
+    assert_eq!(request.next().await, Some(Ok(RequestEvent::Eose)));
     assert!(request.next().await.is_none());
     assert_eq!(socket.close_ids.lock().unwrap().len(), 2);
   }
@@ -1789,10 +2088,10 @@ mod tests {
     let mut admission = Relay::new(admission_socket)
       .publish(event("admission"))
       .activate();
-    assert!(matches!(
+    assert_eq!(
       admission.next().await,
       Some(Err(PublishError::Admission(SendError::Stopped)))
-    ));
+    );
 
     let (timeout_socket, _events) = finite_socket();
     let mut timeout = Relay::new(timeout_socket)
@@ -1814,10 +2113,10 @@ mod tests {
       .send(RelayEvent::Parent(TreeEvent::Cancelled))
       .await
       .unwrap();
-    assert!(matches!(
+    assert_eq!(
       cancelled.next().await,
       Some(Err(PublishError::Cancelled(TreeEvent::Cancelled)))
-    ));
+    );
 
     let (finished_socket, finished_events) = finite_socket();
     let mut finished = Relay::new(finished_socket)
@@ -1840,12 +2139,12 @@ mod tests {
       .send(RelayEvent::Parent(TreeEvent::Disconnected))
       .await
       .unwrap();
-    assert!(matches!(
+    assert_eq!(
       lost.next().await,
       Some(Err(PublishError::Indeterminate {
         cause: PublishIndeterminateCause::Transport(TreeEvent::Disconnected)
       }))
-    ));
+    );
   }
 
   #[tokio::test]
@@ -1859,10 +2158,12 @@ mod tests {
       .send(RelayEvent::Parent(TreeEvent::Disconnected))
       .await
       .unwrap();
-    assert!(matches!(
+    assert_eq!(
       single.next().await,
-      Some(Err(PublishError::Indeterminate { .. }))
-    ));
+      Some(Err(PublishError::Indeterminate {
+        cause: PublishIndeterminateCause::Transport(TreeEvent::Disconnected)
+      }))
+    );
     assert!(single.next().await.is_none());
     assert_eq!(single_socket.published.lock().unwrap().len(), 1);
 
@@ -1870,7 +2171,10 @@ mod tests {
     let retry_spec = Relay::new(retry_socket.clone())
       .publish_attempt(event("explicit"))
       .retry(1, |error| {
-        matches!(error, PublishError::Indeterminate { .. })
+        *error
+          == PublishError::Indeterminate {
+            cause: PublishIndeterminateCause::Transport(TreeEvent::Disconnected),
+          }
       });
     let mut retried = retry_spec.activate();
     activate_until_pending(&mut retried).await;
@@ -1889,10 +2193,13 @@ mod tests {
       }))
       .await
       .unwrap();
-    assert!(matches!(
+    assert_eq!(
       retried.next().await,
-      Some(Ok(PublishAck { accepted: true, .. }))
-    ));
+      Some(Ok(PublishAck {
+        accepted: true,
+        message: "stored, perhaps twice".into()
+      }))
+    );
     assert!(retried.next().await.is_none());
   }
 
@@ -1900,10 +2207,7 @@ mod tests {
   async fn retry_rebuilds_disposed_session_tree_without_generation_ids() {
     let (first, first_events) = finite_socket();
     let mut request = Relay::new(first.clone()).legacy_request(vec![Filter::default()]);
-    assert!(matches!(
-      request.next().await,
-      Some(ReqEvent::Opened { .. })
-    ));
+    admitted_id(&mut request, &first).await;
     first_events
       .send(RelayEvent::Parent(TreeEvent::Opened))
       .await
@@ -1916,24 +2220,21 @@ mod tests {
       .send(RelayEvent::Parent(TreeEvent::Disconnected))
       .await
       .unwrap();
-    assert!(matches!(
+    assert_eq!(
       request.next().await,
       Some(ReqEvent::Parent(TreeEvent::Opened))
-    ));
-    assert!(matches!(request.next().await, Some(ReqEvent::Notice(_))));
-    assert!(matches!(
+    );
+    assert_eq!(request.next().await, Some(ReqEvent::Notice("frame".into())));
+    assert_eq!(
       request.next().await,
       Some(ReqEvent::Parent(TreeEvent::Disconnected))
-    ));
-    assert!(matches!(request.next().await, Some(ReqEvent::Completed)));
+    );
+    assert_eq!(request.next().await, Some(ReqEvent::Completed));
     assert_eq!(first.sends.lock().unwrap().len(), 1);
 
     let (replacement, replacement_events) = finite_socket();
     let mut retried = Relay::new(replacement.clone()).legacy_request(vec![Filter::default()]);
-    assert!(matches!(
-      retried.next().await,
-      Some(ReqEvent::Opened { .. })
-    ));
+    admitted_id(&mut retried, &replacement).await;
     let sent_id = replacement.sends.lock().unwrap()[0].clone();
     replacement_events
       .send(RelayEvent::Message(RelayMessage::Eose {
@@ -1941,8 +2242,8 @@ mod tests {
       }))
       .await
       .unwrap();
-    assert!(matches!(retried.next().await, Some(ReqEvent::Eose)));
-    assert!(matches!(retried.next().await, Some(ReqEvent::Completed)));
+    assert_eq!(retried.next().await, Some(ReqEvent::Eose));
+    assert_eq!(retried.next().await, Some(ReqEvent::Completed));
     assert_eq!(replacement.sends.lock().unwrap().len(), 1);
     assert!(first.close_ids.lock().unwrap().is_empty());
     assert_eq!(replacement.close_ids.lock().unwrap().as_slice(), &[sent_id]);
@@ -1952,18 +2253,15 @@ mod tests {
   async fn finite_request_eose_sends_close_before_completion() {
     let (socket, events) = finite_socket();
     let mut request = Relay::new(socket.clone()).legacy_request(vec![Filter::default()]);
-    let id = match request.next().await {
-      Some(ReqEvent::Opened { id }) => id,
-      other => panic!("expected request admission, got {other:?}"),
-    };
+    let id = admitted_id(&mut request, &socket).await;
     events
       .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
       .await
       .unwrap();
 
-    assert!(matches!(request.next().await, Some(ReqEvent::Eose)));
+    assert_eq!(request.next().await, Some(ReqEvent::Eose));
     assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
-    assert!(matches!(request.next().await, Some(ReqEvent::Completed)));
+    assert_eq!(request.next().await, Some(ReqEvent::Completed));
     assert!(request.next().await.is_none());
     assert_eq!(socket.close_ids.lock().unwrap().len(), 1);
   }
@@ -1972,10 +2270,7 @@ mod tests {
   async fn admitted_request_drop_sends_one_close() {
     let (socket, _events) = finite_socket();
     let mut request = Relay::new(socket.clone()).req(vec![Filter::default()]);
-    let id = match request.next().await {
-      Some(ReqEvent::Opened { id }) => id,
-      other => panic!("expected request admission, got {other:?}"),
-    };
+    let id = admitted_id(&mut request, &socket).await;
     drop(request);
     assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
   }
@@ -1985,7 +2280,10 @@ mod tests {
     let (socket, _events) = finite_socket();
     socket.fail_req.store(true, Ordering::Relaxed);
     let mut request = Relay::new(socket.clone()).legacy_request(vec![Filter::default()]);
-    assert!(matches!(request.next().await, Some(ReqEvent::Error(_))));
+    assert_eq!(
+      request.next().await,
+      Some(ReqEvent::Error(SendError::Stopped.to_string()))
+    );
     drop(request);
     assert!(socket.close_ids.lock().unwrap().is_empty());
   }
@@ -1994,15 +2292,12 @@ mod tests {
   async fn live_request_eose_remains_open_until_drop() {
     let (socket, events) = finite_socket();
     let mut request = Relay::new(socket.clone()).req(vec![Filter::default()]);
-    let id = match request.next().await {
-      Some(ReqEvent::Opened { id }) => id,
-      other => panic!("expected request admission, got {other:?}"),
-    };
+    let id = admitted_id(&mut request, &socket).await;
     events
       .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
       .await
       .unwrap();
-    assert!(matches!(request.next().await, Some(ReqEvent::Eose)));
+    assert_eq!(request.next().await, Some(ReqEvent::Eose));
     assert!(socket.close_ids.lock().unwrap().is_empty());
     drop(request);
     assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
@@ -2015,16 +2310,15 @@ mod tests {
     let _request_events = event_senders.pop().unwrap();
     let relay = Relay::new(socket.clone());
     let mut request = relay.legacy_request(vec![Filter::default()]);
-    let request_id = match request.next().await {
-      Some(ReqEvent::Opened { id }) => id,
-      other => panic!("expected request admission, got {other:?}"),
-    };
+    let request_id = admitted_id(&mut request, &socket).await;
     let event = event("unrelated");
     let mut publication = relay.legacy_publish(event);
-    assert!(matches!(
+    assert_eq!(
       publication.next().await,
-      Some(PublishEvent::Sent { .. })
-    ));
+      Some(PublishEvent::Sent {
+        event_id: "unrelated".to_owned()
+      })
+    );
 
     socket.close_failure.store(1, Ordering::Relaxed);
     drop(request);
@@ -2039,32 +2333,29 @@ mod tests {
       }))
       .await
       .unwrap();
-    assert!(matches!(
+    assert_eq!(
       publication.next().await,
-      Some(PublishEvent::Ok { accepted: true, .. })
-    ));
-    assert!(matches!(
-      publication.next().await,
-      Some(PublishEvent::Completed)
-    ));
+      Some(PublishEvent::Ok {
+        accepted: true,
+        message: "saved".into()
+      })
+    );
+    assert_eq!(publication.next().await, Some(PublishEvent::Completed));
   }
 
   #[tokio::test]
   async fn saturated_eose_cleanup_completes_without_socket_shutdown() {
     let (socket, events) = finite_socket();
     let mut request = Relay::new(socket.clone()).legacy_request(vec![Filter::default()]);
-    let id = match request.next().await {
-      Some(ReqEvent::Opened { id }) => id,
-      other => panic!("expected request admission, got {other:?}"),
-    };
+    let id = admitted_id(&mut request, &socket).await;
     socket.close_failure.store(1, Ordering::Relaxed);
     events
       .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
       .await
       .unwrap();
-    assert!(matches!(request.next().await, Some(ReqEvent::Eose)));
+    assert_eq!(request.next().await, Some(ReqEvent::Eose));
     assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
-    assert!(matches!(request.next().await, Some(ReqEvent::Completed)));
+    assert_eq!(request.next().await, Some(ReqEvent::Completed));
     assert!(request.next().await.is_none());
     assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
   }
@@ -2073,10 +2364,7 @@ mod tests {
   async fn stopped_driver_cleanup_is_local_and_non_panicking() {
     let (socket, _events) = finite_socket_with_streams(2);
     let mut request = Relay::new(socket.clone()).legacy_request(vec![Filter::default()]);
-    let id = match request.next().await {
-      Some(ReqEvent::Opened { id }) => id,
-      other => panic!("expected request admission, got {other:?}"),
-    };
+    let id = admitted_id(&mut request, &socket).await;
     socket.close_failure.store(2, Ordering::Relaxed);
     drop(request);
     assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
@@ -2084,10 +2372,7 @@ mod tests {
 
     socket.close_failure.store(0, Ordering::Relaxed);
     let mut unrelated = Relay::new(socket.clone()).legacy_request(vec![Filter::default()]);
-    assert!(matches!(
-      unrelated.next().await,
-      Some(ReqEvent::Opened { .. })
-    ));
+    admitted_id(&mut unrelated, &socket).await;
     assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
   }
 
@@ -2095,30 +2380,36 @@ mod tests {
   async fn terminal_publication_cannot_consume_replacement_acknowledgement() {
     let (first, first_events) = finite_socket();
     let mut publication = Relay::new(first).legacy_publish(event("shared-id"));
-    assert!(matches!(
+    assert_eq!(
       publication.next().await,
-      Some(PublishEvent::Sent { .. })
-    ));
+      Some(PublishEvent::Sent {
+        event_id: "shared-id".into()
+      })
+    );
     first_events
       .send(RelayEvent::Parent(TreeEvent::Disconnected))
       .await
       .unwrap();
-    assert!(matches!(
+    assert_eq!(
       publication.next().await,
       Some(PublishEvent::Parent(TreeEvent::Disconnected))
-    ));
-    assert!(matches!(
+    );
+    assert_eq!(
       publication.next().await,
-      Some(PublishEvent::Error(_))
-    ));
+      Some(PublishEvent::Error(
+        "connection lost before publish acknowledgement".into()
+      ))
+    );
     assert!(publication.next().await.is_none());
 
     let (replacement, replacement_events) = finite_socket();
     let mut retried = Relay::new(replacement).legacy_publish(event("shared-id"));
-    assert!(matches!(
+    assert_eq!(
       retried.next().await,
-      Some(PublishEvent::Sent { .. })
-    ));
+      Some(PublishEvent::Sent {
+        event_id: "shared-id".into()
+      })
+    );
     replacement_events
       .send(RelayEvent::Message(RelayMessage::Ok {
         event_id: "shared-id".into(),
@@ -2127,14 +2418,14 @@ mod tests {
       }))
       .await
       .unwrap();
-    assert!(matches!(
+    assert_eq!(
       retried.next().await,
-      Some(PublishEvent::Ok { accepted: true, .. })
-    ));
-    assert!(matches!(
-      retried.next().await,
-      Some(PublishEvent::Completed)
-    ));
+      Some(PublishEvent::Ok {
+        accepted: true,
+        message: "saved".into()
+      })
+    );
+    assert_eq!(retried.next().await, Some(PublishEvent::Completed));
   }
 
   #[test]
@@ -2252,17 +2543,21 @@ mod tests {
     let relay = Relay::new(socket.clone());
 
     let mut subscription = relay.subscribe(Vec::new()).activate();
-    assert!(matches!(
+    assert_eq!(
       subscription.next().await,
-      Some(Err(RelayOperationError::InvalidInput(Nip01EncodeError(_))))
-    ));
+      Some(Err(RelayOperationError::InvalidInput(Nip01EncodeError(
+        "REQ requires at least one filter".into()
+      ))))
+    );
     assert!(subscription.next().await.is_none());
 
     let mut request = relay.request(Vec::new()).activate();
-    assert!(matches!(
+    assert_eq!(
       request.next().await,
-      Some(Err(RelayOperationError::InvalidInput(Nip01EncodeError(_))))
-    ));
+      Some(Err(RelayOperationError::InvalidInput(Nip01EncodeError(
+        "REQ requires at least one filter".into()
+      ))))
+    );
     assert!(request.next().await.is_none());
     assert_eq!(socket.view_calls.load(Ordering::Relaxed), 0);
     assert!(socket.sends.lock().unwrap().is_empty());
@@ -2273,10 +2568,12 @@ mod tests {
   async fn legacy_req_empty_filters_is_typed_and_inert() {
     let (socket, _events) = finite_socket();
     let mut request = Relay::new(socket.clone()).req(Vec::new());
-    assert!(matches!(
+    assert_eq!(
       request.next().await,
-      Some(ReqEvent::InvalidInput(Nip01EncodeError(_)))
-    ));
+      Some(ReqEvent::InvalidInput(Nip01EncodeError(
+        "REQ requires at least one filter".into()
+      )))
+    );
     assert!(request.next().await.is_none());
     assert_eq!(socket.view_calls.load(Ordering::Relaxed), 0);
     assert!(socket.sends.lock().unwrap().is_empty());
@@ -2289,17 +2586,21 @@ mod tests {
     let direct = socket
       .send_req("direct".into(), Vec::new(), ReqMode::Request)
       .await;
-    assert!(matches!(
+    assert_eq!(
       direct,
-      Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(_)))
-    ));
+      Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(
+        "REQ requires at least one filter".into()
+      )))
+    );
     let multiplex = Multiplex::new(socket.clone())
       .send_req("multiplex".into(), Vec::new(), ReqMode::Request)
       .await;
-    assert!(matches!(
+    assert_eq!(
       multiplex,
-      Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(_)))
-    ));
+      Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(
+        "REQ requires at least one filter".into()
+      )))
+    );
     assert!(socket.sends.lock().unwrap().is_empty());
   }
 
@@ -2310,7 +2611,10 @@ mod tests {
       filters: Vec::new(),
     })
     .to_json();
-    assert!(matches!(result, Err(Nip01EncodeError(_))));
+    assert_eq!(
+      result,
+      Err(Nip01EncodeError("REQ requires at least one filter".into()))
+    );
     assert_eq!(
       ClientMessage::Req {
         id: "valid".into(),
@@ -2334,7 +2638,7 @@ mod tests {
       .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
       .await
       .unwrap();
-    assert!(matches!(request.next().await, Some(Ok(RequestEvent::Eose))));
+    assert_eq!(request.next().await, Some(Ok(RequestEvent::Eose)));
     assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
     assert!(events.is_closed());
   }
@@ -2347,10 +2651,10 @@ mod tests {
       .activate();
     activate_until_pending(&mut subscription).await;
     drop(events);
-    assert!(matches!(
+    assert_eq!(
       subscription.next().await,
       Some(Err(RelayOperationError::ReplyViewExhausted))
-    ));
+    );
     assert!(subscription.next().await.is_none());
   }
 
@@ -2362,10 +2666,10 @@ mod tests {
       .activate();
     activate_until_pending(&mut request).await;
     drop(events);
-    assert!(matches!(
+    assert_eq!(
       request.next().await,
       Some(Err(RelayOperationError::ReplyViewExhausted))
-    ));
+    );
     assert_eq!(socket.close_ids.lock().unwrap().len(), 1);
     assert!(request.next().await.is_none());
   }
@@ -2378,12 +2682,12 @@ mod tests {
       .activate();
     activate_until_pending(&mut publish).await;
     drop(events);
-    assert!(matches!(
+    assert_eq!(
       publish.next().await,
       Some(Err(PublishError::Indeterminate {
         cause: PublishIndeterminateCause::ReplyViewExhausted
       }))
-    ));
+    );
     assert!(publish.next().await.is_none());
   }
 

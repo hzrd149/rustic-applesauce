@@ -1,0 +1,87 @@
+{
+  "initial": {
+    "app/ttl/peer": 90,
+    "app/labels/device": "Laptop",
+    "app/read/peer": 30,
+    "app/receipts/peer/10": "seen",
+    "app/receipts/peer/11": "delivered",
+    "app/reactions/peer/rx": {
+      "id": "rx",
+      "target": "10",
+      "content": "🎉",
+      "sender": "peer"
+    },
+    "app/messages/peer/11": {
+      "id": "11",
+      "conversationId": "peer",
+      "content": "reply 11",
+      "sender": "peer",
+      "senderDevice": "device",
+      "createdAt": 40,
+      "delivery": "received"
+    },
+    "app/messages/peer/10": {
+      "id": "10",
+      "conversationId": "peer",
+      "content": "reply 10",
+      "sender": "owner",
+      "senderDevice": "device",
+      "createdAt": 40,
+      "delivery": "queued"
+    },
+    "app/messages/peer/12": {
+      "id": "12",
+      "conversationId": "peer",
+      "content": "old",
+      "sender": "peer",
+      "createdAt": 50,
+      "delivery": "received",
+      "expiresAt": 999
+    },
+    "app/groups/g": {
+      "data": {
+        "id": "g",
+        "name": "Study",
+        "description": "☕️",
+        "members": [
+          "peer",
+          "owner"
+        ],
+        "admins": [
+          "owner"
+        ],
+        "createdAt": 40999,
+        "accepted": true
+      },
+      "revision": 4,
+      "createdBy": "owner"
+    }
+  },
+  "conversations": [
+    {
+      "id": "peer",
+      "type": "direct",
+      "lastMessage": {
+        "id": "10",
+        "conversationId": "peer",
+        "content": "reply 10",
+        "sender": "owner",
+        "senderDevice": "device",
+        "createdAt": 40,
+        "delivery": "seen",
+        "reactions": {
+          "🎉": [
+            "peer"
+          ]
+        }
+      },
+      "unread": 1
+    },
+    {
+      "id": "group:g",
+      "type": "group",
+      "groupId": "g",
+      "unread": 0
+    }
+  ]
+}

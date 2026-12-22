@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-/// A Nostr event decoded from the newline-delimited JSON emitted by `nak req`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A signed Nostr event in NIP-01 wire format.
 pub struct Event {
   pub id: String,
   pub pubkey: String,
@@ -14,6 +14,74 @@ pub struct Event {
   pub tags: Vec<Vec<String>>,
   pub content: String,
   pub sig: String,
+}
+
+// NIP-01 hashes the same fields before signing, after signing, and in an
+// unsigned NIP-59 rumor. Borrow them so a store can work with all three
+// without cloning content or manufacturing a signature.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct EventPayload<'a> {
+  pub pubkey: &'a String,
+  pub created_at: u64,
+  pub kind: u64,
+  pub tags: &'a [Vec<String>],
+  pub content: &'a str,
+}
+
+pub trait SignableEvent {
+  fn signing_payload(&self) -> EventPayload<'_>;
+}
+
+pub trait StoreEvent: SignableEvent {
+  fn event_id(&self) -> &String;
+}
+
+impl SignableEvent for Event {
+  fn signing_payload(&self) -> EventPayload<'_> {
+    EventPayload {
+      pubkey: &self.pubkey,
+      created_at: self.created_at,
+      kind: self.kind,
+      tags: &self.tags,
+      content: &self.content,
+    }
+  }
+}
+
+impl StoreEvent for Event {
+  fn event_id(&self) -> &String {
+    &self.id
+  }
+}
+
+impl<T: std::ops::Deref> SignableEvent for T
+where
+  T::Target: SignableEvent,
+{
+  fn signing_payload(&self) -> EventPayload<'_> {
+    self.deref().signing_payload()
+  }
+}
+
+impl<T: std::ops::Deref> StoreEvent for T
+where
+  T::Target: StoreEvent,
+{
+  fn event_id(&self) -> &String {
+    self.deref().event_id()
+  }
+}
+
+impl EventPayload<'_> {
+  pub(crate) fn has_tag_value(&self, name: &str, value: &str) -> bool {
+    tags_have_value(self.tags, name, value)
+  }
+}
+
+pub(crate) fn tags_have_value(tags: &[Vec<String>], name: &str, value: &str) -> bool {
+  tags
+    .iter()
+    .any(|tag| matches!(tag.as_slice(), [n, v, ..] if n == name && v == value))
 }
 
 /// Identifies one replaceable event slot as `(kind, pubkey, d_tag)`.
@@ -33,7 +101,7 @@ pub fn candidate_wins(candidate: &Event, current: &Event) -> bool {
   compare_events_newest_first(candidate, current).is_lt()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 /// A NIP-01 filter with NIP-91 AND tags used to select events.
 ///
 /// Fields within one filter are combined with logical AND. Values within a
@@ -58,9 +126,25 @@ pub struct Filter {
   /// Maximum number of newest events returned for this filter.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub limit: Option<usize>,
+  /// NIP-50 text query for relays and search-capable databases.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub search: Option<String>,
+  /// Ordering requested from a search-capable backend.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub order: Option<String>,
   /// NIP-01 and NIP-91 constraints keyed by `#<tag-name>` or `&<tag-name>`.
   #[serde(flatten)]
   pub tags: HashMap<String, Vec<String>>,
+}
+
+pub fn is_never_matching_filter(filter: &Filter) -> bool {
+  filter.ids.as_ref().is_some_and(Vec::is_empty)
+    || filter.authors.as_ref().is_some_and(Vec::is_empty)
+    || filter.kinds.as_ref().is_some_and(Vec::is_empty)
+    || filter
+      .tags
+      .iter()
+      .any(|(key, values)| key.starts_with(['#', '&']) && values.is_empty())
 }
 
 impl Filter {
@@ -68,18 +152,24 @@ impl Filter {
   ///
   /// `limit` does not affect matching; it is applied by the query operation
   /// after matching events have been sorted newest-first.
-  pub fn matches(&self, event: &Event) -> bool {
+  pub fn matches<E: StoreEvent + ?Sized>(&self, stored: &E) -> bool {
+    // Only the original lists count. A nonempty #tag completely covered by
+    // its &tag constraint contributes no additional OR requirement.
+    if is_never_matching_filter(self) {
+      return false;
+    }
+    let event = stored.signing_payload();
     if self
       .ids
       .as_ref()
-      .is_some_and(|ids| !ids.contains(&event.id))
+      .is_some_and(|ids| !ids.contains(stored.event_id()))
     {
       return false;
     }
     if self
       .authors
       .as_ref()
-      .is_some_and(|authors| !authors.contains(&event.pubkey))
+      .is_some_and(|authors| !authors.contains(event.pubkey))
     {
       return false;
     }
@@ -98,11 +188,8 @@ impl Filter {
     }
 
     for (key, values) in self.tags.iter().filter(|(key, _)| key.starts_with('&')) {
-      if values.is_empty() {
-        continue;
-      }
       let name = &key[1..];
-      if !values.iter().all(|value| event.has_tag_value(name, value)) {
+      if !is_indexable_tag(name) || !values.iter().all(|value| event.has_tag_value(name, value)) {
         return false;
       }
     }
@@ -121,7 +208,9 @@ impl Filter {
       let Some(first) = values.next() else {
         continue;
       };
-      if !event.has_tag_value(name, first) && !values.any(|value| event.has_tag_value(name, value))
+      if !is_indexable_tag(name)
+        || (!event.has_tag_value(name, first)
+          && !values.any(|value| event.has_tag_value(name, value)))
       {
         return false;
       }
@@ -138,6 +227,9 @@ impl Filter {
   pub fn with_nip91_compatibility(&self) -> Self {
     let mut compatible = self.clone();
     for (key, values) in self.tags.iter().filter(|(key, _)| key.starts_with('&')) {
+      if values.is_empty() {
+        continue;
+      }
       let or_values = compatible
         .tags
         .entry(format!("#{}", &key[1..]))
@@ -152,13 +244,14 @@ impl Filter {
   }
 }
 
+pub(crate) fn is_indexable_tag(name: &str) -> bool {
+  name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic()
+}
+
 impl Event {
   /// Returns whether this event contains `value` in a tag named `name`.
   pub fn has_tag_value(&self, name: &str, value: &str) -> bool {
-    self.tags.iter().any(|tag| {
-      tag.first().is_some_and(|tag_name| tag_name == name)
-        && tag.get(1).is_some_and(|tag_value| tag_value == value)
-    })
+    self.signing_payload().has_tag_value(name, value)
   }
 
   /// Returns the slot this event replaces, or `None` for append-only events.
