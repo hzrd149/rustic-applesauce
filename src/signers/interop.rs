@@ -16,6 +16,16 @@ pub type NostrPublishMethod =
 /// Dropping the stream releases the subscription.
 #[async_trait]
 pub trait NostrPool: Send + Sync {
+  /// Wait for the reply subscription before publishing a request. Pools
+  /// that can observe the REQ write should override the synchronous default.
+  async fn subscribe(
+    &self,
+    relays: &[String],
+    filters: &[Filter],
+  ) -> Result<NostrSubscription, SignerError> {
+    self.subscription(relays, filters)
+  }
+
   fn subscription(
     &self,
     relays: &[String],
@@ -51,19 +61,40 @@ impl NostrConnectionMethodsOptions {
   }
 }
 
+// Keep the pool itself when only publishing is overridden. Wrapping its
+// synchronous method in a closure would lose the readiness signal.
+enum SubscriptionSource {
+  Pool(Arc<dyn NostrPool>),
+  Method(Arc<NostrSubscriptionMethod>),
+}
+
 struct ConnectionMethods {
-  subscribe: Arc<NostrSubscriptionMethod>,
+  subscribe: SubscriptionSource,
   publish: Arc<NostrPublishMethod>,
 }
 
 #[async_trait]
 impl NostrPool for ConnectionMethods {
+  async fn subscribe(
+    &self,
+    relays: &[String],
+    filters: &[Filter],
+  ) -> Result<NostrSubscription, SignerError> {
+    match &self.subscribe {
+      SubscriptionSource::Pool(pool) => pool.subscribe(relays, filters).await,
+      SubscriptionSource::Method(method) => method(relays, filters),
+    }
+  }
+
   fn subscription(
     &self,
     relays: &[String],
     filters: &[Filter],
   ) -> Result<NostrSubscription, SignerError> {
-    (self.subscribe)(relays, filters)
+    match &self.subscribe {
+      SubscriptionSource::Pool(pool) => pool.subscription(relays, filters),
+      SubscriptionSource::Method(method) => method(relays, filters),
+    }
   }
 
   async fn publish(&self, relays: &[String], event: Event) -> Result<(), SignerError> {
@@ -80,13 +111,10 @@ pub fn get_connection_methods(
   let mut subscribe = None;
   let mut publish = None;
   for methods in [Some(options), fallback].into_iter().flatten() {
-    subscribe = subscribe.or(methods.subscription_method);
+    subscribe = subscribe.or(methods.subscription_method.map(SubscriptionSource::Method));
     publish = publish.or(methods.publish_method);
     if let Some(pool) = methods.pool {
-      let reader = pool.clone();
-      subscribe.get_or_insert_with(|| {
-        Arc::new(move |relays, filters| reader.subscription(relays, filters))
-      });
+      subscribe.get_or_insert_with(|| SubscriptionSource::Pool(pool.clone()));
       publish.get_or_insert_with(|| {
         Arc::new(move |relays, event| {
           let writer = pool.clone();

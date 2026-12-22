@@ -349,6 +349,10 @@ async fn connection_methods_select_capabilities_independently_and_in_order() {
       .id,
     event.id
   );
+  assert_eq!(
+    proxies.subscribe(&targets, &[]).await.unwrap().next().await,
+    Some(Ok(event.clone()))
+  );
   proxies.publish(&targets, event.clone()).await.unwrap();
   let override_publish = get_connection_methods(
     NostrConnectionMethodsOptions {
@@ -363,6 +367,52 @@ async fn connection_methods_select_capabilities_independently_and_in_order() {
   .unwrap();
   assert_eq!(
     override_publish.publish(&targets, event).await,
+    Err(SignerError::Rejected)
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn connection_methods_propagate_readiness_errors_from_a_fallback_pool() {
+  use crate::relay::{PoolConfig, RelayPool, WebSocketRelayFactory};
+  use tokio::time::{Duration, timeout};
+
+  let (pool, _driver) = RelayPool::new(WebSocketRelayFactory, PoolConfig::default()).unwrap();
+  let methods = get_connection_methods(
+    NostrConnectionMethodsOptions {
+      publish_method: Some(Arc::new(|_, _| {
+        Box::pin(async { Err(SignerError::Rejected) })
+      })),
+      ..Default::default()
+    },
+    Some(NostrConnectionMethodsOptions {
+      pool: Some(Arc::new(pool)),
+      ..Default::default()
+    }),
+  )
+  .unwrap();
+  let targets = ["file:///unsupported".to_owned()];
+  let filters = [crate::Filter::default()];
+  // The legacy entry point delivers errors in the stream. A signer awaiting
+  // readiness must learn that the relay was rejected before it can publish.
+  let wait = Duration::from_secs(2);
+  let mut stream = methods.subscription(&targets, &filters).unwrap();
+  assert_eq!(
+    timeout(wait, stream.next()).await.unwrap(),
+    Some(Err(SignerError::Unavailable))
+  );
+  assert_eq!(
+    timeout(wait, methods.subscribe(&targets, &filters))
+      .await
+      .unwrap()
+      .err(),
+    Some(SignerError::Unavailable)
+  );
+  let event = PrivateKeySigner::new()
+    .sign_event(template())
+    .await
+    .unwrap();
+  assert_eq!(
+    methods.publish(&targets, event).await,
     Err(SignerError::Rejected)
   );
 }

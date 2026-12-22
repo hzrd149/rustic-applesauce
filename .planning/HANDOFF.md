@@ -1,5 +1,16 @@
 # Applesauce port handoff
 
+## NIP-46 subscription ordering
+
+[Issue #4](https://github.com/hzrd149/rustic-applesauce/issues/4) is fixed in
+`9798b32` on `fix/pool-signer-subscribe`, stacked directly on #2. The
+[debug record](./debug/resolved/pool-signer-subscribe.md) covers the relay
+race, startup deadlines, cancellation and verification. The unmodified Iced
+example from #6 passed all 51 tests against this change. Use
+`gh pr view fix/pool-signer-subscribe` to check the review and CI status.
+
+---
+
 Updated 2026-12-21 21:47 UTC. [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) is open against `master` for all 13 packages. The feature branch includes the port `24922a6`, conformance tools `8d35c87` and signed profile integration `fd884d5`.
 
 ## What to resume

@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout_at};
-use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{Binding, Listener, NOSTR_CONNECT_KIND, Peer, envelope, filter, plaintext, random_id};
 use crate::signers::{
@@ -141,9 +141,7 @@ struct Client {
   signer: PrivateKeySigner,
   session: Mutex<Session>,
   connected: watch::Sender<Result<bool, SignerError>>,
-  binding: Binding,
   connect_secret: Mutex<String>,
-  cancel: Mutex<CancellationToken>,
   timeout: Duration,
   max_pending: usize,
   auto_switch_relays: bool,
@@ -166,7 +164,12 @@ impl Client {
     session.remote.clone().ok_or(SignerError::Unavailable)
   }
 
-  async fn rpc(&self, method: Method, params: Vec<String>) -> Result<Value, SignerError> {
+  async fn rpc(
+    &self,
+    binding: &Binding,
+    method: Method,
+    params: Vec<String>,
+  ) -> Result<Value, SignerError> {
     let target = self.pinned_remote()?;
     let id = random_id();
     let request = NostrConnectRequest {
@@ -175,6 +178,8 @@ impl Client {
       params,
     };
     let event = envelope(&self.signer, &target, &request, false).await?;
+    let mut deadline = self.deadline();
+    timed(deadline, binding.run(binding.wait_ready())).await?;
     let (sender, mut replies) = mpsc::channel(2);
     let relays = {
       let mut state = self.session.lock();
@@ -191,8 +196,7 @@ impl Client {
       state.relays.clone()
     };
     let _guard = PendingGuard { client: self, id };
-    let cancel = self.cancel.lock().clone();
-    let mut deadline = self.deadline();
+    let cancel = &binding.cancel;
     applesauce_log!(self.logger, "Sending", &request_summary(method));
     let publish = self.pool.publish(&relays, event);
     let mut publish = Some(publish);
@@ -242,8 +246,8 @@ impl Client {
     }
   }
 
-  async fn switch_relays(&self) -> Result<Option<Vec<String>>, SignerError> {
-    let response = self.rpc(Method::SwitchRelays, vec![]).await?;
+  async fn switch_relays(&self, binding: &Binding) -> Result<Option<Vec<String>>, SignerError> {
+    let response = self.rpc(binding, Method::SwitchRelays, vec![]).await?;
     let value = match response {
       Value::String(json) => serde_json::from_str(&json).unwrap_or(Value::Null),
       value => value,
@@ -258,11 +262,12 @@ impl Client {
       .collect();
     if !relays.is_empty() {
       validate_relays(&relays)?;
-      let stream = self
-        .pool
-        .subscription(&relays, &[filter(&self.signer.public_key(), None)])?;
-      self.binding.replace(stream);
-      self.session.lock().relays = relays.clone();
+      let stream = binding.run(self.subscription_for(&relays)).await?;
+      {
+        let mut session = self.session.lock();
+        binding.replace(stream)?;
+        session.relays = relays.clone();
+      }
       applesauce_log!(self.logger, "Switching relays", &relay_locations(&relays));
     }
     Ok(Some(relays))
@@ -273,6 +278,11 @@ impl Client {
       // A request receives at most one challenge and one terminal result.
       let _ = request.sender.try_send(Reply::Done(Err(error)));
     }
+  }
+
+  async fn subscription_for(&self, relays: &[String]) -> Result<NostrSubscription, SignerError> {
+    let filters = [filter(&self.signer.public_key(), None)];
+    timed(self.deadline(), self.pool.subscribe(relays, &filters)).await
   }
 
   fn route(&self, author: &str, response: NostrConnectResponse) {
@@ -312,18 +322,12 @@ impl Client {
 
 #[async_trait]
 impl Peer for Client {
-  fn binding(&self) -> &Binding {
-    &self.binding
-  }
-
-  fn subscription(&self) -> Result<NostrSubscription, SignerError> {
+  async fn subscription(&self) -> Result<NostrSubscription, SignerError> {
     let relays = self.session.lock().relays.clone();
-    self
-      .pool
-      .subscription(&relays, &[filter(&self.signer.public_key(), None)])
+    self.subscription_for(&relays).await
   }
 
-  async fn receive(&self, event: &Event) -> Result<(), SignerError> {
+  async fn receive(&self, binding: &Binding, event: &Event) -> Result<(), SignerError> {
     if self
       .session
       .lock()
@@ -339,6 +343,7 @@ impl Peer for Client {
     // A bad frame must not terminate unrelated requests.
     if let Ok(payload) = plaintext(&self.signer, event).await
       && let Ok(response) = serde_json::from_str::<NostrConnectResponse>(&payload)
+      && !binding.cancel.is_cancelled()
     {
       self.route(&event.pubkey, response);
     }
@@ -399,8 +404,6 @@ impl NostrConnectSigner {
         signer: options.signer.take().unwrap_or_default(),
         session: Mutex::new(session),
         connected: watch::Sender::new(Ok(false)),
-        binding: Binding::default(),
-        cancel: Mutex::new(CancellationToken::new()),
         connect_secret: Mutex::new(
           options
             .connect_secret
@@ -549,16 +552,14 @@ impl NostrConnectSigner {
     Ok(client)
   }
 
+  /// Waits for the pool to acquire the response subscription before returning.
   pub async fn open(&self) -> Result<(), SignerError> {
+    self.open_binding().await.map(drop)
+  }
+
+  async fn open_binding(&self) -> Result<Arc<Binding>, SignerError> {
+    let binding = self.listener.binding();
     if !self.listening() {
-      // Concurrent first callers must share one cancellation token. Replacing
-      // a live token would leave in-flight auth prompts outside close().
-      {
-        let mut token = self.client.cancel.lock();
-        if token.is_cancelled() {
-          *token = CancellationToken::new();
-        }
-      }
       self.client.connected.send_if_modified(|status| {
         if status.is_ok() {
           return false;
@@ -566,65 +567,83 @@ impl NostrConnectSigner {
         *status = Ok(false);
         true
       });
-      self.listener.open(self.client.clone())?;
     }
-    Ok(())
+    self.listener.open(self.client.clone(), &binding).await?;
+    Ok(binding)
   }
 
-  fn disconnect(&self) -> Option<tokio::task::JoinHandle<()>> {
+  fn disconnect(&self, binding: &Binding) -> Option<tokio::task::JoinHandle<()>> {
+    let retired = self.listener.abort(binding)?;
     self.switching.lock().take();
-    self.client.cancel.lock().cancel();
-    let handle = self.listener.abort();
     let _ = self
       .client
       .connected
       .send_replace(Err(SignerError::Aborted));
     self.client.fail_pending(SignerError::Aborted);
-    self.client.binding.stream.lock().take();
-    handle
+    retired.task
   }
 
+  /// Cancels pending startup, requests and relay switches. A later open starts a new listener.
   pub async fn close(&self) {
-    if let Some(task) = self.disconnect() {
+    self.close_binding(&self.listener.binding()).await;
+  }
+
+  async fn close_binding(&self, binding: &Binding) {
+    if let Some(task) = self.disconnect(binding) {
       let _ = task.await;
     }
   }
 
   pub async fn handle_event(&self, event: &Event) -> Result<(), SignerError> {
-    self.client.receive(event).await
+    self.client.receive(&self.listener.binding(), event).await
   }
 
   pub async fn require_connection(&self) -> Result<(), SignerError> {
-    if self.is_connected() && self.listening() {
-      return Ok(());
+    self.connection().await.map(drop)
+  }
+
+  async fn connection(&self) -> Result<Arc<Binding>, SignerError> {
+    if self.is_connected()
+      && let Some(binding) = self.listener.active_binding()
+    {
+      return Ok(binding);
     }
     self.client.pinned_remote()?;
-    self.open().await?;
+    let binding = self.open_binding().await?;
     let _ = self.client.connected.send_replace(Ok(true));
-    Ok(())
+    Ok(binding)
   }
 
   pub async fn wait_for_signer(&self) -> Result<(), SignerError> {
     if self.is_connected() {
       return Ok(());
     }
-    self.open().await?;
+    let binding = self.open_binding().await?;
     let mut state = self.client.connected.subscribe();
-    let guard = PairingGuard(self);
-    state
-      .wait_for(|v| !matches!(v, Ok(false)))
-      .await
-      .map(|status| *status)
-      .unwrap_or(Err(SignerError::Aborted))?;
+    let guard = PairingGuard(self, &binding);
+    binding
+      .run(async {
+        state
+          .wait_for(|v| !matches!(v, Ok(false)))
+          .await
+          .map(|status| *status)
+          .unwrap_or(Err(SignerError::Aborted))
+      })
+      .await?;
     drop(guard);
-    self.auto_switch();
+    self.auto_switch(&binding);
     Ok(())
   }
 
-  async fn text(&self, method: Method, params: Vec<String>) -> Result<String, SignerError> {
+  async fn text(
+    &self,
+    binding: &Binding,
+    method: Method,
+    params: Vec<String>,
+  ) -> Result<String, SignerError> {
     self
       .client
-      .rpc(method, params)
+      .rpc(binding, method, params)
       .await?
       .as_str()
       .map(String::from)
@@ -637,7 +656,7 @@ impl NostrConnectSigner {
     permissions: &[String],
   ) -> Result<String, SignerError> {
     let remote = self.client.pinned_remote()?;
-    self.open().await?;
+    let binding = self.open_binding().await?;
     if let Some(secret) = secret {
       self.client.session.lock().bunker_secret = Some(secret.to_owned());
     }
@@ -649,14 +668,14 @@ impl NostrConnectSigner {
     if let Some(metadata) = create_connect_metadata(self.metadata()) {
       params.push(metadata);
     }
-    match self.text(Method::Connect, params).await {
+    match self.text(&binding, Method::Connect, params).await {
       Ok(ack) => {
         let _ = self.client.connected.send_replace(Ok(true));
-        self.auto_switch();
+        self.auto_switch(&binding);
         Ok(ack)
       }
       Err(error) => {
-        self.close().await;
+        self.close_binding(&binding).await;
         Err(error)
       }
     }
@@ -670,9 +689,10 @@ impl NostrConnectSigner {
     permissions: &[String],
   ) -> Result<String, SignerError> {
     self.client.pinned_remote()?;
-    self.open().await?;
+    let binding = self.open_binding().await?;
     let result = self
       .text(
+        &binding,
         Method::CreateAccount,
         vec![
           username.into(),
@@ -689,18 +709,18 @@ impl NostrConnectSigner {
         Ok(key.to_hex())
       }
       Err(error) => {
-        self.close().await;
+        self.close_binding(&binding).await;
         Err(error)
       }
     }
   }
 
   pub async fn ping(&self) -> Result<String, SignerError> {
-    self.require_connection().await?;
-    self.text(Method::Ping, vec![]).await
+    let binding = self.connection().await?;
+    self.text(&binding, Method::Ping, vec![]).await
   }
 
-  fn auto_switch(&self) {
+  fn auto_switch(&self, binding: &Arc<Binding>) {
     if !self.auto_switch_relays() {
       return;
     }
@@ -709,31 +729,38 @@ impl NostrConnectSigner {
       return;
     }
     let client = self.client.clone();
+    let binding = binding.clone();
     *slot = Some(AbortOnDropHandle::new(tokio::spawn(async move {
       // Switching is optional. A failed switch leaves the existing binding live.
-      let _ = client.switch_relays().await;
+      let _ = client.switch_relays(&binding).await;
     })));
   }
 
   pub async fn switch_relays(&self) -> Result<Option<Vec<String>>, SignerError> {
-    self.require_connection().await?;
-    self.client.switch_relays().await
+    let binding = self.connection().await?;
+    self.client.switch_relays(&binding).await
   }
 
   pub async fn logout(&self, options: impl Into<NostrConnectLogoutOptions>) {
-    let timeout = options.into().timeout;
-    if self.require_connection().await.is_ok() {
-      let deadline = timeout
-        .filter(|d| !d.is_zero())
-        .and_then(|d| Instant::now().checked_add(d));
-      let _ = timed(deadline, self.client.rpc(Method::Logout, vec![])).await;
-    }
-    self.close().await;
+    let binding = self.listener.binding();
+    let deadline = options
+      .into()
+      .timeout
+      .filter(|d| !d.is_zero())
+      .and_then(|d| Instant::now().checked_add(d));
+    let _ = timed(deadline, async {
+      self.require_connection().await?;
+      self.client.rpc(&binding, Method::Logout, vec![]).await
+    })
+    .await;
+    self.close_binding(&binding).await;
   }
 
   async fn cipher(&self, method: Method, key: &str, input: &str) -> Result<String, SignerError> {
-    self.require_connection().await?;
-    let text = self.text(method, vec![key.into(), input.into()]).await?;
+    let binding = self.connection().await?;
+    let text = self
+      .text(&binding, method, vec![key.into(), input.into()])
+      .await?;
     if matches!(method, Method::Nip04Decrypt | Method::Nip44Decrypt)
       && text.starts_with("[\"")
       && text.ends_with("\"]")
@@ -745,12 +772,12 @@ impl NostrConnectSigner {
   }
 }
 
-struct PairingGuard<'a>(&'a NostrConnectSigner);
+struct PairingGuard<'a>(&'a NostrConnectSigner, &'a Binding);
 
 impl Drop for PairingGuard<'_> {
   fn drop(&mut self) {
     if !self.0.is_connected() && self.0.client.connected.receiver_count() <= 1 {
-      self.0.disconnect();
+      self.0.disconnect(self.1);
     }
   }
 }
@@ -783,8 +810,8 @@ impl Signer for NostrConnectSigner {
     if let Some(pubkey) = self.get_known_public_key() {
       return Ok(pubkey);
     }
-    self.require_connection().await?;
-    let key = public_key(&self.text(Method::GetPublicKey, vec![]).await?)?.to_hex();
+    let binding = self.connection().await?;
+    let key = public_key(&self.text(&binding, Method::GetPublicKey, vec![]).await?)?.to_hex();
     applesauce_log!(self.client.logger, "Got public key", &key);
     let mut session = self.client.session.lock();
     if session
@@ -799,9 +826,13 @@ impl Signer for NostrConnectSigner {
   }
 
   async fn sign_event(&self, template: EventTemplate) -> Result<Event, SignerError> {
-    self.require_connection().await?;
+    let binding = self.connection().await?;
     let json = self
-      .text(Method::SignEvent, vec![serde_json::to_string(&template)?])
+      .text(
+        &binding,
+        Method::SignEvent,
+        vec![serde_json::to_string(&template)?],
+      )
       .await?;
     let event: Event = serde_json::from_str(&json)?;
     check_signed(
@@ -845,7 +876,10 @@ mod tests {
     )
     .unwrap();
     assert_eq!(
-      signer.client.rpc(Method::Ping, vec![]).await,
+      signer
+        .client
+        .rpc(&signer.listener.binding(), Method::Ping, vec![])
+        .await,
       Err(SignerError::Unavailable)
     );
     signer.open().await.unwrap();
@@ -868,8 +902,8 @@ mod tests {
     // Simulate a reply worker disappearing before it delivers a terminal result.
     signer.client.session.lock().pending.clear();
     assert_eq!(request.await, Err(SignerError::Aborted));
-    signer.auto_switch();
-    signer.auto_switch();
+    signer.auto_switch(&signer.listener.binding());
+    signer.auto_switch(&signer.listener.binding());
     tokio::task::yield_now().await;
     assert_eq!(signer.pending_requests(), 1);
     signer.close().await;

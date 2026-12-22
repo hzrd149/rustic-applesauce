@@ -376,4 +376,5 @@ async fn nostrconnect_pairing_requires_the_proof_then_reuses_the_existing_identi
 }
 
 mod provider_tests;
+mod readiness;
 mod rpc;

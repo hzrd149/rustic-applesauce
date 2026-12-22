@@ -1,4 +1,4 @@
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use lru::LruCache;
@@ -101,12 +101,12 @@ struct Provider {
   secret: Mutex<Option<String>>,
   client: watch::Sender<Result<Option<String>, SignerError>>,
   history: Mutex<History>,
-  binding: Binding,
-  process: tokio::sync::Mutex<()>,
   last_error: Mutex<Option<SignerError>>,
 }
 
 impl Provider {
+  const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(60);
+
   fn verify_event(&self, event: &Event) -> bool {
     let verify = self.verifier.lock().clone();
     verify(event)
@@ -126,13 +126,20 @@ impl Provider {
     self.client.borrow().clone().ok().flatten()
   }
 
-  fn subscribe_for(&self, author: Option<String>) -> Result<NostrSubscription, SignerError> {
+  async fn subscribe_for(&self, author: Option<String>) -> Result<NostrSubscription, SignerError> {
+    tokio::runtime::Handle::try_current().or(Err(SignerError::Unavailable))?;
     let key = self.key.get().ok_or(SignerError::Unavailable)?;
-    self.pool.subscription(&self.relays, &[filter(key, author)])
+    tokio::time::timeout(
+      Self::SUBSCRIPTION_TIMEOUT,
+      self.pool.subscribe(&self.relays, &[filter(key, author)]),
+    )
+    .await
+    .unwrap_or(Err(SignerError::Timeout))
   }
 
   async fn connect(
     &self,
+    binding: &Binding,
     client: &str,
     target: &str,
     secret: &str,
@@ -156,8 +163,8 @@ impl Provider {
       return Err(SignerError::Rejected);
     }
     if current.is_none() {
-      let stream = self.subscribe_for(Some(client.into()))?;
-      self.binding.replace(stream);
+      let stream = self.subscribe_for(Some(client.into())).await?;
+      binding.replace(stream)?;
       if !secret.is_empty() {
         self.secret.lock().get_or_insert_with(|| secret.to_owned());
       }
@@ -175,6 +182,7 @@ impl Provider {
 
   async fn request(
     &self,
+    binding: &Binding,
     client: &str,
     request: &NostrConnectRequest,
     manual: bool,
@@ -192,6 +200,7 @@ impl Provider {
           .unwrap_or_default();
         return self
           .connect(
+            binding,
             client,
             remote,
             secret.unwrap_or_default(),
@@ -241,6 +250,7 @@ impl Provider {
 
   async fn respond(
     &self,
+    binding: &Binding,
     client: &str,
     id: String,
     result: Result<Reply, SignerError>,
@@ -260,7 +270,7 @@ impl Provider {
       .into(),
     };
     let event = envelope(self.identity.as_ref(), client, &response, legacy).await?;
-    self.pool.publish(&self.relays, event).await
+    binding.run(self.pool.publish(&self.relays, event)).await
   }
 
   fn disconnect(&self, next: Result<Option<String>, SignerError>) {
@@ -271,35 +281,31 @@ impl Provider {
     }
   }
 
-  async fn logout(&self, client: &str) -> Result<(), SignerError> {
+  async fn logout(&self, binding: &Binding, client: &str) -> Result<(), SignerError> {
     if let Some(auth) = &self.auth {
       auth.on_logout(client).await;
     }
     self.disconnect(Ok(None));
     // Keep the replay window so a relay can't restart a logged-out session.
-    self.binding.replace(self.subscribe_for(None)?);
-    Ok(())
+    binding.replace(self.subscribe_for(None).await?)
   }
 }
 
 #[async_trait]
 impl Peer for Provider {
-  fn binding(&self) -> &Binding {
-    &self.binding
+  async fn subscription(&self) -> Result<NostrSubscription, SignerError> {
+    self.key().await?;
+    self.subscribe_for(self.client()).await
   }
 
-  fn subscription(&self) -> Result<NostrSubscription, SignerError> {
-    self.subscribe_for(self.client())
-  }
-
-  async fn receive(&self, event: &Event) -> Result<(), SignerError> {
+  async fn receive(&self, binding: &Binding, event: &Event) -> Result<(), SignerError> {
     if event.kind != NOSTR_CONNECT_KIND
       || !self.verify_event(event)
       || !event.has_tag_value("p", self.key().await?)
     {
       return Ok(());
     }
-    let _serial = self.process.lock().await;
+    let _serial = binding.requests.lock().await;
     let author = &event.pubkey;
     let client = self.client();
     if client.as_ref().is_some_and(|existing| existing != author) {
@@ -317,14 +323,20 @@ impl Peer for Provider {
     if !self.history.lock().record(&event.id, event.created_at) {
       return Ok(());
     }
-    let result = self.request(author, &request, false).await;
+    let result = self.request(binding, author, &request, false).await;
     let logout = result.is_ok() && request.method == Method::Logout;
     let published = self
-      .respond(author, request.id, result, is_nip04(&event.content))
+      .respond(
+        binding,
+        author,
+        request.id,
+        result,
+        is_nip04(&event.content),
+      )
       .await;
     // The local revocation stands even when the acknowledgement cannot be sent.
     if logout {
-      self.logout(author).await?;
+      self.logout(binding, author).await?;
     }
     published
   }
@@ -370,8 +382,6 @@ impl NostrConnectProvider {
         ),
         client: watch::Sender::new(Ok(None)),
         history: Mutex::new(History::new()),
-        binding: Binding::default(),
-        process: tokio::sync::Mutex::new(()),
         last_error: Mutex::new(None),
       }),
       listener: Listener::default(),
@@ -436,16 +446,16 @@ impl NostrConnectProvider {
     })
   }
 
+  /// Starts listening after the pool has acquired the provider subscription.
   pub async fn start(&self) -> Result<(), SignerError> {
-    self.inner.key().await?;
+    self.start_binding(&self.listener.binding()).await
+  }
+
+  async fn start_binding(&self, binding: &Arc<Binding>) -> Result<(), SignerError> {
     if self.inner.client.borrow().is_err() {
       let _ = self.inner.client.send_replace(Ok(None));
     }
-    self.listener.open(self.inner.clone())
-  }
-
-  async fn activate(&self) -> Result<(), SignerError> {
-    self.start().await.inspect_err(|_| self.reset())
+    self.listener.open(self.inner.clone(), binding).await
   }
 
   pub async fn start_from_uri(&self, uri: &str) -> Result<(), SignerError> {
@@ -459,102 +469,128 @@ impl NostrConnectProvider {
     if uri.connect_secret.is_empty() {
       return Err(SignerError::InvalidData);
     }
-    let _serial = self.inner.process.lock().await;
-    if self.connected() {
-      return Err(SignerError::Rejected);
-    }
-    let permissions = uri
-      .metadata
-      .as_ref()
-      .and_then(|m| m.permissions.as_deref())
-      .unwrap_or_default();
-    let ack = self
-      .inner
-      .connect(
-        &uri.client,
-        self.inner.key().await?,
-        &uri.connect_secret,
-        permissions,
-        true,
-      )
-      .await?;
-    self.activate().await?;
-    self
-      .inner
-      .respond(&uri.client, random_id(), Ok(ack), false)
+    let binding = self.listener.binding();
+    binding
+      .run(async {
+        let _serial = binding.requests.lock().await;
+        if self.connected() {
+          return Err(SignerError::Rejected);
+        }
+        let permissions = uri
+          .metadata
+          .as_ref()
+          .and_then(|m| m.permissions.as_deref())
+          .unwrap_or_default();
+        let ack = self
+          .inner
+          .connect(
+            &binding,
+            &uri.client,
+            self.inner.key().await?,
+            &uri.connect_secret,
+            permissions,
+            true,
+          )
+          .await?;
+        self.start_binding(&binding).await?;
+        self
+          .inner
+          .respond(&binding, &uri.client, random_id(), Ok(ack), false)
+          .await
+      })
       .await
   }
 
   // Approval applies only to this signed, addressed connect request. Starting
   // a general listener never confers approval on its first remote sender.
   pub async fn approve_connect_event(&self, event: &Event) -> Result<(), SignerError> {
-    if event.kind != NOSTR_CONNECT_KIND
-      || !self.verify_event(event)
-      || !event.has_tag_value("p", self.inner.key().await?)
-    {
-      return Err(SignerError::InvalidEvent);
-    }
-    let payload = plaintext(self.signer(), event).await?;
-    let request: NostrConnectRequest = serde_json::from_str(&payload)?;
-    let _serial = self.inner.process.lock().await;
-    if request.method != Method::Connect
-      || self.connected()
-      || !self
-        .inner
-        .history
-        .lock()
-        .record(&event.id, event.created_at)
-    {
-      return Err(SignerError::Rejected);
-    }
-    let ack = self.inner.request(&event.pubkey, &request, true).await?;
-    self.activate().await?;
-    self
-      .inner
-      .respond(&event.pubkey, request.id, Ok(ack), is_nip04(&event.content))
+    let binding = self.listener.binding();
+    binding
+      .run(async {
+        if event.kind != NOSTR_CONNECT_KIND
+          || !self.verify_event(event)
+          || !event.has_tag_value("p", self.inner.key().await?)
+        {
+          return Err(SignerError::InvalidEvent);
+        }
+        let payload = plaintext(self.signer(), event).await?;
+        let request: NostrConnectRequest = serde_json::from_str(&payload)?;
+        let _serial = binding.requests.lock().await;
+        if request.method != Method::Connect
+          || self.connected()
+          || !self
+            .inner
+            .history
+            .lock()
+            .record(&event.id, event.created_at)
+        {
+          return Err(SignerError::Rejected);
+        }
+        let ack = self
+          .inner
+          .request(&binding, &event.pubkey, &request, true)
+          .await?;
+        self.start_binding(&binding).await?;
+        self
+          .inner
+          .respond(
+            &binding,
+            &event.pubkey,
+            request.id,
+            Ok(ack),
+            is_nip04(&event.content),
+          )
+          .await
+      })
       .await
   }
 
   pub async fn handle_event(&self, event: &Event) -> Result<(), SignerError> {
-    self.inner.receive(event).await
+    let binding = self.listener.binding();
+    binding.run(self.inner.receive(&binding, event)).await
   }
 
   pub async fn wait_for_client(&self) -> Result<String, SignerError> {
     if let Some(client) = self.client() {
       return Ok(client);
     }
-    self.start().await?;
+    let binding = self.listener.binding();
+    self.start_binding(&binding).await?;
     let mut state = self.inner.client.subscribe();
-    let _guard = Waiting(self);
-    let result = state
-      .wait_for(|v| !matches!(v, Ok(None)))
-      .await
-      .map(|status| status.clone())
-      .unwrap_or(Err(SignerError::Aborted));
+    let _guard = Waiting(self, &binding);
+    let result = binding
+      .run(async {
+        state
+          .wait_for(|v| !matches!(v, Ok(None)))
+          .await
+          .map(|status| status.clone())
+          .unwrap_or(Err(SignerError::Aborted))
+      })
+      .await;
     result?.ok_or(SignerError::Aborted)
   }
 
-  fn reset(&self) {
+  fn disconnect(&self, binding: &Binding) -> Option<tokio::task::JoinHandle<()>> {
+    let retired = self.listener.abort(binding)?;
     self.inner.disconnect(Err(SignerError::Aborted));
-    self.inner.binding.stream.lock().take();
     *self.inner.history.lock() = History::new();
+    retired.task
   }
 
+  /// Cancels pending pairing or startup and releases the active subscription.
   pub async fn stop(&self) {
-    if let Some(handle) = self.listener.abort() {
+    if let Some(handle) = self.disconnect(&self.listener.binding()) {
       let _ = handle.await;
     }
-    self.reset();
   }
 }
 
-struct Waiting<'a>(&'a NostrConnectProvider);
+struct Waiting<'a>(&'a NostrConnectProvider, &'a Binding);
 
 impl Drop for Waiting<'_> {
   fn drop(&mut self) {
     if !self.0.connected() && self.0.inner.client.receiver_count() <= 1 {
-      self.0.listener.abort();
-      self.0.reset();
+      self.0.disconnect(self.1);
     }
   }
 }
@@ -599,13 +635,20 @@ mod unavailable {
     )
     .unwrap();
     assert_eq!(
-      provider.inner.subscribe_for(None).err(),
+      provider.inner.subscribe_for(None).await.err(),
       Some(SignerError::Unavailable)
     );
     assert_eq!(
       provider
         .inner
-        .connect("client", "target", "", &[], false)
+        .connect(
+          &provider.listener.binding(),
+          "client",
+          "target",
+          "",
+          &[],
+          false
+        )
         .await
         .err(),
       Some(SignerError::Locked)
