@@ -168,8 +168,8 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-22T00:33:12Z
-Stopped at: Outbox feed example submitted in PR #3 on top of PR #2. Phase planning is unchanged.
+Last session: 2026-12-22T12:36:20Z
+Stopped at: Native Iced example published in PR #6 on top of PR #3. All 51 tests also passed with the signer fix from PR #7.
 Resume file: .planning/HANDOFF.md
 
 ## Quick Tasks Completed
@@ -181,4 +181,5 @@ Resume file: .planning/HANDOFF.md
 | 261221-q6e | Port Applesauce, verify parity and coverage, and open [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) | 2026-12-21 |
 | 261222-0qb | Build and verify the outbox feed example in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) on top of #2 | 2026-12-22 |
 | 261222-35t | Add Sigport remote sign-in, read-only npub access and verify real public feeds for [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
+| 261222-gz4 | Build and verify the native Iced outbox reader in [PR #6](https://github.com/hzrd149/rustic-applesauce/pull/6) | 2026-12-22 |
 | 261222-h9d | Show real profile photos for the shared Outbox reader in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
