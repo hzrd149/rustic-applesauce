@@ -155,10 +155,13 @@ async fn custom_sockets_can_select_routed_or_legacy_delivery_per_instance() {
   }
 
   let request = |route| {
-    let relay = Relay::new(crate::streams::Multiplex::new(FakeSocket {
+    let socket = FakeSocket {
       route,
       ..Default::default()
-    }));
+    };
+    let multiplex = crate::streams::Multiplex::new(socket.clone());
+    assert_eq!(multiplex.request_router().is_some(), route.is_some());
+    let relay = Relay::new(socket);
     super::PooledRelay::new_entry(
       RelayIdentity::try_new("wss://relay.example").unwrap(),
       relay,
