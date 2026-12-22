@@ -4,13 +4,22 @@ use std::{collections::HashMap, num::NonZeroUsize};
 
 use iced::{Task, task, widget::image::Handle};
 use lru::LruCache;
+use tokio::time::Instant;
 
-use crate::{Message, shared::avatars::Avatars};
+use crate::{
+  Message,
+  shared::avatars::{Avatars, cache_ttl},
+};
+
+struct Cached {
+  image: Option<Handle>,
+  expires: Instant,
+}
 
 pub struct Portraits {
   client: Avatars,
   pending: HashMap<String, task::Handle>,
-  cache: LruCache<String, Option<Handle>>,
+  cache: LruCache<String, Cached>,
 }
 
 impl Default for Portraits {
@@ -25,7 +34,14 @@ impl Default for Portraits {
 
 impl Portraits {
   pub fn get(&self, url: &str) -> Option<&Handle> {
-    self.cache.peek(url).and_then(Option::as_ref)
+    self.cache.peek(url).and_then(|entry| entry.image.as_ref())
+  }
+
+  // Expiry restores the sensor. Only a visible avatar will request another
+  // load, and the same queue limit still applies while scrolling.
+  pub fn expire(&mut self) {
+    let now = Instant::now();
+    self.cache.retain(|_, entry| entry.expires > now);
   }
 
   pub fn needs_image(&self, url: &str) -> bool {
@@ -49,7 +65,8 @@ impl Portraits {
 
   pub fn finish(&mut self, url: String, image: Option<Handle>) {
     self.pending.remove(&url);
-    self.cache.put(url, image);
+    let expires = Instant::now() + cache_ttl(image.is_some());
+    self.cache.put(url, Cached { image, expires });
   }
 }
 

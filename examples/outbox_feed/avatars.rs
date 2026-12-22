@@ -48,13 +48,15 @@ struct Portrait {
   expires: Instant,
 }
 
+// Decoded desktop handles and sanitized bytes follow the same retry policy.
+pub(crate) fn cache_ttl(loaded: bool) -> Duration {
+  Duration::from_secs(if loaded { 900 } else { 60 })
+}
+
 impl Portrait {
   fn new(png: Option<Vec<u8>>) -> Self {
-    let ttl = if png.is_some() { 900 } else { 60 };
-    Self {
-      png,
-      expires: Instant::now() + Duration::from_secs(ttl),
-    }
+    let expires = Instant::now() + cache_ttl(png.is_some());
+    Self { png, expires }
   }
 }
 

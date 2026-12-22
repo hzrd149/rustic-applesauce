@@ -286,7 +286,12 @@ impl App {
       }
       Message::Notify(message) => return self.notify(message),
       Message::Hide(id) if id == self.notice_id => self.notice = None,
-      Message::Clock | Message::Hide(_) | Message::Pairing(..) | Message::Signed(..) => {}
+      Message::Clock => {
+        if let Some(reader) = &mut self.reader {
+          reader.portraits.expire();
+        }
+      }
+      Message::Hide(_) | Message::Pairing(..) | Message::Signed(..) => {}
     }
     Task::none()
   }
