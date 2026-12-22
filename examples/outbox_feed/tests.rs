@@ -89,8 +89,9 @@ async fn write_relays_and_fallbacks_follow_the_readers_limits() {
 async fn unavailable_outboxes_use_only_healthy_fallbacks_and_recover() {
   let network = fixture::start().await.unwrap();
   let source = &network.source;
-  let fallback = &source.allowed[0];
-  let primary = &source.allowed[1];
+  let first = &source.allowed[0];
+  let second = &source.allowed[1];
+  let primary = &source.allowed[2];
   let contact = ProfilePointer {
     pubkey: source.pubkey.clone(),
     relays: vec![primary.clone()],
@@ -110,10 +111,17 @@ async fn unavailable_outboxes_use_only_healthy_fallbacks_and_recover() {
       .unwrap()
       .unwrap()
   };
-  assert!(next().await.contains_key(primary));
+  let advertised = next().await;
+  assert_eq!(advertised.len(), 1);
+  assert!(advertised.contains_key(primary));
   health.record_failure(primary);
-  assert!(next().await.contains_key(fallback));
-  health.record_failure(fallback);
+  let backups = next().await;
+  assert!(backups.contains_key(first) && backups.contains_key(second));
+  health.record_failure(first);
+  let remaining = next().await;
+  assert_eq!(remaining.len(), 1);
+  assert_eq!(remaining[second][0].pubkey, source.pubkey);
+  health.record_failure(second);
   assert!(next().await.is_empty());
   health.record_success(primary);
   assert!(next().await.contains_key(primary));

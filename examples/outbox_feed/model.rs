@@ -84,7 +84,8 @@ impl Settings {
       live: true,
       max_connections: source.allowed.len().min(12),
       max_per_author: 2,
-      fallbacks: source.allowed.iter().take(1).cloned().collect(),
+      // A single outage should still leave a route for authors without an outbox.
+      fallbacks: source.allowed.iter().take(2).cloned().collect(),
       days: 1,
     }
   }

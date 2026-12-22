@@ -159,7 +159,11 @@ test("mobile controls pause real subscriptions and narrow the outbox selection",
   await button("Relay settings").tap();
   await dialog.getByRole("slider", { name: /Connection limit/ }).press("Home");
   await dialog.getByRole("slider", { name: /Relays per person/ }).press("Home");
-  await dialog.getByRole("checkbox", { name: "Cedar" }).uncheck();
+  for (const name of ["Cedar", "Harbor"]) {
+    const relay = dialog.getByRole("checkbox", { name });
+    assert.ok(await relay.isChecked());
+    await relay.uncheck();
+  }
   await page.route("**/api/settings", route => route.fulfill({ status: 400, body: "Invalid selection." }), { times: 1 });
   await button("Apply settings").tap();
   await dialog.getByText("Invalid selection.").waitFor();
