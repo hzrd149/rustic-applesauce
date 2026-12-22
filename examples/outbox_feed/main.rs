@@ -7,6 +7,7 @@ mod feed;
 mod fixture;
 mod http;
 mod model;
+mod reader;
 mod sample;
 mod web;
 
@@ -62,7 +63,7 @@ async fn run(
   };
   let app = fixture
     .map_err(Error::from)
-    .and_then(|network| http::App::new(network, key.as_deref(), extra).map_err(Error::from))?;
+    .and_then(|network| reader::App::new(network, key.as_deref(), extra).map_err(Error::from))?;
   let server = http::serve(app.clone(), if check { 0 } else { port }).await?;
   println!("Outbox is listening at {}", server.url);
   if check {

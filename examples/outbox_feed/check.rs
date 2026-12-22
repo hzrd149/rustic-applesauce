@@ -7,7 +7,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio_stream::wrappers::LinesStream;
 use tokio_util::io::StreamReader;
 
-use crate::{http::App, sample};
+use crate::{reader::App, sample};
 
 // Every frame in our stream carries a single line of JSON. Read across HTTP
 // chunks, including a chunk boundary in the middle of a UTF-8 character.
