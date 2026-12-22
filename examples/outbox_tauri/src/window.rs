@@ -1,14 +1,15 @@
 //! Serve the two local documents in one window. Links in notes open in the
 //! system browser and can never navigate the window that holds reader access.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use outbox::App;
 use tauri::{
-  Manager, Url, WebviewUrl, WebviewWindowBuilder,
+  AppHandle, Manager, Runtime, Url, WebviewUrl, WebviewWindowBuilder,
   http::{Response, header},
   webview::{NewWindowResponse, PageLoadEvent},
 };
+use tokio::sync::Notify;
 
 use crate::snapshots::Snapshots;
 
@@ -30,6 +31,40 @@ fn external_link(url: &Url) -> bool {
     && url.username().is_empty()
     && url.password().is_none()
     && url.host_str() != Some("tauri.localhost")
+}
+
+// Never create a second privileged WebView, even if the system browser
+// cannot handle the link. Window placement from the caller is irrelevant.
+fn links<R: Runtime, Features>(
+  open: impl Fn(String, Option<&'static str>) -> Result<(), tauri_plugin_opener::Error>,
+) -> impl Fn(Url, Features) -> NewWindowResponse<R> {
+  move |url, _| {
+    if external_link(&url) {
+      let _ = open(url.into(), None);
+    }
+    NewWindowResponse::Deny
+  }
+}
+
+fn update_navigation<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+  let item = app.menu().and_then(|menu| menu.get("go"));
+  let go = item.as_ref().and_then(|item| item.as_submenu());
+  go.map_or(Ok(()), |go| {
+    go.set_enabled(app.state::<Arc<App>>().is_signed_in())
+  })
+}
+
+async fn check_status(ready: &Notify) -> i32 {
+  if tokio::time::timeout(Duration::from_secs(30), ready.notified())
+    .await
+    .is_ok()
+  {
+    println!("Verified native sign-in, relay history, bookmarks, live controls and sign-out.");
+    0
+  } else {
+    eprintln!("Timed out waiting for the Outbox WebView.");
+    1
+  }
 }
 
 fn resource(path: &str, response: &mut Response<Cow<'static, [u8]>>, signed_in: bool) {
@@ -56,34 +91,34 @@ fn resource(path: &str, response: &mut Response<Cow<'static, [u8]>>, signed_in: 
   );
 }
 
-pub fn create(app: &tauri::App) -> tauri::Result<()> {
+pub fn create<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
   let reader = app.state::<Arc<App>>().inner().clone();
-  let mut window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+  let main = || WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
   // The explicit offline check exercises a real isolated WebView. It never
   // touches a reader's saved notes or contacts a public relay.
-  if let Some(network) = &reader.fixture {
+  let window = reader.fixture.as_ref().map_or_else(main, |network| {
+    let ready = Arc::new(Notify::new());
+    let check = ready.clone();
     let key =
       rustic_applesauce::helpers::npub_encode(&network.source.pubkey).expect("valid sample key");
-    window = window
-      .visible(false)
-      .focused(false)
-      .incognito(true)
-      .initialization_script(include_str!("../check.js").replace("$NPUB", &key))
-      .on_document_title_changed(|window, title| {
-        if title == "Outbox check passed" {
-          println!(
-            "Verified native sign-in, relay history, bookmarks, live controls and sign-out."
-          );
-          window.app_handle().exit(0);
-        }
-      });
     let handle = app.handle().clone();
     tauri::async_runtime::spawn(async move {
-      tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-      eprintln!("Timed out waiting for the Outbox WebView.");
-      handle.exit(1);
+      handle.exit(check_status(&check).await);
     });
-  }
+    main()
+      .visible(false)
+      .focused(false)
+      // The check runs entirely offscreen. Let WebKit process its timers
+      // even when a CI host has no active window.
+      .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
+      .incognito(true)
+      .initialization_script(include_str!("../check.js").replace("$NPUB", &key))
+      .on_document_title_changed(move |_, title| {
+        if title == "Outbox check passed" {
+          ready.notify_one();
+        }
+      })
+  });
   window
     .title("Outbox")
     .inner_size(1190., 842.)
@@ -91,12 +126,7 @@ pub fn create(app: &tauri::App) -> tauri::Result<()> {
     .prevent_overflow()
     .center()
     .on_navigation(local_page)
-    .on_new_window(|url, _| {
-      if external_link(&url) {
-        let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
-      }
-      NewWindowResponse::Deny
-    })
+    .on_new_window(links(tauri_plugin_opener::open_url))
     .on_web_resource_request(move |request, response| {
       resource(request.uri().path(), response, reader.is_signed_in());
     })
@@ -104,19 +134,56 @@ pub fn create(app: &tauri::App) -> tauri::Result<()> {
       if matches!(event.event(), PageLoadEvent::Started) {
         window.state::<Snapshots>().close();
       }
-      if let Some(item) = window.app_handle().menu().and_then(|menu| menu.get("go"))
-        && let Some(go) = item.as_submenu()
-      {
-        let _ = go.set_enabled(window.state::<Arc<App>>().is_signed_in());
-      }
+      let _ = update_navigation(window.app_handle());
     })
-    .build()?;
-  Ok(())
+    .build()
+    .map(drop)
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
+
+  #[test]
+  fn an_ordinary_launch_starts_signed_out_with_one_window() {
+    let reader = App::new(None, None, vec![]).unwrap();
+    let app = crate::with_reader(mock_builder(), reader.clone())
+      .build(mock_context(noop_assets()))
+      .unwrap();
+    create(&app).unwrap();
+    update_navigation(app.handle()).unwrap();
+    assert!(!reader.is_signed_in());
+    assert_eq!(app.webview_windows().len(), 1);
+    assert!(app.get_webview_window("main").is_some());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn an_unresponsive_check_exits_with_an_error() {
+    let ready = Notify::new();
+    assert_eq!(check_status(&ready).await, 1);
+    ready.notify_one();
+    assert_eq!(check_status(&ready).await, 0);
+  }
+
+  #[test]
+  fn only_web_links_leave_the_reader_and_no_popup_gets_created() {
+    let opened = std::cell::RefCell::new(Vec::new());
+    let handler = links::<MockRuntime, ()>(|url, program| {
+      assert_eq!(program, None);
+      opened.borrow_mut().push(url);
+      Ok(())
+    });
+    for link in [
+      "https://example.org/",
+      "bunker://secret",
+      "tauri://localhost/",
+    ] {
+      let response = handler(Url::parse(link).unwrap(), ());
+      assert!(matches!(response, NewWindowResponse::Deny));
+    }
+    assert_eq!(*opened.borrow(), ["https://example.org/"]);
+  }
 
   #[test]
   fn only_the_embedded_entry_point_can_navigate() {

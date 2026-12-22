@@ -24,13 +24,7 @@ fn invoke(
     cmd: name.into(),
     callback: CallbackFn(0),
     error: CallbackFn(1),
-    url: if cfg!(windows) {
-      "http://tauri.localhost"
-    } else {
-      "tauri://localhost"
-    }
-    .parse()
-    .unwrap(),
+    url: window.url().unwrap(),
     body: InvokeBody::Json(args),
     headers: Default::default(),
     invoke_key: INVOKE_KEY.into(),

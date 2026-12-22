@@ -18,15 +18,24 @@ const ITEMS: [(&str, &str, &str, &str); 5] = [
   ),
 ];
 
+fn navigation<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Submenu<R>> {
+  Submenu::with_id(app, "go", "Go", false).and_then(|go| {
+    ITEMS
+      .into_iter()
+      .try_for_each(|(id, name, key, _)| {
+        let shortcut = format!("CmdOrCtrl+{key}");
+        MenuItem::with_id(app, id, name, true, Some(shortcut)).and_then(|item| go.append(&item))
+      })
+      .map(|()| go)
+  })
+}
+
 pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
-  let menu = Menu::default(app)?;
-  let go = Submenu::with_id(app, "go", "Go", false)?;
-  for (id, name, key, _) in ITEMS {
-    let shortcut = format!("CmdOrCtrl+{key}");
-    go.append(&MenuItem::with_id(app, id, name, true, Some(shortcut))?)?;
-  }
-  menu.insert(&go, 2)?;
-  Ok(menu)
+  Menu::default(app).and_then(|menu| {
+    navigation(app)
+      .and_then(|go| menu.insert(&go, 2))
+      .map(|()| menu)
+  })
 }
 
 pub fn select<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
