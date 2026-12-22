@@ -45,22 +45,37 @@ async fn abandoned_requests_time_out_and_live_inboxes_report_only_their_own_loss
 #[tokio::test]
 async fn repeated_ids_and_split_filters_share_only_their_own_replies() {
   let mut routes = Routes::default();
-  let (_a, mut first) = routes.register(&["a".into(), "b".into()], ReqMode::Request, 2);
+  let (owner, mut first) = routes.register(&["a".into(), "b".into()], ReqMode::Request, 2);
   let (_b, mut second) = routes.register(&["b".into()], ReqMode::Subscribe, 2);
   assert!(routes.route(&eose("a")).is_none());
-  for raw in ["bad", "[]", r#"["NOTICE","notice"]"#, r#"["EOSE","z"]"#] {
+  for raw in [
+    "bad",
+    "[]",
+    r#"["EVENT",42,{}]"#,
+    r#"["NOTICE","notice"]"#,
+    r#"["EOSE","z"]"#,
+  ] {
     assert!(routes.route(&SocketFrame::Text(raw.into())).is_none());
   }
   let broken = SocketFrame::Text(r#"["EVENT","b",{}]"#.into());
   routes.route(&broken).unwrap().await;
-  assert_eq!(first.next().await, Some(decode_frame(&eose("a"))));
-  assert_eq!(first.next().await, Some(decode_frame(&broken)));
+  let mut pending = routes.route(&eose("b")).unwrap();
+  assert!(pending.as_mut().now_or_never().is_none());
   assert_eq!(second.next().await, Some(decode_frame(&broken)));
+  assert_eq!(second.next().await, Some(decode_frame(&eose("b"))));
+  assert_eq!(first.next().await, Some(decode_frame(&eose("a"))));
+  pending.await;
+  assert_eq!(first.next().await, Some(decode_frame(&broken)));
+  assert_eq!(first.next().await, Some(decode_frame(&eose("b"))));
   for raw in [r#"["OK","a",true,"saved"]"#, r#"["COUNT","a",{"count":3}]"#] {
     let frame = SocketFrame::Text(raw.into());
     assert!(routes.route(&frame).is_none());
     assert_eq!(first.next().await, Some(decode_frame(&frame)));
   }
+  drop((owner, first));
+  assert!(routes.route(&eose("a")).is_none());
+  assert!(routes.route(&eose("b")).is_none());
+  assert_eq!(second.next().await, Some(decode_frame(&eose("b"))));
 }
 
 #[tokio::test]

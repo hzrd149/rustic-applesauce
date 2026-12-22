@@ -49,6 +49,7 @@ async fn relay_socket_defaults_are_inert_and_legacy_sockets_reject_unsupported_v
   assert!(Idle.observe_frames().is_none());
   assert_eq!(Idle.events().count().await, 1);
   let codec = Nip01Codec::new(Idle);
+  assert!(Multiplex::new(codec.clone()).request_router().is_none());
   assert_eq!(codec.relay_events().count().await, 1);
   codec.reconnect();
   codec.shutdown();

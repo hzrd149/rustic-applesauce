@@ -171,20 +171,25 @@ impl Routes {
     if let Some(bus) = &self.passive {
       bus.send(reply.clone());
     }
-    let (last, others) = self.destinations(&reply)?.split_last()?;
-    if others.is_empty() {
-      return last.upgrade()?.send(reply);
+    // Dropped listeners can remain in the table until the next registration.
+    // Send an owned reply to a sole survivor even after a duplicate leaves.
+    let mut listeners = self
+      .destinations(&reply)?
+      .iter()
+      .filter_map(Weak::upgrade)
+      .peekable();
+    let first = listeners.next()?;
+    if listeners.peek().is_none() {
+      return first.send(reply);
     }
     // Explicit, repeated wire IDs may have more than one local listener.
     // Wait concurrently so slow duplicates share the same stall deadline.
-    let waits = others
-      .iter()
-      .filter_map(Weak::upgrade)
+    let waits = listeners
       .filter_map(|inbox| inbox.send(reply.clone()))
       .collect::<Vec<_>>();
-    let last = last.upgrade().and_then(|inbox| inbox.send(reply));
+    let primary = first.send(reply);
     Some(Box::pin(async move {
-      futures_util::future::join_all(waits.into_iter().chain(last)).await;
+      futures_util::future::join_all(waits.into_iter().chain(primary)).await;
     }))
   }
 }
