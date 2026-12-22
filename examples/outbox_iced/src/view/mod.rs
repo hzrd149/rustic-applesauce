@@ -162,3 +162,6 @@ fn header(reader: &Reader, size: Size, dark: bool, p: Palette) -> Element<'_> {
     .style(fill(p.surface, 0.0))
     .into()
 }
+
+#[cfg(test)]
+mod tests;

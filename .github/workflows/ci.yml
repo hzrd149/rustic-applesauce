@@ -107,3 +107,37 @@ jobs:
           "$tools/llvm-cov" export -summary-only -instr-profile="$target/outbox.profdata" \
             "$tests" -object "$target/debug/examples/outbox_feed" examples/outbox_feed \
             | jq -e '.data[0].totals | [.lines, .functions, .regions] | all(.count > 0 and .count == .covered)'
+
+  outbox-iced:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: examples/outbox_iced
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy,llvm-tools-preview --no-self-update
+      - run: cargo install cargo-llvm-cov --locked --version '=0.9.1'
+      - name: Install virtual display and native window dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libxkbcommon-x11-0 libwayland-dev fonts-dejavu-core
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Exercise the native widgets, loopback relays and hidden window
+        shell: bash
+        run: |
+          export CARGO_LLVM_COV_TARGET_DIR="$RUNNER_TEMP/iced-cov"
+          target="$CARGO_LLVM_COV_TARGET_DIR"
+          cargo llvm-cov --locked --no-report --bin outbox-iced
+          tests=$(find "$target/debug" -name 'outbox_iced-*' -type f ! -name '*.*' -print -quit)
+          test -n "$tests"
+          xvfb-run -a cargo llvm-cov run --locked --no-report -- --check
+          # Include main() in the native totals. The root job checks the shared feed.
+          tools="$(rustc --print target-libdir)/../bin"
+          "$tools/llvm-profdata" merge -sparse "$target"/*.profraw -o "$target/iced.profdata"
+          "$tools/llvm-cov" export -summary-only -instr-profile="$target/iced.profdata" \
+            "$tests" -object "$target/debug/outbox-iced" "$PWD/src" \
+            | jq -e '.data[0].totals | [.lines, .functions, .regions] | all(.count > 0 and .count == .covered)'

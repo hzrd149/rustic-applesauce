@@ -68,3 +68,6 @@ fn circle(bytes: &[u8]) -> Option<Handle> {
   }
   Some(Handle::from_rgba(width, height, pixels.into_raw()))
 }
+
+#[cfg(test)]
+mod tests;
