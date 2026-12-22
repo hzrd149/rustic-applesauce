@@ -1,6 +1,7 @@
 //! Demand-driven client connection transport.
 
 pub mod connection;
+pub mod socks;
 pub mod websocket;
 
 pub use connection::{
@@ -11,6 +12,7 @@ pub use connection::{
   StreamError, TokioWebSocketConnector, TransportConnector, managed_socket,
   managed_socket_with_connector,
 };
+pub use socks::{SocksConnector, SocksProxyError};
 pub use websocket::{
   ColdWebSocket, WebSocketClose, WebSocketConfig, WebSocketError, WebSocketFrame,
 };

@@ -333,6 +333,11 @@ impl ColdWebSocket {
     let tcp = TcpStream::connect(addresses)
       .await
       .map_err(|error| WebSocketError::Connect(error.to_string()))?;
+    self.handshake(tcp).await
+  }
+
+  /// Runs the TLS and WebSocket handshakes over an established byte stream.
+  pub(crate) async fn handshake(&self, tcp: TcpStream) -> Result<BoxTransport, WebSocketError> {
     let (socket, _) = client_async_tls_with_config(
       self.endpoint.as_ref(),
       tcp,
