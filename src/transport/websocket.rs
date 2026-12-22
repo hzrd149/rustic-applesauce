@@ -125,6 +125,16 @@ impl WebSocketConfig {
     Ok(())
   }
 
+  /// Validates these settings and converts the frame, message and write
+  /// bounds for a caller-owned Tokio Tungstenite handshake.
+  ///
+  /// Pass the result to the handshake before calling [`adapt_stream`].
+  /// The managed driver enforces `close_timeout` separately.
+  pub fn try_tungstenite(&self) -> Result<TungsteniteConfig, WebSocketError> {
+    self.validate()?;
+    Ok(self.tungstenite())
+  }
+
   pub(crate) fn tungstenite(&self) -> TungsteniteConfig {
     TungsteniteConfig::default()
       .max_message_size(Some(self.max_message_size))
@@ -189,7 +199,14 @@ pub(crate) fn adapt_native(socket: WebSocketStream<MaybeTlsStream<TcpStream>>) -
   adapt_stream(socket)
 }
 
-pub(crate) fn adapt_stream<S>(socket: WebSocketStream<S>) -> BoxTransport
+/// Wraps an established Tokio Tungstenite stream for a
+/// [`TransportConnector`](crate::transport::TransportConnector).
+///
+/// The caller controls the handshake and TLS configuration. Use
+/// [`WebSocketConfig::try_tungstenite`] to apply the driver's limits before
+/// the handshake. The returned transport uses the same data frames, control
+/// flushing and close handling as [`ColdWebSocket`].
+pub fn adapt_stream<S>(socket: WebSocketStream<S>) -> BoxTransport
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
