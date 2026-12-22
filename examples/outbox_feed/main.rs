@@ -1,6 +1,7 @@
 //! Run with cargo run --example outbox_feed. See feed.rs for the outbox pipeline.
 
 mod auth;
+mod avatars;
 mod check;
 mod feed;
 mod fixture;

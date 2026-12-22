@@ -5,7 +5,7 @@ use std::{convert::Infallible, io, net::Ipv4Addr, sync::Arc, time::Duration};
 use axum::{
   Json, Router,
   body::Bytes,
-  extract::{DefaultBodyLimit, Request, State},
+  extract::{DefaultBodyLimit, Path, Request, State},
   http::{HeaderMap, Method, StatusCode, Uri, header},
   middleware::{self, Next},
   response::{
@@ -23,6 +23,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
   auth::Challenges,
+  avatars::Avatars,
   feed,
   fixture::Fixture,
   model::{Settings, Snapshot, Source, public_relays, read_only_key},
@@ -57,6 +58,7 @@ enum Access {
 struct Reader {
   source: Source,
   access: Access,
+  avatars: Avatars,
   settings: watch::Sender<Settings>,
   snapshots: watch::Sender<Snapshot>,
 }
@@ -77,6 +79,7 @@ impl Reader {
   fn new(source: Source, access: Access) -> Arc<Self> {
     Arc::new(Self {
       access,
+      avatars: Avatars::default(),
       settings: watch::Sender::new(Settings::new(&source)),
       snapshots: watch::Sender::new(Snapshot {
         loading: true,
@@ -136,6 +139,27 @@ impl App {
       None => Source::public(pubkey, &self.public_relays),
     };
     Reader::new(source, access)
+  }
+
+  // Only metadata in this reader can name an image host. A client supplies
+  // a profile key, never a URL. Release both watch borrows before network I/O.
+  pub async fn avatar(&self, key: &str) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let current = self.current.subscribe();
+    let reader = current.borrow().clone()?;
+    let url = {
+      let snapshot = reader.snapshots.borrow();
+      std::iter::once(&snapshot.owner)
+        .chain(&snapshot.people)
+        .find(|person| person.pubkey == key)?
+        .picture
+        .clone()?
+    };
+    let png = reader.avatars.load(&url).await?;
+    // Discard a delayed result if the reader signed out or switched profiles.
+    (!current.has_changed().ok()?)
+      .then(|| format!("data:image/png;base64,{}", STANDARD.encode(png)))
   }
 
   // Serialize the proof check and session swap with logout. A late signature
@@ -234,6 +258,7 @@ fn router(app: Arc<App>, address: std::net::SocketAddr) -> Router {
   web::assets()
     .route("/", get(home))
     .route("/api/state", get(state))
+    .route("/api/avatar/{key}", get(avatar))
     .route("/api/events", get(events))
     .route("/api/settings", post(settings))
     .route("/api/profile", post(profile))
@@ -266,6 +291,20 @@ async fn state(State(app): State<Arc<App>>) -> impl IntoResponse {
       |reader| reader.view(app.fixture.is_some()),
     ),
   )
+}
+
+async fn avatar(
+  State(app): State<Arc<App>>,
+  Path(key): Path<String>,
+  headers: HeaderMap,
+) -> Result<String, StatusCode> {
+  if headers
+    .get("sec-fetch-site")
+    .is_some_and(|site| site != "same-origin")
+  {
+    return Err(StatusCode::FORBIDDEN);
+  }
+  app.avatar(&key).await.ok_or(StatusCode::NOT_FOUND)
 }
 
 // Send complete snapshots. A slow or reconnected browser only needs the

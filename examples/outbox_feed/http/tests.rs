@@ -55,6 +55,80 @@ fn local(fixture: fixture::Fixture) -> Arc<App> {
 }
 
 #[tokio::test]
+async fn portraits_only_resolve_profiles_visible_to_the_current_reader() {
+  use crate::model::Person;
+
+  let owner = "11".repeat(32);
+  let follow = "22".repeat(32);
+  let missing = "33".repeat(32);
+  let npub = npub_encode(&owner).unwrap();
+  let app = App::new(None, Some(&npub), vec![]).unwrap();
+  let reader = app.current.borrow().clone().unwrap();
+  let url = "https://avatars.example.org/portrait.png";
+  reader.avatars.seed(url, vec![1, 2, 3]);
+  reader.snapshots.send_modify(|snapshot| {
+    snapshot.owner = Person {
+      pubkey: owner.clone(),
+      picture: Some(url.to_owned()),
+      ..Default::default()
+    };
+    snapshot.people = vec![
+      Person {
+        pubkey: follow.clone(),
+        picture: Some(url.to_owned()),
+        ..Default::default()
+      },
+      Person {
+        pubkey: missing.clone(),
+        ..Default::default()
+      },
+    ];
+  });
+  with_server(app.clone(), async |browser| {
+    let request = |key: &str| {
+      browser
+        .client
+        .get(format!("{}/api/avatar/{key}", browser.url))
+    };
+    for key in [&owner, &follow] {
+      let response = request(key)
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+      assert_eq!(response.status(), StatusCode::OK);
+      assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+      assert_eq!(response.text().await.unwrap(), "data:image/png;base64,AQID");
+    }
+    let foreign = request(&owner).header("sec-fetch-site", "cross-site");
+    assert_eq!(
+      foreign.send().await.unwrap().status(),
+      StatusCode::FORBIDDEN
+    );
+    for unknown in [
+      missing.as_str(),
+      "other",
+      "https%3A%2F%2Favatars.example.org",
+    ] {
+      assert_eq!(
+        request(unknown).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+      );
+    }
+    assert_eq!(reader.snapshots.receiver_count(), 0);
+    assert_eq!(
+      browser.post("logout", &json!({})).await,
+      StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+      request(&owner).send().await.unwrap().status(),
+      StatusCode::NOT_FOUND
+    );
+  })
+  .await;
+}
+
+#[tokio::test]
 async fn embedded_assets_are_same_origin_and_static_reads_create_no_relay_demand() {
   let app = local(fixture::start().await.unwrap());
   with_server(app.clone(), async |browser| {
