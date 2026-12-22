@@ -21,6 +21,11 @@ export const retry = () => post("retry", json({}));
 export const logout = () => post("logout", json({}));
 export const copyText = text => navigator.clipboard.writeText(text);
 
+export async function fetchAvatar(pubkey, signal) {
+  const response = await fetch("/api/avatar/" + pubkey, { signal });
+  return response.ok ? response.text() : null;
+}
+
 export function subscribe(next, error) {
   const stream = new EventSource("/api/events");
   stream.onmessage = event => next(JSON.parse(event.data));

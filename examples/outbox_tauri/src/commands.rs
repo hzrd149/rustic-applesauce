@@ -17,6 +17,11 @@ pub fn profile(reader: State<'_, Arc<App>>, key: String) -> Result<(), ReaderErr
 }
 
 #[tauri::command]
+pub async fn avatar(reader: State<'_, Arc<App>>, key: String) -> Result<String, &'static str> {
+  reader.avatar(&key).await.ok_or("Portrait unavailable.")
+}
+
+#[tauri::command]
 pub fn challenge(reader: State<'_, Arc<App>>) -> String {
   reader.challenge()
 }

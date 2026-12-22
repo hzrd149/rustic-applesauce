@@ -21,6 +21,7 @@ fn with_reader<R: Runtime>(builder: Builder<R>, reader: Arc<App>) -> Builder<R> 
     .manage(Snapshots::default())
     .invoke_handler(tauri::generate_handler![
       commands::profile,
+      commands::avatar,
       commands::challenge,
       commands::login,
       commands::logout,

@@ -1,4 +1,5 @@
 import { icon } from "./icons.js";
+import { fetchAvatar } from "./reader.js";
 
 // Relay text is always a text node. Remote picture URLs never go into the DOM.
 export function el(tag, className = "", ...content) {
@@ -23,11 +24,6 @@ export function button(action, label, value, ...content) {
 export const shortKey = key => key.slice(0, 10) + "…" + key.slice(-5);
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-
-async function fetchAvatar(pubkey, signal) {
-  const response = await fetch("/api/avatar/" + pubkey, { signal });
-  return response.ok ? response.text() : null;
-}
 
 async function thumbnail(pubkey, signal) {
   const data = await fetchAvatar(pubkey, signal);

@@ -10,6 +10,7 @@ async function command(name, args) {
 }
 
 export const profile = key => command("profile", { key });
+export const fetchAvatar = key => command("avatar", { key });
 export const challenge = () => command("challenge");
 export const login = authorization => command("login", { authorization });
 export const settings = settings => command("settings", { settings });

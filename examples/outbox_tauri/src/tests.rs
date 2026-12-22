@@ -52,6 +52,9 @@ fn the_window_controls_the_same_signed_network_via_ipc() {
     .unwrap();
   let call = |cmd, args| invoke(&window, cmd, args);
   assert!(call("profile", json!({"key":"nsec1"})).is_err());
+  assert!(call("avatar", json!({"key":"unknown"})).is_err());
+  assert!(call("avatar", json!({})).is_err());
+  assert!(call("next_snapshot", json!({})).is_err());
   assert!(call("retry", json!({})).is_err());
   assert!(call("open", json!({})).is_err());
   let token = call("subscribe", json!({})).unwrap();

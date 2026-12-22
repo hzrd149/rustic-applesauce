@@ -47,6 +47,7 @@ test("desktop commands keep login proofs and the clipboard separate from feed ac
       if (command === "settings") throw "Invalid selection.";
     };
     await reader.profile(key);
+    await reader.fetchAvatar("profile-key");
     const challenge = await reader.challenge();
     await reader.login("Nostr proof");
     await reader.copyText("public note ID");
@@ -58,7 +59,8 @@ test("desktop commands keep login proofs and the clipboard separate from feed ac
   assert.deepEqual(result, {
     origin: "https://tauri.localhost", challenge: "nonce", error: "Invalid selection.",
     calls: [
-      ["profile", { key: fixtureNpub }], ["challenge", undefined], ["login", { authorization: "Nostr proof" }],
+      ["profile", { key: fixtureNpub }], ["avatar", { key: "profile-key" }],
+      ["challenge", undefined], ["login", { authorization: "Nostr proof" }],
       ["plugin:clipboard-manager|write_text", { text: "public note ID" }], ["settings", { settings: { live: false } }],
       ["retry", undefined], ["logout", undefined],
     ],
