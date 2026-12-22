@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Outbox · Rustic Applesauce</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to feed</a>
+  <header class="masthead">
+    <div class="wrap bar">
+      <a class="brand" href="#feed" aria-label="Outbox home">
+        <svg viewBox="0 0 42 40" width="38" height="38" aria-hidden="true">
+          <path fill="#8caafe" d="M1 15 38 3 19 24 6 22z"/>
+          <path fill="#2744bd" d="m13 20 25-17-20 33z"/>
+          <path fill="#4673ff" d="M18 25 39 2 32 33Z"/>
+          <path fill="#142d96" d="m18 25 6 4-6 7z"/>
+        </svg>Outbox
+      </a>
+      <nav aria-label="Primary">
+        <a href="#feed" data-page="feed"><i data-icon="home"></i>Feed</a>
+        <a href="#people" data-page="people"><i data-icon="people"></i>People</a>
+        <a href="#saved" data-page="saved"><i data-icon="bookmark"></i>Saved</a>
+        <a href="#relays" data-page="relays" class="mobile"><i data-icon="radio"></i>Relays</a>
+      </nav>
+      <div class="utilities">
+        <button id="searchButton" data-action="search" aria-label="Search notes and people" title="Search (/)">
+          <i data-icon="search"></i><span>Search</span><kbd>/</kbd>
+        </button>
+        <button class="icon" id="theme" data-action="theme" aria-label="Switch theme" title="Switch theme"><i data-icon="moon"></i></button>
+        <button id="account" data-action="account" title="Account"><i data-icon="person"></i></button>
+      </div>
+    </div>
+  </header>
+
+  <main id="content" class="wrap" tabindex="-1">
+    <section class="primary" aria-labelledby="title">
+      <div class="headline">
+        <h1 id="title" tabindex="-1">Following</h1>
+        <button id="live" data-action="live" disabled>Connecting</button>
+      </div>
+      <div class="toolbar">
+        <div id="filters" role="group" aria-label="Filter feed">
+          <button data-filter="all" aria-pressed="true">All notes</button>
+          <button data-filter="originals">Originals</button>
+          <button data-filter="replies">Replies</button>
+          <button data-filter="media">Media</button>
+        </div>
+      </div>
+      <div id="searchBox" hidden>
+        <i data-icon="search"></i>
+        <input id="query" type="search" maxlength="160" placeholder="Search notes or people" autocomplete="off" aria-label="Search">
+        <button class="icon" data-action="clear" aria-label="Close search"><i data-icon="x"></i></button>
+      </div>
+      <div id="status" role="status">Connecting to the feed…</div>
+      <div id="new" role="status"></div>
+      <div id="items"></div>
+      <div id="more"></div>
+    </section>
+    <aside id="sidebar" aria-label="Feed details">
+      <section id="network" class="card" aria-label="Relay network"></section>
+      <section id="follows" class="card" aria-label="People you follow"></section>
+      <footer>
+        <span>Built with <a href="https://github.com/hzrd149/rustic-applesauce" target="_blank" rel="noopener noreferrer">Rustic Applesauce</a></span>
+        <button data-action="about" aria-label="About this example" title="About this example"><i data-icon="info"></i></button>
+      </footer>
+    </aside>
+  </main>
+
+  <dialog id="dialog" aria-labelledby="dialogTitle">
+    <button class="icon close" data-action="close" aria-label="Close"><i data-icon="x"></i></button>
+    <div id="panel"></div>
+  </dialog>
+  <div id="toast" role="status"></div>
+  <noscript>Turn on JavaScript to view the feed.</noscript>
+</body>
+</html>

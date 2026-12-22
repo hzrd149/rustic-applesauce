@@ -70,6 +70,9 @@ jobs:
         run: |
           ./node_modules/.bin/playwright install --with-deps --only-shell chromium
           npm run test:kehto
+      - name: Exercise the outbox feed on desktop and mobile
+        working-directory: tools/parity
+        run: OUTBOX_COVERAGE=1 node --test outbox/browser.test.mjs
 
   coverage:
     runs-on: ubuntu-latest
@@ -93,4 +96,14 @@ jobs:
           test -n "$bench"
           "$(rustc --print target-libdir)/../bin/llvm-cov" export -summary-only \
             -instr-profile="$target/rustic-applesauce.profdata" "$bench" benches/applesauce.rs \
+            | jq -e '.data[0].totals | [.lines, .functions, .regions] | all(.count > 0 and .count == .covered)'
+          # Examples also need a separate report. Include main() by running the
+          # signed offline check and combining it with the example test binary.
+          tools="$(rustc --print target-libdir)/../bin"
+          tests=$(find "$target/debug" -name 'outbox_feed-*' -type f ! -name '*.*' -print -quit)
+          test -n "$tests"
+          cargo llvm-cov run --locked --no-report --example outbox_feed -- --check
+          "$tools/llvm-profdata" merge -sparse "$target"/*.profraw -o "$target/outbox.profdata"
+          "$tools/llvm-cov" export -summary-only -instr-profile="$target/outbox.profdata" \
+            "$tests" -object "$target/debug/examples/outbox_feed" examples/outbox_feed \
             | jq -e '.data[0].totals | [.lines, .functions, .regions] | all(.count > 0 and .count == .covered)'

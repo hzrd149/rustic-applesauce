@@ -4,11 +4,11 @@ milestone: v0.1.0
 current_phase: 2
 current_phase_name: Demand-Driven WebSocket Lifecycle
 status: planning
-stopped_at: "Applesauce port submitted in PR #2. Phase planning is unchanged."
-last_updated: "2026-12-21T21:24:09Z"
-last_activity: 2026-12-21
-last_activity_desc: "Quick task 261221-q6e completed, Applesauce port in PR #2"
-state_head: 83ba4708a6632059a7d487c5fa111a0036ad8f9c
+stopped_at: "Public profile photos verified for PR #3. Phase planning is unchanged."
+last_updated: "2026-12-22T11:41:36.119Z"
+last_activity: 2026-12-22
+last_activity_desc: "Quick task 261222-h9d completed, public profile photos verified in PR #3"
+state_head: 07318eba31fd23c1866164665db2bba739502aec
 progress:
   total_phases: 5
   completed_phases: 4
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 Phase: 2 — Demand-Driven WebSocket Lifecycle
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-21 — Quick task 261221-q6e completed, Applesauce port in PR #2
+Last activity: 2026-12-22 — Quick task 261222-h9d completed, public profile photos verified in PR #3
 
 Progress: [████████░░] 80%
 
@@ -168,8 +168,8 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-21T21:24:09Z
-Stopped at: Applesauce port submitted in PR #2. Phase planning is unchanged.
+Last session: 2026-12-22T00:33:12Z
+Stopped at: Outbox feed example submitted in PR #3 on top of PR #2. Phase planning is unchanged.
 Resume file: .planning/HANDOFF.md
 
 ## Quick Tasks Completed
@@ -179,3 +179,6 @@ Resume file: .planning/HANDOFF.md
 | 260906-nbr | Reconcile Phase 04 SUMMARY commit metadata against actual per-plan Git history so verify-work can proceed | 2026-09-06 |
 | 260907-g90 | Rewrite README.md as a quick, simple overview of the library and its features, with streaming examples in pseudo-Rust | 2026-09-07 |
 | 261221-q6e | Port Applesauce, verify parity and coverage, and open [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) | 2026-12-21 |
+| 261222-0qb | Build and verify the outbox feed example in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) on top of #2 | 2026-12-22 |
+| 261222-35t | Add Sigport remote sign-in, read-only npub access and verify real public feeds for [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
+| 261222-h9d | Show real profile photos for the shared Outbox reader in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |

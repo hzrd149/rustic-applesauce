@@ -56,8 +56,11 @@ nostr-double-ratchet = "0.0.182"
 time = { version = "0.3.55", features = ["formatting", "macros", "parsing"] }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+http = "1"
 tokio = { version = "1", features = ["test-util"] }
 rusqlite = { version = "0.43", features = ["hooks"] }
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
 
 [[bin]]
 name = "rustic-applesauce"
