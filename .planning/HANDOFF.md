@@ -1,4 +1,16 @@
-# Applesauce port handoff
+# Rustic Applesauce handoff
+
+## Outbox social feed
+
+[Quick task 261222-h9d](./quick/261222-h9d-show-real-profile-avatars-in-outbox/261222-h9d-SUMMARY.md) adds live profile thumbnails to the shared example. The Tauri and Iced branches both stack on #3. Keep library bugs in their own issues and fixes, starting with [#4](https://github.com/hzrd149/rustic-applesauce/issues/4). For screenshots use only app-owned renders. The user declined screen access.
+
+[PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) is open from `example/outbox-social-feed`, stacked on [PR #2](https://github.com/hzrd149/rustic-applesauce/pull/2) at `7c8e79742a653fe7d20e3edf1aa5c56779b6d0b6`. The [Applesauce social feed](https://github.com/hzrd149/applesauce/blob/40060f5bc374c90fc6cba60fed01029f4f24b78a/apps/examples/src/examples/outbox/social-feed.tsx) was the reference. The PR pins the [live screenshots](https://github.com/hzrd149/rustic-applesauce/tree/assets/outbox-feed-261222) by commit. Use the normal public reader for captures and keep the reader’s npub and pairing data private. Library bug fixes belong in separate worktrees and PRs. This example changes no library code.
+
+Run `cargo run --locked --example outbox_feed` and open the printed loopback address. Sign in with a NIP-46 signer or read a public npub. Start at `examples/outbox_feed/web/login.js` for Sigport, `auth.rs` for the one-use proof and `feed.rs` for the relay and store code. Two fallback relays cover missing or unavailable outboxes. The same reader serves every tab. Only `--test-relays` and `--check` use the signed local sample.
+
+[Quick task 261222-35t](./quick/261222-35t-sigport-login-and-live-outbox-data/261222-35t-SUMMARY.md) records the live verification, login tests, screenshots and coverage. [Quick task 261222-0qb](./quick/261222-0qb-outbox-social-feed-example/261222-0qb-SUMMARY.md) describes the original example. Run `gh pr checks 3` for current CI status. The port evidence below describes the base branch.
+
+## Applesauce port
 
 ## NIP-46 subscription ordering
 
