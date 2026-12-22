@@ -152,6 +152,18 @@ while let Some(value) = request.next().await {
 - Pool-wide `subscribe`, `request`, and `publish` convenience operations fan out across the pool's current relays.
 - `WebSocketPool` is the ready-made pool: a `RelayPool` built on `WebSocketRelayFactory`.
 
+Managed WebSocket requests have a bounded inbox per operation, sized by
+`ConnectionConfig::event_capacity`. Only replies for the operation's wire IDs
+use its slots. Finite requests and sync downloads pause socket reads when
+an inbox fills. Writes and shutdown remain responsive. If the consumer makes
+no room for five seconds, the driver stops delivering to that inbox and the
+consumer receives `Lagged` after the queued replies. Drop abandoned streams
+to release pressure immediately.
+
+Live subscriptions keep bounded, lossy delivery and report their own lag.
+`operation_capacity` still limits pooled broadcast views. Custom sockets
+retain their existing delivery policy unless they implement `request_router`.
+
 ```rust
 // Illustrative pseudo-Rust — names are real, details simplified.
 use futures_util::StreamExt;

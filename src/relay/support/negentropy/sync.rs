@@ -293,7 +293,11 @@ impl<S: TypedRelaySocket> SyncExecution<S> {
         let mut wire = receive.clone();
         wire.tags.retain(|key, _| !key.starts_with('&'));
         let filters = vec![wire];
-        let request = self.relay.raw_req(filters.clone(), Some(id.clone()));
+        let request = self.relay.raw_messages(
+          filters.clone(),
+          crate::relay::RelayReqOptions { id: Some(id.clone()), ..Default::default() },
+          crate::relay::protocol::RequestKind::Single,
+        );
         let mut messages = auth_retry(
           request,
           &self.relay,

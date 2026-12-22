@@ -1635,3 +1635,5 @@ async fn invalid_sync_options_take_precedence_over_empty_selectors() {
   ));
   assert!(socket.empty());
 }
+
+mod burst;

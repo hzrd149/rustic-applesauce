@@ -167,13 +167,14 @@ impl<S: TypedRelaySocket> Relay<S> {
           build_wire_filter(&filter)
         };
         let mut messages = relay
-          .multiplex(
+          .multiplex_with_route(
             ClientMessage::NegOpen {
               id: id.clone(),
               filter,
               message: hex::encode(initial),
             },
             Some(ClientMessage::NegClose { id: id.clone() }),
+            Some(id.clone()),
             move |msg| matches!(
               msg,
               RelayMessage::NegMsg { id, .. } | RelayMessage::NegErr { id, .. } if id == &target

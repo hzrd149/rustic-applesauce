@@ -14,8 +14,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{Barrier, Notify};
 use tokio::time::{Duration, timeout};
 
-#[derive(Clone)]
+type FakeRoute = fn(&[String], ReqMode) -> BoxStream<RelayEvent<FakeParent>>;
+
+#[derive(Clone, Default)]
 struct FakeSocket {
+  route: Option<FakeRoute>,
   shutdowns: Arc<AtomicUsize>,
   stopped: Arc<AtomicBool>,
   changed: Arc<Notify>,
@@ -31,6 +34,10 @@ impl TypedRelaySocket for FakeSocket {
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
     Box::pin(futures_util::stream::empty())
+  }
+
+  fn request_router(&self) -> Option<crate::relay::RequestRouter<'_, FakeParent>> {
+    Some(Box::new(self.route?))
   }
 
   fn send_req(
@@ -84,6 +91,7 @@ impl RelayFactory for FakeFactory {
     let stopped = Arc::new(AtomicBool::new(false));
     let changed = Arc::new(Notify::new());
     let socket = FakeSocket {
+      route: None,
       shutdowns: Arc::clone(&self.shutdowns),
       stopped,
       changed: Arc::clone(&changed),
@@ -128,6 +136,54 @@ async fn concurrent_equivalent_lookups_share_one_pair() {
   assert_eq!(first.generation(), second.generation());
   assert_eq!(calls.load(Ordering::SeqCst), 1);
   assert_eq!(drivers.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn custom_sockets_can_select_routed_or_legacy_delivery_per_instance() {
+  use crate::relay::{RelayMessage, RelayOperationError, RequestEvent, support::test_socket::item};
+
+  fn replies(ids: &[String], mode: ReqMode) -> BoxStream<RelayEvent<FakeParent>> {
+    assert_eq!(mode, ReqMode::Request);
+    let id = ids[0].clone();
+    Box::pin(futures_util::stream::iter([
+      RelayEvent::Message(RelayMessage::Event {
+        id: id.clone(),
+        event: item(1),
+      }),
+      RelayEvent::Message(RelayMessage::Eose { id }),
+    ]))
+  }
+
+  let request = |route| {
+    let socket = FakeSocket {
+      route,
+      ..Default::default()
+    };
+    let multiplex = crate::streams::Multiplex::new(socket.clone());
+    assert_eq!(multiplex.request_router().is_some(), route.is_some());
+    let relay = Relay::new(socket);
+    super::PooledRelay::new_entry(
+      RelayIdentity::try_new("wss://relay.example").unwrap(),
+      relay,
+      PoolConfig::default().with_operation_capacity(1),
+      1,
+    )
+    .request(vec![Filter::default()])
+    .activate()
+  };
+  let mut routed = request(Some(replies));
+  assert_eq!(
+    routed.next().await.unwrap().unwrap(),
+    RequestEvent::Event(item(1))
+  );
+  assert_eq!(routed.next().await.unwrap().unwrap(), RequestEvent::Eose);
+  assert!(routed.next().await.is_none());
+  assert!(matches!(
+    request(None).next().await,
+    Some(Err(PooledRelayError::Relay(
+      RelayOperationError::ReplyViewExhausted
+    )))
+  ));
 }
 
 #[tokio::test]

@@ -147,7 +147,8 @@ impl PoolConfig {
     self.options.as_ref()
   }
 
-  /// Returns a derived config with a different bounded delivery default.
+  /// Returns a derived config with a different broadcast delivery default.
+  /// Routed finite requests use the connection's event capacity directly.
   pub fn with_operation_capacity(mut self, operation_capacity: usize) -> Self {
     self.operation_capacity = operation_capacity;
     self
@@ -857,7 +858,7 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
     &self,
     filters: Vec<Filter>,
   ) -> OperationSpec<RequestEvent, PooledRelayError<RelayOperationError<S::ParentEvent>>, ()> {
-    let operation = self.guard(self.entry.relay.request(filters));
+    let operation = self.guard_finite(self.entry.relay.request(filters));
     self.with_configured_retry(operation)
   }
 
@@ -867,7 +868,7 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
     filters: Vec<Filter>,
     timeout: std::time::Duration,
   ) -> OperationSpec<RequestEvent, PooledRelayError<RelayOperationError<S::ParentEvent>>, ()> {
-    let operation = self.guard(self.entry.relay.request_with_timeout(filters, timeout));
+    let operation = self.guard_finite(self.entry.relay.request_with_timeout(filters, timeout));
     self.with_configured_retry(operation)
   }
 
@@ -919,6 +920,34 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
     E: Clone + Send + 'static,
     L: Send + 'static,
   {
+    self.guard_delivery(operation, false)
+  }
+
+  fn guard_finite<T, E, L>(
+    &self,
+    operation: OperationSpec<T, E, L>,
+  ) -> OperationSpec<T, PooledRelayError<E>, ()>
+  where
+    T: Clone + Send + 'static,
+    E: Clone + Send + 'static,
+    L: Send + 'static,
+  {
+    self.guard_delivery(
+      operation,
+      self.entry.relay.socket().request_router().is_some(),
+    )
+  }
+
+  fn guard_delivery<T, E, L>(
+    &self,
+    operation: OperationSpec<T, E, L>,
+    routed: bool,
+  ) -> OperationSpec<T, PooledRelayError<E>, ()>
+  where
+    T: Clone + Send + 'static,
+    E: Clone + Send + 'static,
+    L: Send + 'static,
+  {
     let entry = Arc::clone(&self.entry);
     let operation_capacity = self.operation_capacity;
     OperationSpec::new(move || {
@@ -948,6 +977,11 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
           }
         }
       });
+      // Routed finite operations are already bounded at the socket. Poll
+      // them directly so a second broadcast ring cannot overwrite a reply.
+      if routed {
+        return Ok(((), guarded));
+      }
       let config = ShareConfig::new(operation_capacity)
         .with_error_reset(ResetPolicy::Immediate)
         .with_complete_reset(ResetPolicy::Immediate)

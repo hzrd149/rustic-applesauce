@@ -20,6 +20,7 @@ mod auth;
 mod client;
 mod completion;
 mod count;
+mod delivery;
 mod information;
 mod liveness;
 mod log;
@@ -32,6 +33,7 @@ pub use auth::*;
 pub use client::*;
 pub use completion::*;
 pub use count::*;
+pub use delivery::RequestRouter;
 pub use information::*;
 pub use liveness::*;
 pub use observable::*;
@@ -156,6 +158,11 @@ pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
 
   fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent>;
 
+  /// Optional session-local routing. The default retains the raw event view.
+  fn request_router(&self) -> Option<RequestRouter<'_, Self::ParentEvent>> {
+    None
+  }
+
   // Register before writing the request, even if the public Source view is
   // first-poll lazy. A fast peer can answer during the write acknowledgement.
   fn open_events(&self) -> BoxStream<Self::Event> {
@@ -164,6 +171,12 @@ pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
 
   fn observe_frames(&self) -> Option<BoxStream<Self::Event>> {
     None
+  }
+
+  /// Demand-free typed observation, shared with the request decoder when
+  /// the backend provides one.
+  fn observe_replies(&self) -> Option<BoxStream<RelayEvent<Self::ParentEvent>>> {
+    self.observe_frames().map(decode_frames::<Self>)
   }
 
   fn relay_url(&self) -> &str {
@@ -221,6 +234,10 @@ impl ParentSignal for ManagedSocketEvent {
 impl RawRelaySocket for ManagedSocket {
   type ParentEvent = ManagedSocketEvent;
 
+  fn request_router(&self) -> Option<RequestRouter<'_, Self::ParentEvent>> {
+    Some(Box::new(|ids, mode| delivery::open(self, ids, mode)))
+  }
+
   fn relay_url(&self) -> &str {
     self.url()
   }
@@ -231,6 +248,10 @@ impl RawRelaySocket for ManagedSocket {
 
   fn observe_frames(&self) -> Option<BoxStream<Self::Event>> {
     Some(Box::pin(self.observe().map(managed_event)))
+  }
+
+  fn observe_replies(&self) -> Option<BoxStream<RelayEvent<Self::ParentEvent>>> {
+    Some(delivery::observe(self))
   }
 
   fn open_events(&self) -> BoxStream<Self::Event> {
@@ -909,6 +930,12 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
 
   /// Opens a new view over typed replies and parent values.
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>>;
+
+  /// An optional, pre-admission reply view for a set of wire IDs. A routed
+  /// socket must preserve finite request ordering and report terminal loss.
+  fn request_router(&self) -> Option<RequestRouter<'_, Self::ParentEvent>> {
+    None
+  }
   /// Starts a subscription or finite request under an explicit operation ID.
   fn send_req(
     &self,
@@ -958,7 +985,7 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   }
 
   fn observe_relay(&self) -> Option<BoxStream<RelayEvent<Self::ParentEvent>>> {
-    self.inner.observe_frames().map(decode_frames::<S>)
+    self.inner.observe_replies()
   }
 
   fn observe_while_active(&self) -> Option<BoxStream<RelayEvent<Self::ParentEvent>>> {
@@ -967,6 +994,10 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
     decode_frames::<S>(self.inner.open_events())
+  }
+
+  fn request_router(&self) -> Option<RequestRouter<'_, Self::ParentEvent>> {
+    self.inner.request_router()
   }
 
   fn send_req(
@@ -1018,25 +1049,29 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
 fn decode_frames<S: RawRelaySocket>(
   events: BoxStream<S::Event>,
 ) -> BoxStream<RelayEvent<S::ParentEvent>> {
-  Box::pin(events.map(|event| {
-    let raw = match S::split_event(event) {
-      Ok(SocketFrame::Text(raw)) => raw,
-      Ok(SocketFrame::Binary(bytes)) => match String::from_utf8(bytes) {
-        Ok(raw) => raw,
-        Err(error) => {
-          return RelayEvent::DecodeError(Nip01DecodeError {
-            raw: String::from_utf8_lossy(error.as_bytes()).into_owned(),
-            error: "binary relay frame is not UTF-8".into(),
-          });
-        }
-      },
-      Err(parent) => return RelayEvent::Parent(parent),
-    };
-    match decode_incoming(&raw, true) {
-      Ok(message) => RelayEvent::Message(message),
-      Err(error) => RelayEvent::DecodeError(error),
-    }
+  Box::pin(events.map(|event| match S::split_event(event) {
+    Ok(frame) => decode_frame(&frame),
+    Err(parent) => RelayEvent::Parent(parent),
   }))
+}
+
+fn decode_frame<P>(frame: &SocketFrame) -> RelayEvent<P> {
+  let raw = match frame {
+    SocketFrame::Text(raw) => raw.as_str(),
+    SocketFrame::Binary(bytes) => match std::str::from_utf8(bytes) {
+      Ok(raw) => raw,
+      Err(_) => {
+        return RelayEvent::DecodeError(Nip01DecodeError {
+          raw: String::from_utf8_lossy(bytes).into_owned(),
+          error: "binary relay frame is not UTF-8".into(),
+        });
+      }
+    },
+  };
+  match decode_incoming(raw, true) {
+    Ok(message) => RelayEvent::Message(message),
+    Err(error) => RelayEvent::DecodeError(error),
+  }
 }
 
 fn encode_and_send<S: Duplex<Outbound = SocketFrame>>(
@@ -1083,6 +1118,11 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
     wrap_events(self.inner().relay_events())
+  }
+
+  fn request_router(&self) -> Option<RequestRouter<'_, Self::ParentEvent>> {
+    let route = self.inner().request_router()?;
+    Some(Box::new(move |ids, mode| wrap_events(route(ids, mode))))
   }
 
   fn send_req(
@@ -1301,7 +1341,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         .map_err(RelayOperationError::CapabilityMissing)?;
       let id = next_subscription_id();
       // Subscribe before admission so an immediate response is already routed.
-      let mut events = relay.observed_events();
+      let mut events = relay.request_events(std::slice::from_ref(&id), mode);
       let close = CloseReqOnDrop::new(socket.clone(), id.clone());
       let cleanup = close.state.clone();
       let socket = socket.clone();
@@ -1484,7 +1524,7 @@ impl<S: TypedRelaySocket> Relay<S> {
       let event = event.clone();
       let event_id = event.id.clone();
       // Open the view before admission so an immediate OK cannot race past it.
-      let mut events = relay.observed_events();
+      let mut events = relay.request_events(std::slice::from_ref(&event_id), ReqMode::Request);
       let operation_socket = socket.clone();
       let values = stream! {
         operation_socket

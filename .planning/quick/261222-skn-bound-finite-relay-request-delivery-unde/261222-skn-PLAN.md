@@ -1,0 +1,1 @@
+Reproduce #8 with a local WebSocket relay and slow consumers at default capacities. Trace finite requests from the sync loader to socket reads, then give finite operations bounded, ordered delivery with cancellation and a stall limit. Keep live lag observable. Check the regression, concurrent operations, shutdown, documentation and coverage.

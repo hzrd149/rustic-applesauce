@@ -160,6 +160,31 @@ enum Step {
   Ignore,
 }
 
+// A group decides when the combined request is complete. Its individual
+// members remain subscribed past EOSE while using finite inboxes.
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::relay) enum RequestKind {
+  Live,
+  Single,
+  Group,
+}
+
+impl RequestKind {
+  fn delivery(self) -> ReqMode {
+    match self {
+      Self::Live => ReqMode::Subscribe,
+      Self::Single | Self::Group => ReqMode::Request,
+    }
+  }
+
+  fn admission(self) -> ReqMode {
+    match self {
+      Self::Single => ReqMode::Request,
+      Self::Live | Self::Group => ReqMode::Subscribe,
+    }
+  }
+}
+
 impl<S: TypedRelaySocket> ActiveRequest<S> {
   fn finish(&mut self, close: bool) {
     for (id, _) in self.branches.drain(..) {
@@ -173,7 +198,8 @@ impl<S: TypedRelaySocket> ActiveRequest<S> {
   async fn replace(
     &mut self,
     requested: Vec<Filter>,
-    mode: ReqMode,
+    kind: RequestKind,
+    events: &mut BoxStream<super::RelayEvent<S::ParentEvent>>,
   ) -> Result<Step, RelayClientError<S::ParentEvent>> {
     self
       .relay
@@ -218,17 +244,23 @@ impl<S: TypedRelaySocket> ActiveRequest<S> {
       vec![requested]
     };
     self.seen = split.then(|| LruCache::new(NonZeroUsize::new(4096).expect("positive capacity")));
-    for requested in groups {
-      let id = if split {
-        next_subscription_id()
-      } else {
-        self.id.clone()
-      };
+    let ids = if split {
+      groups
+        .iter()
+        .map(|_| next_subscription_id())
+        .collect::<Vec<_>>()
+    } else {
+      vec![self.id.clone()]
+    };
+    if self.branches.is_empty() {
+      *events = self.relay.request_events(&ids, kind.delivery());
+    }
+    for (id, requested) in ids.into_iter().zip(groups) {
       let filters = wire(&requested);
       self
         .relay
         .socket
-        .send_req(id.clone(), filters.clone(), mode)
+        .send_req(id.clone(), filters.clone(), kind.admission())
         .await
         .map_err(|error| match error {
           ReqAdmissionError::Transport(error) => RelayClientError::Admission(error),
@@ -332,7 +364,7 @@ impl<S: TypedRelaySocket> Relay<S> {
     &self,
     input: FilterInput<S>,
     options: RelayRequestOptions,
-    mode: ReqMode,
+    kind: RequestKind,
     id: String,
   ) -> RequestStream<S::ParentEvent> {
     let relay = self.clone();
@@ -375,10 +407,7 @@ impl<S: TypedRelaySocket> Relay<S> {
                     filters: update,
                   }))
                 } else {
-                  if active.branches.is_empty() {
-                    events = relay.observed_events();
-                  }
-                  active.replace(update, mode).await
+                  active.replace(update, kind, &mut events).await
                 }
               }
               Some(Err(error)) => Err(error),
@@ -457,11 +486,11 @@ impl<S: TypedRelaySocket> Relay<S> {
     })
   }
 
-  fn request_messages(
+  pub(in crate::relay) fn request_messages(
     &self,
     input: FilterInput<S>,
     options: RelayRequestOptions,
-    mode: ReqMode,
+    kind: RequestKind,
   ) -> RelayOperation<RelayReqMessage, S::ParentEvent> {
     let relay = self.clone();
     OperationSpec::new(move || {
@@ -475,7 +504,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         .filter(|time| !time.is_zero());
       let complete = options.complete.take();
       let conditions = options.completion.take();
-      let mut work = relay.request_lifecycle(input.clone(), options, mode, id);
+      let mut work = relay.request_lifecycle(input.clone(), options, kind, id);
       let stream = stream! {
         let mut progress = false;
         let mut completion = conditions.map(super::RelayCompletion::start);
@@ -505,7 +534,7 @@ impl<S: TypedRelaySocket> Relay<S> {
               // resets auth retries separately, even on a repeated request.
               progress |= matches!(message, RelayReqMessage::Event { .. } | RelayReqMessage::Eose { .. });
               (finished, alarm) = update(Some(&message));
-              let done = finished || mode == ReqMode::Request && matches!(message, RelayReqMessage::Eose { .. })
+              let done = finished || kind == RequestKind::Single && matches!(message, RelayReqMessage::Eose { .. })
                 || complete.as_ref().is_some_and(|complete| complete(&message));
               if done {
                 drop(work);
@@ -546,6 +575,15 @@ impl<S: TypedRelaySocket> Relay<S> {
     filters: impl Into<FilterInput<S>>,
     options: RelayReqOptions,
   ) -> RelayOperation<RelayReqMessage, S::ParentEvent> {
+    self.raw_messages(filters, options, RequestKind::Live)
+  }
+
+  pub(in crate::relay) fn raw_messages(
+    &self,
+    filters: impl Into<FilterInput<S>>,
+    options: RelayReqOptions,
+    kind: RequestKind,
+  ) -> RelayOperation<RelayReqMessage, S::ParentEvent> {
     let mut raw = RelayRequestOptions {
       id: options.id,
       verify_event: options.verify_event,
@@ -553,7 +591,7 @@ impl<S: TypedRelaySocket> Relay<S> {
       ..Default::default()
     };
     raw.auth.wait_for_auth = AuthRequirement::Disabled;
-    self.req_lifecycle(filters, raw)
+    self.request_messages(filters.into(), raw, kind)
   }
 
   pub(in crate::relay) fn req_lifecycle(
@@ -561,7 +599,7 @@ impl<S: TypedRelaySocket> Relay<S> {
     filters: impl Into<FilterInput<S>>,
     options: RelayRequestOptions,
   ) -> RelayOperation<RelayReqMessage, S::ParentEvent> {
-    self.request_messages(filters.into(), options, ReqMode::Subscribe)
+    self.request_messages(filters.into(), options, RequestKind::Live)
   }
 
   pub fn request_with_options(
@@ -570,7 +608,7 @@ impl<S: TypedRelaySocket> Relay<S> {
     mut options: RelayRequestOptions,
   ) -> RelayOperation<Event, S::ParentEvent> {
     options.timeout.get_or_insert(self.config.request_timeout);
-    let source = self.request_messages(filters.into(), options, ReqMode::Request);
+    let source = self.request_messages(filters.into(), options, RequestKind::Single);
     OperationSpec::new(move || {
       let events = source.activate().filter_map(|message| async move {
         match message {

@@ -31,8 +31,17 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
     &self,
     filters: impl Into<RelayFilterInput<S>>,
     options: RelayRequestOptions,
+    finite: bool,
   ) -> PooledOperation<RelayReqMessage, S::ParentEvent> {
-    self.guard(self.entry.relay.req_lifecycle(filters, options))
+    if finite {
+      self.guard_finite(self.entry.relay.request_messages(
+        filters.into(),
+        options,
+        crate::relay::protocol::RequestKind::Group,
+      ))
+    } else {
+      self.guard(self.entry.relay.req_lifecycle(filters, options))
+    }
   }
 
   pub fn request_with_options(
@@ -40,7 +49,7 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
     filters: impl Into<RelayFilterInput<S>>,
     options: RelayRequestOptions,
   ) -> PooledOperation<Event, S::ParentEvent> {
-    self.guard(self.entry.relay.request_with_options(filters, options))
+    self.guard_finite(self.entry.relay.request_with_options(filters, options))
   }
 
   pub fn subscription_with_options(
@@ -100,7 +109,7 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
     mut options: RelaySyncOptions,
   ) -> PooledSync<S::ParentEvent> {
     options.relay = Some(self.identity().to_string());
-    self.guard(self.as_relay().sync(store, filter, options))
+    self.guard_finite(self.as_relay().sync(store, filter, options))
   }
 
   pub(in crate::relay) fn group_sync(
@@ -112,7 +121,7 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
     let relay = self.as_relay().clone();
     options.relay = Some(self.identity().to_string());
     let sync = relay.sync(store, filter, options);
-    self.guard(OperationSpec::new(move || {
+    self.guard_finite(OperationSpec::new(move || {
       let relay = relay.clone();
       let sync = sync.clone();
       let checked = try_stream! {

@@ -182,3 +182,4 @@ Resume file: .planning/HANDOFF.md
 | 261222-0qb | Build and verify the outbox feed example in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) on top of #2 | 2026-12-22 |
 | 261222-35t | Add Sigport remote sign-in, read-only npub access and verify real public feeds for [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
 | 261222-h9d | Show real profile photos for the shared Outbox reader in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
+| 261222-skn | Bound finite WebSocket delivery for [#8](https://github.com/hzrd149/rustic-applesauce/issues/8) | 2026-12-22 |

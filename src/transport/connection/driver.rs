@@ -76,12 +76,12 @@ impl DriverRunner {
   async fn run_open(&self, transport: BoxTransport) {
     let (commands, mut receiver) = mpsc::channel(self.config.command_capacity);
     let gate = {
-      let session = self.shared.session.lock().unwrap();
+      let mut session = self.shared.session.lock().unwrap();
       self.backoff.record_open();
       self.shared.backoff.set(BackoffState::Ready);
       self.shared.set_demand_state(&session);
       session.gate.set(Some(Ok(commands)));
-      self.shared.emit(&session.events, ConnectionEvent::Opened);
+      self.shared.emit(&mut session, ConnectionEvent::Opened);
       session.gate.clone()
     };
     let (mut writer, mut reader) = transport.split();
@@ -101,6 +101,7 @@ impl DriverRunner {
         }
       };
       tokio::pin!(writes);
+      let mut delivery: Option<BoxFuture<'static, ()>> = None;
       loop {
         if self.shared.should_stop() {
           self.shared.begin_shutdown();
@@ -115,7 +116,15 @@ impl DriverRunner {
           break;
         }
         let incoming = tokio::select! {
-          incoming = reader.next() => incoming,
+          incoming = async {
+            // A lifecycle wakeup may cancel this branch. Retain the pending
+            // delivery and its original deadline across such wakeups.
+            if let Some(wait) = &mut delivery {
+              wait.await;
+              delivery = None;
+            }
+            reader.next().await
+          } => incoming,
           outcome = &mut writes => outcome,
           _ = self.shared.changed.notified() => continue,
           _ = wait_for_session_idle(idle) => continue,
@@ -131,12 +140,14 @@ impl DriverRunner {
           break;
         }
         match incoming {
-          Some(Ok(frame)) => self.shared.emit(
-            &session.events,
-            ConnectionEvent::Frame {
-              frame: Arc::new(frame),
-            },
-          ),
+          Some(Ok(frame)) => {
+            delivery = self.shared.emit(
+              &mut session,
+              ConnectionEvent::Frame {
+                frame: Arc::new(frame),
+              },
+            );
+          }
           Some(Err(error)) => {
             self.failed(&mut session, error, ConnectionFailure::Transport);
             break;
@@ -160,10 +171,8 @@ impl Drop for DriverRunner {
     // Includes abortion by the application and dropping an unpolled driver.
     self.shared.shutdown.store(true, Ordering::Release);
     self.shared.begin_shutdown();
-    let session = self.shared.session.lock().unwrap();
-    self
-      .shared
-      .emit(&session.events, ConnectionEvent::Cancelled);
+    let mut session = self.shared.session.lock().unwrap();
+    self.shared.emit(&mut session, ConnectionEvent::Cancelled);
     self.shared.backoff.set(BackoffState::Ready);
     self.shared.state.set(ConnectionState::Stopped);
   }
