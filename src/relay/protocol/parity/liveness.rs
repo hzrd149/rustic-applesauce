@@ -450,6 +450,8 @@ async fn relay_recovery_charges_each_failure_once_resets_on_open_and_stops_on_cl
 #[tokio::test]
 async fn relay_websocket_shares_one_receiver_and_releases_idle_and_long_keep_alive_sessions() {
   for keep_alive in [Duration::ZERO, SECOND * 60] {
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let received_close = closed.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/", listener.local_addr().unwrap());
     let (relay, driver) = Relay::websocket(
@@ -481,6 +483,7 @@ async fn relay_websocket_shares_one_receiver_and_releases_idle_and_long_keep_ali
       while let Some(Ok(Message::Text(text))) = socket.next().await {
         let message: Value = serde_json::from_str(text.as_ref()).unwrap();
         assert_eq!(message, json!(["CLOSE", "active"]));
+        received_close.notify_one();
       }
     });
     let interaction = async {
@@ -521,6 +524,9 @@ async fn relay_websocket_shares_one_receiver_and_releases_idle_and_long_keep_ali
         let mut status = relay.status();
         while status.next().await.unwrap().connected {}
       } else {
+        // Let the peer observe cleanup before explicit shutdown can cancel
+        // the queued CLOSE. The idle session has no such delivery guarantee.
+        closed.notified().await;
         assert!(relay.connected());
       }
       relay.close();
