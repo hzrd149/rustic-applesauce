@@ -29,7 +29,7 @@ export function accountPanel({ access, demo, feed, pubkey }) {
     el("p", "", el("strong", "", feed.owner.name || "Public profile"),
       access === "remote" ? " · Signed in with a remote signer" : " · Read only"),
     identifier(feed.owner.npub || pubkey),
-    el("small", "", "Signing out closes this feed in every tab. Saved notes stay in this browser."),
+    el("small", "", "Signing out closes this feed in all open windows. Saved notes stay on this device."),
     logout);
 }
 
@@ -125,6 +125,6 @@ export function aboutPanel() {
   show("About Outbox",
     el("p", "", "The feed reads your follows, looks up where each person publishes and selects relays to cover as many people as it can."),
     el("p", "", "Rustic Applesauce uses that selection for history and live notes. Choose a relay to see who it covers, or a note to see where it came from."),
-    el("p", "", "The feed reads up to 1,000 follows and shows the latest 250 public notes. Saved notes stay in this browser."),
+    el("p", "", "The feed reads up to 1,000 follows and shows the latest 250 public notes. Saved notes stay on this device."),
     source);
 }
