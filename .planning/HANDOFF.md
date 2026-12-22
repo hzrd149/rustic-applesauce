@@ -4,7 +4,7 @@
 
 [Quick task 261222-gz4](./quick/261222-gz4-iced-native-rust-outbox-desktop-app/261222-gz4-SUMMARY.md) records the Iced implementation and verification on `example/outbox-iced` based on PR #3 at `99cac3a`. Run `cargo run --locked --manifest-path examples/outbox_iced/Cargo.toml` or use `cargo test` with the same flags for the 51 deterministic tests. Add `-- --check` to the run command for an offline hidden-window check.
 
-The app uses Rust widgets and direct feed subscriptions. The reader clock re-enables photo requests for visible profiles after one minute for misses and 15 minutes for loaded photos. The only saved data is the theme and explicitly bookmarked public notes. The public session reached 744 follows and 250 notes. Keep the stack independent of Tauri and publish the app-rendered sign-in, feed and people views without account or signer details. Use [issue #4](https://github.com/hzrd149/rustic-applesauce/issues/4) for the separate signer subscription fix.
+The app uses Rust widgets and direct feed subscriptions. The reader retries missing photos after one minute and refreshes loaded photos after 15 minutes. It saves only the theme and explicitly bookmarked public notes. The public session reached 744 follows and 250 notes. [PR #6](https://github.com/hzrd149/rustic-applesauce/pull/6) includes the app-rendered sign-in, feed and people views. All 51 tests also passed against [PR #7](https://github.com/hzrd149/rustic-applesauce/pull/7), the separate signer subscription fix for [issue #4](https://github.com/hzrd149/rustic-applesauce/issues/4).
 
 ## Outbox social feed
 
