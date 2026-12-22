@@ -11,7 +11,7 @@ description = "A native Iced reader for the Rustic Applesauce outbox feed"
 [dependencies]
 rustic-applesauce = { path = "../.." }
 iced = { version = "0.14.0", default-features = false, features = [
-  "tokio", "tiny-skia", "x11", "wayland", "crisp", "advanced-shaping",
+  "tokio", "wgpu", "tiny-skia", "x11", "wayland", "crisp", "advanced-shaping",
   "qr_code", "svg", "image-without-codecs",
 ] }
 image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif"] }
@@ -39,3 +39,19 @@ tokio = { version = "1", features = ["test-util"] }
 parking_lot = "0.12"
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Optimize drawing and text layout without optimizing the whole dependency graph.
+[profile.dev.package.iced_wgpu]
+opt-level = 2
+
+[profile.dev.package.cosmic-text]
+opt-level = 2
+
+[profile.dev.package.tiny-skia]
+opt-level = 2
