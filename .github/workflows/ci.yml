@@ -75,7 +75,7 @@ jobs:
         run: OUTBOX_COVERAGE=1 node --test outbox/browser.test.mjs
 
   tauri:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 60
     defaults:
       run:
