@@ -307,7 +307,11 @@ setInterval(() => {
 // The browser only consumes snapshots. Discovery, history and live subscriptions
 // all run in Rust and end when the last EventSource goes away.
 const stream = new EventSource("/api/events");
+let leaving = false;
 function leaveFeed() {
+  // The logout response and the signed-out snapshot can arrive in either order.
+  if (leaving) return;
+  leaving = true;
   stream.close();
   location.replace("/");
 }

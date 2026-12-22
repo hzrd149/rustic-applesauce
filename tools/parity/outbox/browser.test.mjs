@@ -479,6 +479,30 @@ test("pasted bunker URLs, rejection, cancellation and expiry stay within the sig
   assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
 });
 
+test("sign-out redirects once when the live stream beats the HTTP response", async t => {
+  const { page, button } = await openFeed(t);
+  const origin = page.url();
+  let redirects = 0;
+  await page.route(origin, route => {
+    redirects++;
+    return route.fulfill({ status: 204 });
+  });
+  // Hold back the real POST response until the server has notified the tab
+  // over SSE. A 204 keeps this document alive to observe both callbacks.
+  const redirected = page.waitForResponse(origin);
+  await page.route("**/api/logout", async route => {
+    const response = await route.fetch();
+    await redirected;
+    await route.fulfill({ response });
+  });
+  await button(/^Account/).click();
+  await button("Sign out").click();
+  await redirected;
+  await page.locator('[data-action="logout"]:enabled').waitFor();
+  assert.equal(await page.evaluate(async () => (await fetch("/api/state")).json()), null);
+  assert.equal(redirects, 1);
+});
+
 // A 204 on the next document request leaves the previous page mounted. This
 // makes it possible to assert that the signer is closed before page teardown.
 test("sign-in and sign-out finish even when the next document fails to load", async t => {
