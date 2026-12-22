@@ -3,15 +3,141 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import test from "node:test";
-import { getPublicKey, nip19 } from "nostr-tools";
+import { fileURLToPath } from "node:url";
+import { getPublicKey, nip19, verifyEvent } from "nostr-tools";
 import { chromium } from "playwright";
 import { TestSigner, scan } from "./test-signer.mjs";
-import { collect } from "./coverage.mjs";
+import { collect, desktopReader } from "./coverage.mjs";
 
 const fixtureNpub = nip19.npubEncode(getPublicKey(new Uint8Array(32).fill(1)));
 
+// Exercise the production desktop module independently of an installed WebView.
+// The fake command boundary lets tests decide when Rust finishes each read.
+async function desktop(t) {
+  const browser = await chromium.launch();
+  const page = await browser.newPage();
+  const errors = [];
+  t.after(async () => {
+    try { await collect(page, { native: true }); }
+    finally { await browser.close(); }
+    assert.deepEqual(errors, []);
+  });
+  page.on("pageerror", error => errors.push(error.message));
+  await page.route("https://tauri.localhost/", route => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+  await page.route("https://tauri.localhost/reader.js", route => route.fulfill({ path: fileURLToPath(desktopReader) }));
+  await page.clock.install();
+  await page.coverage.startJSCoverage();
+  await page.goto("https://tauri.localhost/");
+  await page.evaluate(async () => {
+    window.calls = [];
+    window.__TAURI__ = { core: { invoke(command, args) {
+      calls.push([command, args]);
+      return window.reply(command, args);
+    } } };
+    window.reader = await import("/reader.js");
+  });
+  return page;
+}
+
+test("desktop commands keep login proofs and the clipboard separate from feed actions", async t => {
+  const page = await desktop(t);
+  const result = await page.evaluate(async key => {
+    window.reply = async command => {
+      if (command === "challenge") return "nonce";
+      if (command === "settings") throw "Invalid selection.";
+    };
+    await reader.profile(key);
+    await reader.fetchAvatar("profile-key");
+    const challenge = await reader.challenge();
+    await reader.login("Nostr proof");
+    await reader.copyText("public note ID");
+    const error = await reader.settings({ live: false }).catch(error => error.message);
+    await reader.retry();
+    await reader.logout();
+    return { origin: reader.origin, challenge, error, calls };
+  }, fixtureNpub);
+  assert.deepEqual(result, {
+    origin: "https://tauri.localhost", challenge: "nonce", error: "Invalid selection.",
+    calls: [
+      ["profile", { key: fixtureNpub }], ["avatar", { key: "profile-key" }],
+      ["challenge", undefined], ["login", { authorization: "Nostr proof" }],
+      ["plugin:clipboard-manager|write_text", { text: "public note ID" }], ["settings", { settings: { live: false } }],
+      ["retry", undefined], ["logout", undefined],
+    ],
+  });
+});
+
+test("desktop snapshots are pulled one at a time and late replies cannot reopen the feed", async t => {
+  const page = await desktop(t);
+  await page.evaluate(() => {
+    window.events = [];
+    window.reply = async command => {
+      if (command === "subscribe") return 0; // The first native token.
+      if (command === "next_snapshot") {
+        window.read = Promise.withResolvers();
+        return read.promise;
+      }
+    };
+    window.stopReading = reader.subscribe(value => events.push(value), () => events.push("offline"));
+  });
+  const check = () => page.evaluate(() => ({ events, calls }));
+  const start = ["subscribe", undefined], read = ["next_snapshot", { token: 0 }], end = ["unsubscribe", { token: 0 }];
+  assert.deepEqual(await check(), { events: [], calls: [start, read] });
+  await page.evaluate(() => read.resolve('{"notes":[1]}'));
+  assert.deepEqual(await check(), { events: [{ notes: [1] }], calls: [start, read, read] });
+  await page.evaluate(() => {
+    stopReading();
+    read.resolve("null");
+  });
+  assert.deepEqual(await check(), { events: [{ notes: [1] }], calls: [start, read, read, end] });
+});
+
+test("desktop retries release the old reader and page teardown cancels outstanding IPC", async t => {
+  const page = await desktop(t);
+  await page.evaluate(() => {
+    window.events = [];
+    window.reply = async command => {
+      if (command === "subscribe") return 1;
+      if (command === "next_snapshot") throw "lost";
+      if (command === "unsubscribe") throw "already closed";
+    };
+    window.start = () => reader.subscribe(value => events.push(value), () => events.push("offline"));
+    window.stopReading = start();
+  });
+  await page.evaluate(() => {
+    window.pending = Promise.withResolvers();
+    window.reply = command => command === "subscribe" ? pending.promise : Promise.resolve();
+  });
+  await page.clock.fastForward(2_000);
+  await page.evaluate(() => {
+    stopReading();
+    pending.resolve(2);
+  });
+  await page.evaluate(() => {
+    window.pending = Promise.withResolvers();
+    window.reply = async command => {
+      if (command === "subscribe") return 3;
+      if (command === "next_snapshot") return pending.promise;
+    };
+    start();
+  });
+  await page.evaluate(() => {
+    dispatchEvent(new Event("pagehide"));
+    pending.reject("closed");
+  });
+  await page.clock.fastForward(5_000);
+  assert.deepEqual(await page.evaluate(() => ({ events, calls })), {
+    events: ["offline"],
+    calls: [
+      ["subscribe", undefined], ["next_snapshot", { token: 1 }], ["unsubscribe", { token: 1 }],
+      ["subscribe", undefined], ["unsubscribe", { token: 2 }],
+      ["subscribe", undefined], ["next_snapshot", { token: 3 }], ["unsubscribe", { token: 3 }],
+    ],
+  });
+});
+
 // Each test owns a reader, including its signed sample network and relay settings.
-async function openFeed(t, { mobile = false, beforeLoad, signer, signedOut = false } = {}) {
+async function openFeed(t, { mobile = false, beforeLoad, signer, signedOut = false, native = false } = {}) {
   const server = spawn(process.env.CARGO || "cargo", [
     "run", "--locked", "--example", "outbox_feed", "--", "--port", "0", "--test-relays",
     ...signedOut ? [] : ["--pubkey", fixtureNpub],
@@ -21,7 +147,7 @@ async function openFeed(t, { mobile = false, beforeLoad, signer, signedOut = fal
   let browser, page;
   t.after(async () => {
     try {
-      if (page) await collect(page);
+      if (page) await collect(page, { native });
     } finally {
       await browser?.close();
       server.kill("SIGINT");
@@ -49,6 +175,7 @@ async function openFeed(t, { mobile = false, beforeLoad, signer, signedOut = fal
     errors.push("Unexpected request to " + url);
     return route.abort();
   });
+  if (native) await page.route("**/reader.js", route => route.fulfill({ path: fileURLToPath(desktopReader) }));
   await page.routeWebSocket("**/*", socket => {
     if (signer) return signer.accept(socket);
     errors.push("The browser tried to open a relay socket " + socket.url());
@@ -503,6 +630,49 @@ test("bookmarks and themes tolerate unavailable browser storage", async t => {
   await button("Remove from saved").waitFor();
 });
 
+test("Sigport signs the desktop audience once and ignores a cancelled IPC challenge", async t => {
+  const signer = new TestSigner();
+  const { page, button } = await openFeed(t, {
+    signedOut: true, native: true, signer,
+    beforeLoad: () => {
+      window.__TAURI__ = { core: { async invoke(command, args) {
+        if (command === "challenge") {
+          if (window.pending) return "ab".repeat(32);
+          window.pending = Promise.withResolvers();
+          return pending.promise;
+        }
+        if (command === "login") return window.proof = args.authorization;
+        throw Error("Unexpected desktop command");
+      } } };
+    },
+  });
+  const requests = [];
+  page.on("request", r => { if (r.method() === "POST") requests.push(r.url()); });
+  async function connect() {
+    await button("Connect remote signer").click();
+    await page.locator("#code").fill(signer.bunker);
+    await button("Connect").click();
+  }
+  await connect();
+  await page.waitForFunction(() => !!window.pending);
+  await button("Back").click();
+  await page.evaluate(() => pending.resolve("cd".repeat(32)));
+  // Keep the login document mounted so we can inspect the proof after redirect.
+  await page.route(page.url(), route => route.fulfill({ status: 204 }));
+  const redirect = page.waitForResponse(page.url());
+  await connect();
+  await redirect;
+  const proof = await page.evaluate(() => window.proof);
+  assert.match(proof, /^Nostr /);
+  const event = JSON.parse(Buffer.from(proof.slice(6), "base64").toString("utf8"));
+  assert.ok(verifyEvent(event));
+  assert.deepEqual(event.tags, [
+    ["u", "https://tauri.localhost/api/login"], ["method", "POST"], ["challenge", "ab".repeat(32)],
+  ]);
+  assert.deepEqual(signer.calls, ["connect", "get_public_key", "connect", "get_public_key", "sign_event"]);
+  assert.deepEqual(requests, []);
+});
+
 test("Sigport QR pairing requests one sign-in proof and follows the signing identity", async t => {
   const signer = new TestSigner();
   const { page, button, notes, dialog } = await openFeed(t, { signedOut: true, signer });
@@ -571,9 +741,16 @@ test("pasted bunker URLs, rejection, cancellation and expiry stay within the sig
   });
   await copy.click();
   await page.getByText(/Couldn’t copy/).waitFor();
-  for (const bad of ["nsec1secret", signer.bunker.replace("wss:", "ws:")]) {
+  for (const bad of ["nsec1secret", signer.bunker.replace("wss:", "ws:"), signer.bunker.replace("wss:", "bad")]) {
     await code.fill(bad);
-    await button("Connect").click();
+    // macOS 14 shipped without URL.parse. Restore it for Playwright's own WebSocket mock.
+    await page.evaluate(() => {
+      const parse = URL.parse;
+      try {
+        delete URL.parse;
+        document.querySelector("#bunker").requestSubmit();
+      } finally { URL.parse = parse; }
+    });
     await page.getByText(/Use a bunker/).waitFor();
     assert.equal(await code.inputValue(), "");
   }

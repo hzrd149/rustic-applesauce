@@ -1,5 +1,6 @@
 import { icon } from "./icons.js";
 import { readonly, remote, RelayPool, encode } from "./sigport.mjs";
+import * as reader from "./reader.js";
 
 const $ = selector => document.querySelector(selector);
 for (const node of document.querySelectorAll("[data-icon]")) node.replaceWith(icon(node.dataset.icon));
@@ -8,12 +9,6 @@ document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: dark
 function message(text, error = false) {
   $("#message").textContent = text;
   $("#message").classList.toggle("error", error);
-}
-
-async function post(path, options = {}) {
-  const response = await fetch("/api/" + path, { method: "POST", ...options });
-  if (!response.ok) throw Error("Sign-in failed");
-  return response.text();
 }
 
 $("#readonly").onsubmit = async event => {
@@ -31,7 +26,7 @@ $("#readonly").onsubmit = async event => {
   }
   $("#readonly button").disabled = $("#remote").disabled = true;
   try {
-    await post("profile", { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key }) });
+    await reader.profile(key);
     location.replace("/");
   } catch {
     $("#readonly button").disabled = $("#remote").disabled = false;
@@ -51,17 +46,18 @@ function drawPairingCode(uri) {
 
 async function proveIdentity(account, signal) {
   message("Approve the sign-in request in your signer.");
-  const challenge = await post("challenge", { signal });
+  const challenge = await reader.challenge(signal);
+  signal.throwIfAborted();
   const event = await account.signer.signEvent({
     kind: 27235,
     created_at: Math.floor(Date.now() / 1000),
     content: "",
-    tags: [["u", location.origin + "/api/login"], ["method", "POST"], ["challenge", challenge]],
+    tags: [["u", reader.origin + "/api/login"], ["method", "POST"], ["challenge", challenge]],
   });
   signal.throwIfAborted();
   if (event.pubkey !== account.pubkey) throw Error("Unexpected signer");
   const authorization = "Nostr " + btoa(JSON.stringify(event));
-  await post("login", { signal, headers: { Authorization: authorization } });
+  await reader.login(authorization, signal);
 }
 
 let attempt;
@@ -95,7 +91,7 @@ async function connect(code) {
   attempt = new AbortController();
   const { signal } = attempt;
   const pool = new RelayPool();
-  const view = remote({ pool, kinds: [27235], apps: false }).view({ name: "Outbox", url: location.origin });
+  const view = remote({ pool, kinds: [27235], apps: false }).view({ name: "Outbox", url: reader.origin });
   let account;
   const timer = setTimeout(() => {
     back();
@@ -118,7 +114,7 @@ async function connect(code) {
       $("#pair").hidden = false;
       $("#copy").onclick = async () => {
         try {
-          await navigator.clipboard.writeText(pairing.uri);
+          await reader.copyText(pairing.uri);
           message("Pairing link copied. Only share it with your signer.");
         } catch { message("Couldn’t copy the link. Scan the code instead.", true); }
       };
@@ -128,6 +124,7 @@ async function connect(code) {
     signal.throwIfAborted();
     $("#pair").hidden = $("#bunker").hidden = true;
     await proveIdentity(account, signal);
+    signal.throwIfAborted();
     stopPairing();
     location.replace("/");
   } catch {
@@ -140,14 +137,20 @@ async function connect(code) {
   }
 }
 
+// URL.parse is missing on older system WebViews.
+function parseURL(value) {
+  try { return new URL(value); }
+  catch { return null; }
+}
+
 $("#bunker").onsubmit = event => {
   event.preventDefault();
   const code = $("#code").value.trim();
   $("#code").value = "";
-  const url = URL.parse(code);
+  const url = parseURL(code);
   const relays = url?.searchParams.getAll("relay");
   if (!/^bunker:\/\/[a-f0-9]{64}\?/i.test(code) || !relays?.length || relays.length > 5 ||
-      !relays.every(relay => URL.parse(relay)?.protocol === "wss:")) {
+      !relays.every(relay => parseURL(relay)?.protocol === "wss:")) {
     return message("Use a bunker:// link with a secure wss:// relay.", true);
   }
   connect(code);

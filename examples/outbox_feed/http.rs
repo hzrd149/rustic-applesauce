@@ -1,6 +1,6 @@
-//! One local reader, shared by every browser tab.
+//! Serve the shared reader over loopback HTTP and server-sent events.
 
-use std::{convert::Infallible, io, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{convert::Infallible, io, net::Ipv4Addr, sync::Arc};
 
 use axum::{
   Json, Router,
@@ -14,19 +14,14 @@ use axum::{
   },
   routing::{get, post},
 };
-use serde::{Deserialize, Serialize};
-use tokio::{
-  net::TcpListener,
-  sync::{Notify, watch},
-};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use tokio::net::TcpListener;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-  auth::Challenges,
-  avatars::Avatars,
-  feed,
-  fixture::Fixture,
-  model::{Settings, Snapshot, Source, public_relays, read_only_key},
+  model::Settings,
+  reader::{App, ReaderError},
   web,
 };
 
@@ -46,185 +41,6 @@ pub async fn serve(app: Arc<App>, port: u16) -> io::Result<Server> {
     _http: AbortOnDropHandle::new(tokio::spawn(axum::serve(socket, routes).into_future())),
     _driver: AbortOnDropHandle::new(tokio::spawn(app.drive())),
   })
-}
-
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum Access {
-  ReadOnly,
-  Remote,
-}
-
-struct Reader {
-  source: Source,
-  access: Access,
-  avatars: Avatars,
-  settings: watch::Sender<Settings>,
-  snapshots: watch::Sender<Snapshot>,
-}
-
-// Serialize straight from the watch borrows, without cloning every profile,
-// note and relay allocation for each open tab.
-#[derive(Serialize)]
-struct View<'a> {
-  demo: bool,
-  access: Access,
-  pubkey: &'a str,
-  allowed: &'a [String],
-  settings: &'a Settings,
-  feed: &'a Snapshot,
-}
-
-impl Reader {
-  fn new(source: Source, access: Access) -> Arc<Self> {
-    Arc::new(Self {
-      access,
-      avatars: Avatars::default(),
-      settings: watch::Sender::new(Settings::new(&source)),
-      snapshots: watch::Sender::new(Snapshot {
-        loading: true,
-        ..Default::default()
-      }),
-      source,
-    })
-  }
-
-  fn view(&self, demo: bool) -> String {
-    serde_json::to_string(&View {
-      demo,
-      access: self.access,
-      pubkey: &self.source.pubkey,
-      allowed: &self.source.allowed,
-      settings: &self.settings.borrow(),
-      feed: &self.snapshots.borrow(),
-    })
-    .expect("reader state contains only JSON-compatible fields")
-  }
-}
-
-pub struct App {
-  pub fixture: Option<Fixture>,
-  public_relays: Vec<String>,
-  current: watch::Sender<Option<Arc<Reader>>>,
-  challenges: Challenges,
-  opened: Notify,
-}
-
-impl App {
-  pub fn new(
-    fixture: Option<Fixture>,
-    key: Option<&str>,
-    extra: Vec<String>,
-  ) -> Result<Arc<Self>, &'static str> {
-    let app = Arc::new(Self {
-      fixture,
-      public_relays: public_relays(extra)?,
-      current: watch::Sender::new(None),
-      challenges: Challenges::default(),
-      opened: Notify::new(),
-    });
-    if let Some(key) = key {
-      let reader = app.reader(read_only_key(key)?, Access::ReadOnly);
-      app.current.send_replace(Some(reader));
-    }
-    Ok(app)
-  }
-
-  fn reader(&self, pubkey: String, access: Access) -> Arc<Reader> {
-    let source = match &self.fixture {
-      Some(fixture) => Source {
-        pubkey,
-        ..fixture.source.clone()
-      },
-      None => Source::public(pubkey, &self.public_relays),
-    };
-    Reader::new(source, access)
-  }
-
-  // Only metadata in this reader can name an image host. A client supplies
-  // a profile key, never a URL. Release both watch borrows before network I/O.
-  pub async fn avatar(&self, key: &str) -> Option<String> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-
-    let current = self.current.subscribe();
-    let reader = current.borrow().clone()?;
-    let url = {
-      let snapshot = reader.snapshots.borrow();
-      std::iter::once(&snapshot.owner)
-        .chain(&snapshot.people)
-        .find(|person| person.pubkey == key)?
-        .picture
-        .clone()?
-    };
-    let png = reader.avatars.load(&url).await?;
-    // Discard a delayed result if the reader signed out or switched profiles.
-    (!current.has_changed().unwrap_or(true))
-      .then(|| format!("data:image/png;base64,{}", STANDARD.encode(png)))
-  }
-
-  // Serialize the proof check and session swap with logout. A late signature
-  // cannot reopen a reader after another tab has ended the session.
-  fn sign_in(&self, access: Access, identify: impl FnOnce() -> Option<String>) -> Update {
-    let changed = self.current.send_if_modified(|current| {
-      let Some(pubkey) = identify() else {
-        return false;
-      };
-      self.challenges.clear();
-      *current = Some(self.reader(pubkey, access));
-      true
-    });
-    if changed {
-      Ok(StatusCode::NO_CONTENT)
-    } else {
-      Err((
-        StatusCode::UNAUTHORIZED,
-        "Invalid or expired sign-in proof.",
-      ))
-    }
-  }
-
-  // Only an open event stream creates relay demand. Closing the last tab
-  // closes the watch channel observed by feed::run, which releases the pool.
-  async fn drive(self: Arc<Self>) {
-    let mut current = self.current.subscribe();
-    loop {
-      self.opened.notified().await;
-      let Some(reader) = current
-        .borrow_and_update()
-        .clone()
-        .filter(|r| r.snapshots.receiver_count() > 0)
-      else {
-        continue;
-      };
-      let run = feed::run(
-        reader.source.clone(),
-        reader.settings.subscribe(),
-        reader.snapshots.clone(),
-      );
-      let mut tick = tokio::time::interval(Duration::from_secs(90));
-      tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-      tick.tick().await;
-      tokio::pin!(run);
-      loop {
-        tokio::select! {
-          _ = current.changed() => break,
-          result = &mut run => {
-            if let Err(error) = result {
-              reader.snapshots.send_modify(|s| {
-                s.loading = false;
-                s.error = Some(error.to_string());
-              });
-            }
-            break;
-          }
-          // The sample network keeps publishing while live reads are paused.
-          _ = tick.tick(), if self.fixture.is_some() => {
-            self.fixture.as_ref().expect("offline relay network").post().await;
-          }
-        }
-      }
-    }
-  }
 }
 
 fn router(app: Arc<App>, address: std::net::SocketAddr) -> Router {
@@ -272,7 +88,7 @@ fn router(app: Arc<App>, address: std::net::SocketAddr) -> Router {
 }
 
 async fn home(State(app): State<Arc<App>>) -> impl IntoResponse {
-  if app.current.borrow().is_some() {
+  if app.is_signed_in() {
     Html(include_str!("web/index.html")).into_response()
   } else {
     (
@@ -284,13 +100,7 @@ async fn home(State(app): State<Arc<App>>) -> impl IntoResponse {
 }
 
 async fn state(State(app): State<Arc<App>>) -> impl IntoResponse {
-  (
-    [(header::CONTENT_TYPE, "application/json")],
-    app.current.borrow().as_ref().map_or_else(
-      || "null".to_owned(),
-      |reader| reader.view(app.fixture.is_some()),
-    ),
-  )
+  ([(header::CONTENT_TYPE, "application/json")], app.state())
 }
 
 async fn avatar(
@@ -307,47 +117,27 @@ async fn avatar(
   app.avatar(&key).await.ok_or(StatusCode::NOT_FOUND)
 }
 
-// Send complete snapshots. A slow or reconnected browser only needs the
-// latest one, so it never enqueues every intermediate event from a busy relay.
 async fn events(State(app): State<Arc<App>>) -> impl IntoResponse {
-  let updates = async_stream::stream! {
-    let mut current = app.current.subscribe();
-    loop {
-      let active = current.borrow_and_update().clone();
-      let Some(reader) = active else {
-        yield Ok::<_, Infallible>(Event::default().data("null"));
-        let _ = current.changed().await;
-        continue;
-      };
-      let mut snapshots = reader.snapshots.subscribe();
-      let mut settings = reader.settings.subscribe();
-      app.opened.notify_one();
-      loop {
-        yield Ok::<_, Infallible>(Event::default().data(reader.view(app.fixture.is_some())));
-        tokio::select! {
-          _ = current.changed() => break,
-          _ = snapshots.changed() => {},
-          _ = settings.changed() => {},
-        }
-        // Coalesce bursts during backfill without delaying the first frame.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        snapshots.mark_unchanged();
-        settings.mark_unchanged();
-      }
-    }
-  };
+  let updates = app
+    .updates()
+    .map(|view| Ok::<_, Infallible>(Event::default().data(view)));
   Sse::new(updates).keep_alive(KeepAlive::default())
 }
 
-type Update = Result<StatusCode, (StatusCode, &'static str)>;
+type Update = Result<StatusCode, ReaderError>;
 
-const SIGNED_OUT: (StatusCode, &str) = (StatusCode::UNAUTHORIZED, "Sign in first.");
+impl IntoResponse for ReaderError {
+  fn into_response(self) -> axum::response::Response {
+    match self {
+      Self::Invalid(message) => (StatusCode::BAD_REQUEST, message),
+      Self::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message),
+    }
+    .into_response()
+  }
+}
 
 async fn settings(State(app): State<Arc<App>>, Json(value): Json<Settings>) -> Update {
-  let current = app.current.borrow();
-  let reader = current.as_ref().ok_or(SIGNED_OUT)?;
-  value.validate(&reader.source).map_err(invalid)?;
-  reader.settings.send_replace(value);
+  app.settings(value)?;
   Ok(StatusCode::NO_CONTENT)
 }
 
@@ -358,50 +148,39 @@ struct Profile {
 }
 
 async fn profile(State(app): State<Arc<App>>, Json(value): Json<Profile>) -> Update {
-  let pubkey = read_only_key(&value.key).map_err(invalid)?;
-  app.sign_in(Access::ReadOnly, || Some(pubkey))
+  app.profile(&value.key)?;
+  Ok(StatusCode::NO_CONTENT)
 }
 
 async fn challenge(State(app): State<Arc<App>>) -> String {
-  app.challenges.issue()
+  app.challenge()
 }
 
 async fn login(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Update {
   if uri.query().is_some() || !body.is_empty() {
-    return Err(invalid("Sign-in requires an empty POST to /api/login."));
+    return Err(ReaderError::Invalid(
+      "Sign-in requires an empty POST to /api/login.",
+    ));
   }
   // The middleware has matched Host to the listener's exact loopback address.
   let host = headers[header::HOST].to_str().expect("validated Host");
   let url = format!("http://{host}/api/login");
-  app.sign_in(Access::Remote, || {
-    let header = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    app.challenges.verify(header, &url)
-  })
+  let authorization = headers
+    .get(header::AUTHORIZATION)
+    .and_then(|header| header.to_str().ok())
+    .unwrap_or_default();
+  app.login(authorization, &url)?;
+  Ok(StatusCode::NO_CONTENT)
 }
 
 async fn logout(State(app): State<Arc<App>>) -> StatusCode {
-  app.current.send_modify(|current| {
-    app.challenges.clear();
-    *current = None;
-  });
+  app.logout();
   StatusCode::NO_CONTENT
 }
 
 async fn retry(State(app): State<Arc<App>>) -> Update {
-  let restarted = app.current.send_if_modified(|current| {
-    let Some(reader) = current else { return false };
-    let next = Reader::new(reader.source.clone(), reader.access);
-    next.settings.send_replace(reader.settings.borrow().clone());
-    *reader = next;
-    true
-  });
-  restarted
-    .then_some(StatusCode::NO_CONTENT)
-    .ok_or(SIGNED_OUT)
-}
-
-fn invalid(message: &'static str) -> (StatusCode, &'static str) {
-  (StatusCode::BAD_REQUEST, message)
+  app.retry()?;
+  Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

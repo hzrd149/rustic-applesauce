@@ -1,4 +1,5 @@
 import { icon } from "./icons.js";
+import * as reader from "./reader.js";
 import { el, button, avatar, clearAvatars, networkPanel, followingPanel, noteCard, personRow, hasMedia, relative } from "./view.js";
 import { accountPanel, settingsPanel, notePanel, personPanel, relayPanel, photoPanel, aboutPanel } from "./panels.js";
 
@@ -221,15 +222,8 @@ function search(term) {
   renderItems();
 }
 
-async function post(endpoint, data) {
-  const response = await fetch("/api/" + endpoint, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
-  });
-  if (!response.ok) throw Error(await response.text() || "Could not update the feed.");
-}
-
 function update(fields) {
-  return post("settings", { ...state.settings, ...fields });
+  return reader.settings({ ...state.settings, ...fields });
 }
 
 dialog.addEventListener("submit", async event => {
@@ -270,15 +264,15 @@ const actions = {
   new() { selectFilter(filter); window.scrollTo(0, 0); },
   save: toggleSaved,
   async copy(text, node) {
-    await navigator.clipboard.writeText(text);
+    await reader.copyText(text);
     if (dialog.open) { node.replaceChildren("Copied", icon("copy")); }
     else toast("Note ID copied");
   },
   live: () => update({ live: !state.settings.live }),
   more: () => update({ days: state.settings.days === 1 ? 3 : 7 }),
-  retry: () => post("retry", {}),
+  retry: reader.retry,
   async logout() {
-    await post("logout", {});
+    await reader.logout();
     leaveFeed();
   },
 };
@@ -317,20 +311,17 @@ setInterval(() => {
   for (const time of document.querySelectorAll("time")) time.textContent = relative(Number(time.dataset.time));
 }, 30_000);
 
-// The browser only consumes snapshots. Discovery, history and live subscriptions
-// all run in Rust and end when the last EventSource goes away.
-const stream = new EventSource("/api/events");
 let leaving = false;
 function leaveFeed() {
   // The logout response and the signed-out snapshot can arrive in either order.
   if (leaving) return;
   leaving = true;
-  stream.close();
+  stopReading();
   clearAvatars();
   location.replace("/");
 }
-stream.onmessage = event => {
-  const next = JSON.parse(event.data);
+
+function showSnapshot(next) {
   if (!next) return leaveFeed();
   const switched = state && savedKey(state) !== savedKey(next);
   if (!state || switched) {
@@ -354,9 +345,13 @@ stream.onmessage = event => {
   }
   if (!readThrough && !state.feed.loading) readThrough = state.feed.notes[0]?.created_at || 0;
   render();
-};
-stream.onerror = () => {
+}
+
+function disconnected() {
   offline = true;
   if (state) render();
   else $("#status").textContent = "Couldn’t reach the reader. Trying again…";
-};
+}
+
+// Discovery, history and live subscriptions run in Rust while there is demand.
+const stopReading = reader.subscribe(showSnapshot, disconnected);

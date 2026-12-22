@@ -4,11 +4,11 @@ milestone: v0.1.0
 current_phase: 2
 current_phase_name: Demand-Driven WebSocket Lifecycle
 status: planning
-stopped_at: "Public profile photos verified for PR #3. Phase planning is unchanged."
-last_updated: "2026-12-22T11:41:36.119Z"
+stopped_at: "Packaged and verified the Tauri Outbox app on top of PR #3. Phase planning is unchanged."
+last_updated: "2026-12-22T11:55:27.000Z"
 last_activity: 2026-12-22
-last_activity_desc: "Quick task 261222-h9d completed, public profile photos verified in PR #3"
-state_head: 07318eba31fd23c1866164665db2bba739502aec
+last_activity_desc: "Quick task 261222-gyz completed, Tauri desktop reader verified"
+state_head: f1cb29377afc54dbbf281f36add2c61e28f33ade
 progress:
   total_phases: 5
   completed_phases: 4
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 Phase: 2 — Demand-Driven WebSocket Lifecycle
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-22 — Quick task 261222-h9d completed, public profile photos verified in PR #3
+Last activity: 2026-12-22 — Quick task 261222-gyz completed, Tauri desktop reader verified
 
 Progress: [████████░░] 80%
 
@@ -182,3 +182,4 @@ Resume file: .planning/HANDOFF.md
 | 261222-0qb | Build and verify the outbox feed example in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) on top of #2 | 2026-12-22 |
 | 261222-35t | Add Sigport remote sign-in, read-only npub access and verify real public feeds for [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
 | 261222-h9d | Show real profile photos for the shared Outbox reader in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
+| 261222-gyz | Build and verify the Tauri desktop example on top of #3 | 2026-12-22 |

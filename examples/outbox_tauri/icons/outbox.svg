@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="sky" x2="0.28" y2="1">
+      <stop stop-color="#75acff"/><stop offset="0.52" stop-color="#396aff"/><stop offset="1" stop-color="#2145ce"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#d6edff"/><stop offset="1" stop-color="#5172de"/>
+    </linearGradient>
+    <linearGradient id="wing" x2=".18" y2="1">
+      <stop stop-color="white"/><stop offset="1" stop-color="#cadcff"/>
+    </linearGradient>
+  </defs>
+  <rect x="76" y="76" width="872" height="872" rx="202" fill="url(#sky)"/>
+  <rect x="80" y="80" width="864" height="864" rx="198" fill="none" stroke="url(#edge)" stroke-width="8" opacity=".7"/>
+  <g transform="translate(165 165) scale(17.5)">
+    <path d="M1 15 38 3 19 24 6 22z" fill="#fff"/>
+    <path d="m13 20 25-17-20 33z" fill="#a3befa"/>
+    <path d="m18 25 6 4-6 7z" fill="#5379da"/>
+    <path d="M18 25 38 3 29 34Z" fill="url(#wing)"/>
+  </g>
+</svg>

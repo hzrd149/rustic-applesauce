@@ -1,11 +1,14 @@
 use super::*;
 use crate::{
   check::{until, views},
-  fixture, sample,
+  fixture,
+  model::public_relays,
+  sample,
 };
 use reqwest::{Client, Response};
 use rustic_applesauce::helpers::{ProfilePointer, nprofile_encode, npub_encode};
 use serde_json::{Value, json};
+use std::time::Duration;
 use tokio::time::timeout;
 
 struct Browser {
@@ -64,10 +67,9 @@ async fn portraits_only_resolve_profiles_visible_to_the_current_reader() {
   let blocked = "44".repeat(32);
   let npub = npub_encode(&owner).unwrap();
   let app = App::new(None, Some(&npub), vec![]).unwrap();
-  let reader = app.current.borrow().clone().unwrap();
   let url = "https://avatars.example.org/portrait.png";
-  reader.avatars.seed(url, vec![1, 2, 3]);
-  reader.snapshots.send_modify(|snapshot| {
+  app.seed_avatar(url, vec![1, 2, 3]);
+  app.snapshots().send_modify(|snapshot| {
     snapshot.owner = Person {
       pubkey: owner.clone(),
       picture: Some(url.to_owned()),
@@ -122,7 +124,7 @@ async fn portraits_only_resolve_profiles_visible_to_the_current_reader() {
         StatusCode::NOT_FOUND
       );
     }
-    assert_eq!(reader.snapshots.receiver_count(), 0);
+    assert_eq!(app.snapshots().receiver_count(), 0);
     assert_eq!(
       browser.post("logout", &json!({})).await,
       StatusCode::NO_CONTENT
@@ -142,6 +144,7 @@ async fn embedded_assets_are_same_origin_and_static_reads_create_no_relay_demand
     for (path, mime) in [
       ("/", "text/html"),
       ("/app.js", "text/javascript"),
+      ("/reader.js", "text/javascript"),
       ("/login.js", "text/javascript"),
       ("/login.css", "text/css"),
       ("/sigport.mjs", "text/javascript"),
@@ -183,16 +186,7 @@ async fn embedded_assets_are_same_origin_and_static_reads_create_no_relay_demand
       let response = request.json(&json!({"key":null})).send().await.unwrap();
       assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
-    assert_eq!(
-      app
-        .current
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .snapshots
-        .receiver_count(),
-      0
-    );
+    assert_eq!(app.snapshots().receiver_count(), 0);
     app.fixture.as_ref().unwrap().idle().await;
   })
   .await;
@@ -219,10 +213,8 @@ async fn bad_settings_do_not_change_limits_or_admit_arbitrary_relays() {
         StatusCode::BAD_REQUEST
       );
     }
-    assert_eq!(
-      *app.current.borrow().as_ref().unwrap().settings.borrow(),
-      initial
-    );
+    let view: Value = browser.get("/api/state").await.json().await.unwrap();
+    assert_eq!(view["settings"], json!(initial));
     assert_eq!(
       browser.post("profile", &json!({"unknown":1})).await,
       StatusCode::UNPROCESSABLE_ENTITY
@@ -253,7 +245,10 @@ async fn read_only_accepts_only_public_npubs_and_uses_operator_relays() {
   let npub = npub_encode(&key).unwrap();
   let options = vec!["wss://OTHER.example".into(), "wss://other.example/".into()];
   let app = App::new(None, Some(&npub), options).unwrap();
-  assert_eq!(app.current.borrow().as_ref().unwrap().source.pubkey, key);
+  assert_eq!(
+    serde_json::from_str::<Value>(&app.state()).unwrap()["pubkey"],
+    key
+  );
   with_server(app, async |browser| {
     for input in [&key, &nprofile_encode(&profile).unwrap()] {
       assert_eq!(
@@ -319,16 +314,16 @@ async fn tabs_share_one_feed_and_reconnect_with_history_after_the_last_reader_le
     .await;
     drop(other);
 
-    let former = app.current.borrow().clone().unwrap();
+    let former = app.snapshots();
     assert_eq!(
       browser.post("retry", &json!({})).await,
       StatusCode::NO_CONTENT
     );
-    former.snapshots.closed().await;
+    former.closed().await;
     until(&mut tab, |v| populated(v) && v["settings"]["days"] == 7).await;
     drop(tab);
-    let reader = app.current.borrow().clone().unwrap();
-    reader.snapshots.closed().await;
+    let reader = app.snapshots();
+    reader.closed().await;
     app.fixture.as_ref().unwrap().idle().await;
     app.fixture.as_ref().unwrap().post().await;
     let mut returning = views(browser.get("/api/events").await);
@@ -361,19 +356,12 @@ async fn missing_follows_are_reported_to_the_browser() {
 async fn a_disconnected_first_tab_does_not_consume_the_next_tabs_demand() {
   let app = local(fixture::start().await.unwrap());
   // The TCP client can leave after subscribing but before the driver wakes.
-  app.opened.notify_one();
+  let mut first = Box::pin(app.updates());
+  first.next().await.unwrap();
+  drop(first);
   let server = serve(app.clone(), 0).await.unwrap();
   tokio::task::yield_now().await;
-  assert_eq!(
-    app
-      .current
-      .borrow()
-      .as_ref()
-      .unwrap()
-      .snapshots
-      .receiver_count(),
-    0
-  );
+  assert_eq!(app.snapshots().receiver_count(), 0);
   let browser = Browser {
     client: Client::builder().no_proxy().build().unwrap(),
     url: server.url.clone(),
@@ -444,13 +432,13 @@ async fn the_reader_starts_signed_out_and_logout_stops_every_tab() {
         .unwrap()
         .contains("/app.js")
     );
-    let reader = app.current.borrow().clone().unwrap();
+    let reader = app.snapshots();
     assert_eq!(
       browser.post("logout", &json!({})).await,
       StatusCode::NO_CONTENT
     );
     until(&mut tab, Value::is_null).await;
-    reader.snapshots.closed().await;
+    reader.closed().await;
     app.fixture.as_ref().unwrap().idle().await;
   })
   .await;
