@@ -16,7 +16,7 @@ use futures_util::{Future, Sink, SinkExt, Stream, StreamExt};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -330,6 +330,13 @@ impl ConstructionBackoff {
     }
   }
 
+  fn lock_memory(&self) -> MutexGuard<'_, BackoffMemory> {
+    self
+      .memory
+      .lock()
+      .expect("connection backoff state poisoned")
+  }
+
   /// Waits until construction is allowed, rechecking authoritative state.
   pub async fn wait(&self) {
     loop {
@@ -343,7 +350,7 @@ impl ConstructionBackoff {
 
   /// Records a classified failure and advances the deterministic bounded delay.
   pub fn record_failure(&self, _failure: ConnectionFailure) {
-    let mut memory = self.memory.lock().unwrap();
+    let mut memory = self.lock_memory();
     memory.failed_attempts = memory.failed_attempts.saturating_add(1);
     // Keep the relative delay even when it exceeds the range of Instant.
     memory.cooldown = Some((Instant::now(), self.config.delay(memory.failed_attempts)));
@@ -352,12 +359,12 @@ impl ConstructionBackoff {
 
   /// Starts stability accounting without erasing prior failure history.
   pub fn record_open(&self) {
-    self.memory.lock().unwrap().opened_at = Some(Instant::now());
+    self.lock_memory().opened_at = Some(Instant::now());
   }
 
   /// Applies the stable-session reset if the same open interval survived.
   pub fn refresh_stability(&self) {
-    let mut memory = self.memory.lock().unwrap();
+    let mut memory = self.lock_memory();
     if memory
       .opened_at
       .is_some_and(|opened| Instant::now().duration_since(opened) >= self.stable_interval)
@@ -369,15 +376,13 @@ impl ConstructionBackoff {
 
   /// Returns the accumulated classified failure count.
   pub fn failed_attempts(&self) -> u32 {
-    self.memory.lock().unwrap().failed_attempts
+    self.lock_memory().failed_attempts
   }
 
   /// Returns the time remaining before requested construction may proceed.
   pub fn remaining_cooldown(&self) -> Duration {
     self
-      .memory
-      .lock()
-      .unwrap()
+      .lock_memory()
       .cooldown
       .map(|(started, delay)| delay.saturating_sub(started.elapsed()))
       .unwrap_or_default()
@@ -573,8 +578,13 @@ struct ManagerState {
 }
 
 impl ManagerState {
+  fn lock_session(&self) -> MutexGuard<'_, Session> {
+    // A panic during a transition can leave demand and the session gate out of sync.
+    self.session.lock().expect("connection session poisoned")
+  }
+
   fn has_demand(&self) -> bool {
-    self.session.lock().unwrap().demand != 0
+    self.lock_session().demand != 0
   }
 
   fn should_stop(&self) -> bool {
@@ -624,7 +634,7 @@ impl ManagerState {
   fn retire_if_idle(&self) -> bool {
     // Demand may have returned or started a new keep-alive period while
     // the driver was waking up for the previous deadline.
-    let mut session = self.session.lock().unwrap();
+    let mut session = self.lock_session();
     if session.demand == 0
       && matches!(self.state.get(), ConnectionState::KeepingAlive { until } if until <= Instant::now())
     {
@@ -645,7 +655,7 @@ impl ManagerState {
   }
 
   fn begin_shutdown(&self) {
-    let session = self.session.lock().unwrap();
+    let session = self.lock_session();
     if self.state.get() != ConnectionState::ShuttingDown {
       self.state.set(ConnectionState::ShuttingDown);
       session.gate.set(Some(Err(LeaseSendError::DriverStopped)));
@@ -661,7 +671,7 @@ impl ManagerState {
     ConnectionLease {
       shared: self.clone(),
       gate: session.gate.clone(),
-      commands: Mutex::new(None),
+      commands: OnceLock::new(),
     }
   }
 }
@@ -704,13 +714,13 @@ impl ManagedSocket {
 
   /// Acquires connection demand without subscribing to incoming events.
   pub fn lease(&self) -> ConnectionLease {
-    let mut session = self.shared.session.lock().unwrap();
+    let mut session = self.shared.lock_session();
     self.shared.acquire(&mut session)
   }
 
   /// Subscribes to one finite session and holds demand until the stream drops.
   pub fn subscribe(&self) -> SocketEvents {
-    let mut session = self.shared.session.lock().unwrap();
+    let mut session = self.shared.lock_session();
     SocketEvents {
       inner: session.events.subscribe(),
       lease: self.shared.acquire(&mut session),
@@ -736,7 +746,7 @@ impl ManagedSocket {
   /// write acknowledgement. This is intended for best-effort cleanup from a
   /// stream's `Drop` implementation.
   pub fn try_send(&self, frame: SocketFrame) -> Result<(), LeaseSendError> {
-    let gate = self.shared.session.lock().unwrap().gate.clone();
+    let gate = self.shared.lock_session().gate.clone();
     let commands = gate.get().ok_or(LeaseSendError::NotOpen)??;
     let (result, _response) = oneshot::channel();
     commands
@@ -749,7 +759,7 @@ impl ManagedSocket {
 
   /// Ends the open session. Only fresh demand may start a replacement.
   pub fn reconnect(&self) {
-    let mut session = self.shared.session.lock().unwrap();
+    let mut session = self.shared.lock_session();
     if self.shared.state.get().is_open() {
       self.shared.disconnect(
         &mut session,
@@ -816,7 +826,7 @@ fn terminal_error(gate: &SessionGate) -> LeaseSendError {
 pub struct ConnectionLease {
   shared: Arc<ManagerState>,
   gate: Arc<SessionGate>,
-  commands: Mutex<Option<mpsc::Sender<Command>>>,
+  commands: OnceLock<mpsc::Sender<Command>>,
 }
 
 impl ConnectionLease {
@@ -827,7 +837,9 @@ impl ConnectionLease {
       .wait_for(Option::is_some)
       .await
       .expect("gate resolved")?;
-    *self.commands.lock().unwrap() = Some(commands);
+    // A lease belongs to one session. Concurrent waiters see the same sender,
+    // but every wait must still check the gate for a terminal error.
+    self.commands.get_or_init(|| commands);
     Ok(())
   }
 
@@ -836,12 +848,7 @@ impl ConnectionLease {
     if let Some(Err(error)) = self.gate.get() {
       return Err(error);
     }
-    let commands = self
-      .commands
-      .lock()
-      .unwrap()
-      .clone()
-      .ok_or(LeaseSendError::NotOpen)?;
+    let commands = self.commands.get().ok_or(LeaseSendError::NotOpen)?;
     let (result, response) = oneshot::channel();
     commands
       .send(Command { frame, result })
@@ -853,7 +860,7 @@ impl ConnectionLease {
 
 impl Drop for ConnectionLease {
   fn drop(&mut self) {
-    let mut session = self.shared.session.lock().unwrap();
+    let mut session = self.shared.lock_session();
     // A previous session may still have receivers draining its final events.
     if Arc::ptr_eq(&session.gate, &self.gate) {
       session.demand -= 1;
@@ -1377,7 +1384,7 @@ mod tests {
     // Model the receiver disappearing between lookup and queue admission.
     let (socket, _driver) = managed_socket("ws://localhost", config()).unwrap();
     let (commands, receiver) = mpsc::channel(1);
-    let gate = socket.shared.session.lock().unwrap().gate.clone();
+    let gate = socket.shared.lock_session().gate.clone();
     gate.set(Some(Ok(commands)));
     drop(receiver);
     let lease = socket.lease();
@@ -2033,19 +2040,22 @@ mod tests {
 
   #[tokio::test]
   async fn wait_open_captures_sender_from_same_live_session() {
-    let (transport, peer) = fake_transport();
+    let (transport, mut peer) = fake_transport();
     let connector = FakeConnector::new(vec![Ok(transport)]);
     let (socket, driver) =
       managed_socket_with_connector("wss://example.test", config(), connector).unwrap();
     let driver = tokio::spawn(driver);
     let first = socket.lease();
-    first.wait_open().await.unwrap();
+    let waits = futures_util::future::join(first.wait_open(), first.wait_open()).await;
+    assert_eq!(waits, (Ok(()), Ok(())));
+    let frame = SocketFrame::Text("same session".into());
+    first.send(frame.clone()).await.unwrap();
+    assert_eq!(peer.outgoing.recv().await, Some(frame));
 
-    peer
-      .incoming
-      .send(Err(ConnectionError::Read("terminal race".into())))
-      .unwrap();
+    let failure = ConnectionError::Read("terminal race".into());
+    peer.incoming.send(Err(failure.clone())).unwrap();
     wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
+    assert_eq!(first.wait_open().await, Err(LeaseSendError::Write(failure)));
     let waiting = {
       let socket = socket.clone();
       tokio::spawn(async move {
