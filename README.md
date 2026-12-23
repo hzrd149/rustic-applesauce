@@ -202,10 +202,32 @@ cargo run -- relay-group [monitor-url] [--count=N]
 ## Development
 
 ```sh
+cargo slop
 cargo test --all-targets
 cargo test --doc
 cargo clippy --all-targets -- -D warnings
 cargo doc --open
 ```
+
+### Rust slop gate
+
+Run `cargo slop` from the repository root with Git and stable Rust. CI runs
+the same command on pull requests and pushes to `master`. To set the minimum
+for both, edit the single integer in [`tools/slop/min-score`](tools/slop/min-score).
+
+The score is the percentage of Rust files with no findings, rounded down.
+Meeting the minimum passes. A minimum of 100 requires every file to be clean.
+The tool reads tracked and non-ignored untracked `.rs` files, reports each
+finding with its path, line and rule, and leaves the sources untouched.
+
+- In all Rust files, it flags `todo!`, `unimplemented!`, `dbg!` and broad
+  `allow` attributes for `warnings`, `unused` or `clippy::all`.
+- In library code, it also flags `.unwrap()`, `.unwrap_err()`, `panic!` and
+  direct console printing. Tests, demos and other executables can use those
+  patterns without losing points.
+
+The scanner parses Rust syntax and inspects macro inputs without expanding
+macros or compiling the application. Exit code 1 means the score fell below
+the minimum. Exit code 2 means the scanner could not produce a valid score.
 
 Event stores, reactive models, relay serving, and non-WebSocket transports are planned for later releases; version 0.1 is the client-side streaming foundation.
