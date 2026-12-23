@@ -207,7 +207,7 @@ impl ConversationDraftState {
     if let Some(files) = &self.0.file_storage {
       for file in old {
         if !next.iter().any(|entry| entry.id == file.id) {
-          // The committed record no longer references this file.
+          // Cleanup also runs on rollback and must preserve the original write error.
           let _ = files.remove_item(&self.file_key(&file.id)).await;
         }
       }
