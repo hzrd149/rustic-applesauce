@@ -35,7 +35,6 @@ fn edit_tags<K>(
   }
 }
 
-// Each specialization retains the core factory's ordered signer-aware pipeline.
 macro_rules! factories {
   ($($name:ident = $kind:literal $(, $validator:path)?;)+) => {
     $(

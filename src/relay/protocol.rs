@@ -12,8 +12,8 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 mod auth;
@@ -1303,7 +1303,7 @@ impl<S: TypedRelaySocket> Relay<S> {
       // Subscribe before admission so an immediate response is already routed.
       let mut events = relay.observed_events();
       let close = CloseReqOnDrop::new(socket.clone(), id.clone());
-      let cleanup = close.state.clone();
+      let armed = Arc::clone(&close.armed);
       let socket = socket.clone();
       let filters = filters.clone();
       let values = stream! {
@@ -1313,7 +1313,7 @@ impl<S: TypedRelaySocket> Relay<S> {
             ReqAdmissionError::InvalidInput(error) => RelayOperationError::InvalidInput(error),
             ReqAdmissionError::Transport(error) => RelayOperationError::Admission(error),
           })?;
-        cleanup.lock().unwrap().armed = true;
+        armed.store(true, Ordering::Relaxed);
         while let Some(incoming) = events.next().await {
           match incoming {
             RelayEvent::Parent(parent) => {
@@ -1322,7 +1322,7 @@ impl<S: TypedRelaySocket> Relay<S> {
                 return;
               }
               if parent.terminal() || parent.operation_finished(&id) {
-                cleanup.lock().unwrap().armed = false;
+                armed.store(false, Ordering::Relaxed);
                 yield Err(RelayOperationError::Transport(parent));
                 return;
               }
@@ -1332,7 +1332,7 @@ impl<S: TypedRelaySocket> Relay<S> {
             }
             RelayEvent::Message(RelayMessage::Eose { id: incoming }) if incoming == id => {
               if mode == ReqMode::Request {
-                attempt_close(&socket, &id, &cleanup);
+                attempt_close(&socket, &id, &armed);
                 drop(events);
                 yield Ok(SubscriptionEvent::Eose);
                 return;
@@ -1340,14 +1340,14 @@ impl<S: TypedRelaySocket> Relay<S> {
               yield Ok(SubscriptionEvent::Eose);
             }
             RelayEvent::Message(RelayMessage::Closed { id: incoming, message }) if incoming == id => {
-              cleanup.lock().unwrap().armed = false;
+              armed.store(false, Ordering::Relaxed);
               yield Ok(SubscriptionEvent::Closed { message });
               return;
             }
             RelayEvent::DecodeError(_) | RelayEvent::Message(_) => {}
           }
         }
-        attempt_close(&socket, &id, &cleanup);
+        attempt_close(&socket, &id, &armed);
         yield Err(RelayOperationError::ReplyViewExhausted);
       };
       Ok((close, Box::pin(values)))
@@ -1372,7 +1372,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         yield ReqEvent::CapabilityMissing(RelayCapability::MultipleFilters);
         return;
       }
-      let mut close = CloseReqOnDrop::new(socket.clone(), id.clone());
+      let close = CloseReqOnDrop::new(socket.clone(), id.clone());
       if !capabilities.eose {
         yield ReqEvent::CapabilityMissing(RelayCapability::Eose);
       }
@@ -1383,7 +1383,7 @@ impl<S: TypedRelaySocket> Relay<S> {
       let mut events = relay.observed_events();
       match socket.send_req(id.clone(), filters.clone(), mode).await {
         Ok(()) => {
-          close.state.lock().unwrap().armed = true;
+          close.armed.store(true, Ordering::Relaxed);
           yield ReqEvent::Opened { id: id.clone() };
         }
         Err(ReqAdmissionError::InvalidInput(error)) => {
@@ -1401,9 +1401,8 @@ impl<S: TypedRelaySocket> Relay<S> {
           RelayEvent::Parent(parent) => {
             let finished = parent.operation_finished(&id);
             let disconnected = parent.disconnected();
-            let armed = close.state.lock().unwrap().armed;
-            if finished || (armed && disconnected) {
-              close.state.lock().unwrap().armed = false;
+            if finished || disconnected {
+              close.armed.store(false, Ordering::Relaxed);
             }
             yield ReqEvent::Parent(parent);
             if finished || disconnected {
@@ -1426,7 +1425,7 @@ impl<S: TypedRelaySocket> Relay<S> {
             }
           }
           RelayEvent::Message(RelayMessage::Closed { id: message_id, message }) if message_id == id => {
-            close.state.lock().unwrap().armed = false;
+            close.armed.store(false, Ordering::Relaxed);
             yield ReqEvent::Closed(message);
             yield ReqEvent::Completed;
             return;
@@ -1582,16 +1581,12 @@ impl<S: TypedRelaySocket> Relay<S> {
   }
 }
 
-struct CloseReqState {
-  armed: bool,
-  attempted: bool,
-}
-
 /// Admission-scoped, operation-local best-effort `CLOSE` guard.
 pub struct CloseReqOnDrop<S: TypedRelaySocket> {
   socket: S,
   id: String,
-  state: Arc<Mutex<CloseReqState>>,
+  // The stream arms its lease once, after admission. The flag carries no other data.
+  armed: Arc<AtomicBool>,
 }
 
 impl<S: TypedRelaySocket> CloseReqOnDrop<S> {
@@ -1599,26 +1594,19 @@ impl<S: TypedRelaySocket> CloseReqOnDrop<S> {
     Self {
       socket,
       id,
-      state: Arc::new(Mutex::new(CloseReqState {
-        armed: false,
-        attempted: false,
-      })),
+      armed: Arc::new(AtomicBool::new(false)),
     }
   }
 
-  fn attempt(&mut self) {
-    attempt_close(&self.socket, &self.id, &self.state);
+  fn attempt(&self) {
+    attempt_close(&self.socket, &self.id, &self.armed);
   }
 }
 
-fn attempt_close<S: TypedRelaySocket>(socket: &S, id: &str, state: &Arc<Mutex<CloseReqState>>) {
-  {
-    let mut state = state.lock().unwrap();
-    if !state.armed || state.attempted {
-      return;
-    }
-    state.armed = false;
-    state.attempted = true;
+fn attempt_close<S: TypedRelaySocket>(socket: &S, id: &str, armed: &AtomicBool) {
+  // Claim the one CLOSE before calling the socket, even if the send fails.
+  if !armed.swap(false, Ordering::Relaxed) {
+    return;
   }
   // Cleanup is bounded and best-effort. Failure belongs to this completed
   // operation and must never turn into shutdown of the shared relay socket.
@@ -1642,7 +1630,6 @@ mod tests {
   use futures_util::{FutureExt, Stream, StreamExt};
   use std::collections::VecDeque;
   use std::pin::Pin;
-  use std::sync::atomic::AtomicBool;
   use std::sync::{Arc, Mutex};
   use tokio::sync::mpsc;
 
@@ -2634,6 +2621,7 @@ mod tests {
       .activate();
     activate_until_pending(&mut request).await;
     let id = socket.sends.lock().unwrap()[0].clone();
+    socket.close_failure.store(1, Ordering::Relaxed);
     events
       .send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
       .await
@@ -2641,6 +2629,9 @@ mod tests {
     assert_eq!(request.next().await, Some(Ok(RequestEvent::Eose)));
     assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
     assert!(events.is_closed());
+    // Dropping at EOSE must not retry the saturated CLOSE.
+    drop(request);
+    assert_eq!(socket.close_ids.lock().unwrap().len(), 1);
   }
 
   #[tokio::test]

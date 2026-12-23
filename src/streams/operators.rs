@@ -996,19 +996,16 @@ mod tests {
     let (right_tx, right) = channel();
     let mut combined = Box::pin(combine_latest(left, right));
 
-    // A lone left value cannot pair with anything yet.
     left_tx.send("a").await.unwrap();
     right_tx.send(1).await.unwrap();
     assert_eq!(combined.next().await, Some(("a", 1)));
 
-    // From here every advance on either side emits a fresh pair.
     left_tx.send("b").await.unwrap();
     assert_eq!(combined.next().await, Some(("b", 1)));
 
     right_tx.send(2).await.unwrap();
     assert_eq!(combined.next().await, Some(("b", 2)));
 
-    // One side ending does not end the pair stream.
     drop(left_tx);
     right_tx.send(3).await.unwrap();
     assert_eq!(combined.next().await, Some(("b", 3)));
@@ -1031,7 +1028,6 @@ mod tests {
         .is_err()
     );
 
-    // `other` advancing never emits on its own — only the next source value does.
     other_tx.send(1).await.unwrap();
     source_tx.send("kept").await.unwrap();
     assert_eq!(paired.next().await, Some(("kept", 1)));
@@ -1040,7 +1036,6 @@ mod tests {
     source_tx.send("again").await.unwrap();
     assert_eq!(paired.next().await, Some(("again", 2)));
 
-    // The source ending ends the pair stream, even though `other` is still open.
     drop(source_tx);
     assert_eq!(paired.next().await, None);
   }

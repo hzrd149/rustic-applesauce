@@ -222,9 +222,18 @@ finding with its path, line and rule, and leaves the sources untouched.
 
 - In all Rust files, it flags `todo!`, `unimplemented!`, `dbg!` and broad
   `allow` attributes for `warnings`, `unused` or `clippy::all`.
+- In ordinary line and block comments, it flags conversational filler,
+  unfinished notes and prompts, decorative dividers, commented-out Rust
+  statements and short comments that repeat the adjacent code. These checks
+  also apply to tests and examples. Rustdoc and string literals are skipped.
 - In library code, it also flags `.unwrap()`, `.unwrap_err()`, `panic!` and
   direct console printing. Tests, demos and other executables can use those
   patterns without losing points.
+
+For example, `count += 1; // Increment the counter` repeats the operation.
+Keep comments that explain a constraint, such as why the count must change
+before a waiter wakes. The checks use Rust tokens and specific text patterns,
+so a clean score still leaves room for review of the reasoning.
 
 The scanner parses Rust syntax and inspects macro inputs without expanding
 macros or compiling the application. Exit code 1 means the score fell below

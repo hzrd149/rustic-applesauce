@@ -6,4 +6,5 @@ publish = false
 
 [dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
+rustc_lexer = { package = "ra-ap-rustc_lexer", version = "0.186" }
 syn = { version = "2", default-features = false, features = ["full", "parsing", "visit"] }

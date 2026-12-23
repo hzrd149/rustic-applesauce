@@ -4,11 +4,11 @@ milestone: v0.1.0
 current_phase: 2
 current_phase_name: Demand-Driven WebSocket Lifecycle
 status: planning
-stopped_at: "Rust slop gate implemented. Source cleanup is deferred."
-last_updated: "2026-12-23T10:59:13Z"
+stopped_at: "The Rust slop gate checks ordinary comments and passes with no findings."
+last_updated: "2026-12-23T12:20:49Z"
 last_activity: 2026-12-23
-last_activity_desc: "Quick task 261223-gai added a shared Rust slop gate"
-state_head: 7703a52062805d6b8808216835c6ae13828b6337
+last_activity_desc: "Quick task 261223-i7u added Rust comment checks and cleaned up redundant comments"
+state_head: 8c4ae86e6b2cc73a1bcda3a145594942b66e1d97
 progress:
   total_phases: 5
   completed_phases: 4
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 Phase: 2 — Demand-Driven WebSocket Lifecycle
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-23 — Quick task 261223-gai added the local and CI Rust slop gate.
+Last activity: 2026-12-23 — Quick task 261223-i7u extended the Rust slop gate to ordinary comments.
 
 Progress: [████████░░] 80%
 
@@ -168,9 +168,9 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-23T10:59:13Z
-Stopped at: The Rust slop gate reports existing findings. Source cleanup is deferred.
-Resume file: .planning/quick/261223-gai-add-rust-slop-gates-for-local-and-ci-che/261223-gai-SUMMARY.md
+Last session: 2026-12-23T12:20:49Z
+Stopped at: All 576 Rust files pass the shared slop gate, including comment checks.
+Resume file: .planning/quick/261223-i7u-detect-and-clean-up-low-value-rust-comme/261223-i7u-SUMMARY.md
 
 ## Quick Tasks Completed
 
@@ -183,3 +183,5 @@ Resume file: .planning/quick/261223-gai-add-rust-slop-gates-for-local-and-ci-che
 | 261222-35t | Add Sigport remote sign-in, read-only npub access and verify real public feeds for [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
 | 261222-h9d | Show real profile photos for the shared Outbox reader in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
 | 261223-gai | [Add local and CI Rust slop checks](./quick/261223-gai-add-rust-slop-gates-for-local-and-ci-che/261223-gai-SUMMARY.md) | 2026-12-23 |
+| 261223-h93 | [Clear the Rust slop findings in relay and transport code](./quick/261223-h93-deslop-rustic-applesauce/261223-h93-SUMMARY.md) | 2026-12-23 |
+| 261223-i7u | [Check and clean up inline Rust comments in PR #15](./quick/261223-i7u-detect-and-clean-up-low-value-rust-comme/261223-i7u-SUMMARY.md) | 2026-12-23 |

@@ -38,7 +38,7 @@ impl DriverRunner {
         connected = connection => match connected {
           Ok(transport) => self.run_open(transport).await,
           Err(error) => {
-            let mut session = self.shared.session.lock().unwrap();
+            let mut session = self.shared.lock_session();
             self.failed(&mut session, error, ConnectionFailure::Setup);
           }
         }
@@ -76,7 +76,7 @@ impl DriverRunner {
   async fn run_open(&self, transport: BoxTransport) {
     let (commands, mut receiver) = mpsc::channel(self.config.command_capacity);
     let gate = {
-      let session = self.shared.session.lock().unwrap();
+      let session = self.shared.lock_session();
       self.backoff.record_open();
       self.shared.backoff.set(BackoffState::Ready);
       self.shared.set_demand_state(&session);
@@ -125,7 +125,7 @@ impl DriverRunner {
             continue;
           }
         };
-        let mut session = self.shared.session.lock().unwrap();
+        let mut session = self.shared.lock_session();
         // An explicit reconnect can race any of the I/O wakeups above.
         if !Arc::ptr_eq(&session.gate, &gate) {
           break;
@@ -160,7 +160,7 @@ impl Drop for DriverRunner {
     // Includes abortion by the application and dropping an unpolled driver.
     self.shared.shutdown.store(true, Ordering::Release);
     self.shared.begin_shutdown();
-    let session = self.shared.session.lock().unwrap();
+    let session = self.shared.lock_session();
     self
       .shared
       .emit(&session.events, ConnectionEvent::Cancelled);
