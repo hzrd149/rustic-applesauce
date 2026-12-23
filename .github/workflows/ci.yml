@@ -107,3 +107,20 @@ jobs:
           "$tools/llvm-cov" export -summary-only -instr-profile="$target/outbox.profdata" \
             "$tests" -object "$target/debug/examples/outbox_feed" examples/outbox_feed \
             | jq -e '.data[0].totals | [.lines, .functions, .regions] | all(.count > 0 and .count == .covered)'
+
+  slop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - name: Check slop tool formatting
+        run: cargo fmt --manifest-path tools/slop/Cargo.toml -- --check
+      - name: Lint slop tool
+        run: cargo clippy --locked --manifest-path tools/slop/Cargo.toml --all-targets -- -D warnings
+      - name: Test slop tool
+        run: cargo test --locked --manifest-path tools/slop/Cargo.toml
+      - name: Check the full repository for Rust slop
+        run: cargo slop
