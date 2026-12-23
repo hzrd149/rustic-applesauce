@@ -1,0 +1,2 @@
+[alias]
+slop = "run --quiet --locked --manifest-path tools/slop/Cargo.toml --"
