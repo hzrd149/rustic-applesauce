@@ -4,11 +4,11 @@ milestone: v0.1.0
 current_phase: 2
 current_phase_name: Demand-Driven WebSocket Lifecycle
 status: planning
-stopped_at: "The Rust slop gate passes with no findings."
-last_updated: "2026-12-23T11:36:10Z"
+stopped_at: "The Rust slop gate checks ordinary comments and passes with no findings."
+last_updated: "2026-12-23T12:20:49Z"
 last_activity: 2026-12-23
-last_activity_desc: "Quick task 261223-h93 cleared all 40 Rust slop findings"
-state_head: e8a90772a4420b037b1e3ef107bd42afb34e944b
+last_activity_desc: "Quick task 261223-i7u added Rust comment checks and cleaned up redundant comments"
+state_head: 8c4ae86e6b2cc73a1bcda3a145594942b66e1d97
 progress:
   total_phases: 5
   completed_phases: 4
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-08-29)
 Phase: 2 — Demand-Driven WebSocket Lifecycle
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-23 — Quick task 261223-h93 cleared the Rust slop gate at 100/100.
+Last activity: 2026-12-23 — Quick task 261223-i7u extended the Rust slop gate to ordinary comments.
 
 Progress: [████████░░] 80%
 
@@ -168,9 +168,9 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-23T11:36:10Z
-Stopped at: All 575 Rust files pass the shared slop gate.
-Resume file: .planning/quick/261223-h93-deslop-rustic-applesauce/261223-h93-SUMMARY.md
+Last session: 2026-12-23T12:20:49Z
+Stopped at: All 576 Rust files pass the shared slop gate, including comment checks.
+Resume file: .planning/quick/261223-i7u-detect-and-clean-up-low-value-rust-comme/261223-i7u-SUMMARY.md
 
 ## Quick Tasks Completed
 
@@ -184,3 +184,4 @@ Resume file: .planning/quick/261223-h93-deslop-rustic-applesauce/261223-h93-SUMM
 | 261222-h9d | Show real profile photos for the shared Outbox reader in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
 | 261223-gai | [Add local and CI Rust slop checks](./quick/261223-gai-add-rust-slop-gates-for-local-and-ci-che/261223-gai-SUMMARY.md) | 2026-12-23 |
 | 261223-h93 | [Clear the Rust slop findings in relay and transport code](./quick/261223-h93-deslop-rustic-applesauce/261223-h93-SUMMARY.md) | 2026-12-23 |
+| 261223-i7u | [Check and clean up inline Rust comments in PR #15](./quick/261223-i7u-detect-and-clean-up-low-value-rust-comme/261223-i7u-SUMMARY.md) | 2026-12-23 |
