@@ -4,7 +4,7 @@ use super::Finding;
 use rustc_lexer::{FrontmatterAllowed, TokenKind, strip_shebang, tokenize};
 use std::ops::Range;
 use syn::parse::Parser;
-use syn::{Expr, Stmt};
+use syn::{BinOp, Expr, Stmt};
 
 fn tokens(source: &str) -> impl Iterator<Item = (TokenKind, Range<usize>)> {
   let mut offset = 0;
@@ -173,6 +173,19 @@ fn disabled_rust(text: &str) -> bool {
     Some(Stmt::Local(_) | Stmt::Item(_) | Stmt::Macro(_)) => true,
     // A standalone reference like Some(value) is ambiguous without a semicolon.
     Some(Stmt::Expr(Expr::Call(_), semi)) => semi.is_some(),
+    Some(Stmt::Expr(Expr::Binary(binary), _)) => matches!(
+      binary.op,
+      BinOp::AddAssign(_)
+        | BinOp::SubAssign(_)
+        | BinOp::MulAssign(_)
+        | BinOp::DivAssign(_)
+        | BinOp::RemAssign(_)
+        | BinOp::BitXorAssign(_)
+        | BinOp::BitAndAssign(_)
+        | BinOp::BitOrAssign(_)
+        | BinOp::ShlAssign(_)
+        | BinOp::ShrAssign(_)
+    ),
     Some(Stmt::Expr(expr, _)) => matches!(
       expr,
       Expr::Assign(_)

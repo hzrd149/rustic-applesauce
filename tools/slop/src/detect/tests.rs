@@ -138,6 +138,18 @@ fn reports_disabled_rust_as_comments_without_running_syntax_rules_on_it() {
 }
 
 #[test]
+fn reports_commented_compound_assignments() {
+  for op in ["+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>="] {
+    assert_eq!(
+      rules(&format!("// count {op} 1;")),
+      [("commented-code", 1, false)],
+      "{op}"
+    );
+  }
+  assert!(rules("// count + 1;\n// flags == READY;").is_empty());
+}
+
+#[test]
 fn reports_the_physical_line_inside_blocks_and_macros() {
   let source = r#"// ===== Initialization =====
 #[test]
