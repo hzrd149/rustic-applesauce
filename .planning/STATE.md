@@ -182,6 +182,7 @@ Resume file: .planning/quick/261223-i7u-detect-and-clean-up-low-value-rust-comme
 | 261222-0qb | Build and verify the outbox feed example in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) on top of #2 | 2026-12-22 |
 | 261222-35t | Add Sigport remote sign-in, read-only npub access and verify real public feeds for [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
 | 261222-h9d | Show real profile photos for the shared Outbox reader in [PR #3](https://github.com/hzrd149/rustic-applesauce/pull/3) | 2026-12-22 |
+| 261223-cx7 | Remove the default Cargo demo CLI | 2026-12-23 |
 | 261223-gai | [Add local and CI Rust slop checks](./quick/261223-gai-add-rust-slop-gates-for-local-and-ci-che/261223-gai-SUMMARY.md) | 2026-12-23 |
 | 261223-h93 | [Clear the Rust slop findings in relay and transport code](./quick/261223-h93-deslop-rustic-applesauce/261223-h93-SUMMARY.md) | 2026-12-23 |
 | 261223-i7u | [Check and clean up inline Rust comments in PR #15](./quick/261223-i7u-detect-and-clean-up-low-value-rust-comme/261223-i7u-SUMMARY.md) | 2026-12-23 |
