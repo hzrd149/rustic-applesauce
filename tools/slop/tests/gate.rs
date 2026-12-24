@@ -93,6 +93,40 @@ fn shared_minimum_gates_tracked_and_untracked_rust_files() {
 }
 
 #[test]
+fn comment_findings_share_the_file_score_and_report_the_original_line() {
+  let repo = TestRepo::new();
+  repo.write("src/lib.rs", CLEAN);
+  let fixture = r#"fn example() {
+  let raw = r"// TODO: fixture";
+  // Let's handle this gracefully.
+  let mut count = 0;
+  count += 1; // Increment the counter
+}"#;
+  repo.write("examples/demo.rs", fixture);
+  let output = repo.run();
+  assert_eq!(output.status.code(), Some(1));
+  let stdout = String::from_utf8(output.stdout).unwrap();
+  assert!(
+    stdout.contains("examples/demo.rs:3: [comment-filler]"),
+    "{stdout}"
+  );
+  assert!(
+    stdout.contains("examples/demo.rs:5: [comment-narration]"),
+    "{stdout}"
+  );
+  assert!(
+    stdout.contains("50/100 (minimum 100) — 1/2 files clean, 2 findings"),
+    "{stdout}"
+  );
+  repo.minimum("50");
+  repo.assert_exit(0);
+  assert_eq!(
+    fs::read_to_string(repo.0.join("examples/demo.rs")).unwrap(),
+    fixture
+  );
+}
+
+#[test]
 fn invalid_or_missing_minimum_fails_closed() {
   let repo = TestRepo::new();
   repo.write("src/clean.rs", CLEAN);

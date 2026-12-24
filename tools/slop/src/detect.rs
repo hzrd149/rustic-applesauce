@@ -6,6 +6,8 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Meta, Token};
 
+mod comments;
+
 pub(super) struct Finding {
   pub line: usize,
   pub rule: &'static str,
@@ -13,12 +15,13 @@ pub(super) struct Finding {
   pub library_only: bool,
 }
 
-pub(super) fn inspect(file: &syn::File) -> Vec<Finding> {
+pub(super) fn inspect(file: &syn::File, source: &str) -> Vec<Finding> {
   let mut detector = Detector {
     findings: Vec::new(),
     in_test: test_only(&file.attrs),
   };
   detector.visit_file(file);
+  comments::inspect(source, &mut detector.findings);
   detector.findings
 }
 

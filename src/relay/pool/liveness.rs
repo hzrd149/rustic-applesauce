@@ -1,4 +1,4 @@
-use super::{RelayFactory, RelayPool};
+use super::{RelayFactory, RelayPool, lock_pool};
 use crate::relay::protocol::{Relay, TypedRelaySocket};
 use crate::relay::support::liveness::{LivenessConnection, PoolLivenessSource};
 use crate::streams::BoxStream;
@@ -41,7 +41,7 @@ impl<F: RelayFactory> RelayPool<F> {
       // guard to this handle, and keep only weak links in shared pool state.
       if let Some(attachment) = source.attach_pool(&self) {
         let attachment = Arc::new(attachment);
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_pool(&self.state);
         if state.shutdown {
           drop(state);
           attachment.disconnect();

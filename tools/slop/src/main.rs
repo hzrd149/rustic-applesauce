@@ -63,7 +63,7 @@ fn scan() -> Result<bool, String> {
     let file = syn::parse_file(&source)
       .map_err(|error| format!("{}:{}: {error}", path.display(), error.span().start().line))?;
     modules.record(&path, &file);
-    findings.insert(path, detect::inspect(&file));
+    findings.insert(path, detect::inspect(&file, &source));
   }
   let total = findings.len();
   if total == 0 {

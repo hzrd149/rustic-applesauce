@@ -20,7 +20,7 @@ use futures_util::task::AtomicWaker;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll};
 use tokio::sync::{broadcast, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream, errors::BroadcastStreamRecvError};
@@ -348,6 +348,11 @@ struct PoolState<S: TypedRelaySocket> {
   driver_waker: Arc<AtomicWaker>,
 }
 
+fn lock_pool<S: TypedRelaySocket>(state: &Mutex<PoolState<S>>) -> MutexGuard<'_, PoolState<S>> {
+  // Admission updates membership and driver ownership together. A panic can split them.
+  state.lock().expect("relay pool state poisoned")
+}
+
 /// Cloneable lookup handle for a homogeneous set of canonical relays.
 pub struct RelayPool<F: RelayFactory> {
   factory: Arc<F>,
@@ -422,26 +427,19 @@ impl<F: RelayFactory> RelayPool<F> {
 
   /// A snapshot of canonical relay handles. Reading it never opens a connection.
   pub fn relays(&self) -> BTreeMap<RelayIdentity, PooledRelay<F::Socket>> {
-    self.state.lock().unwrap().entries.borrow().clone()
+    lock_pool(&self.state).entries.borrow().clone()
   }
 
   pub(in crate::relay) fn current_relay(
     &self,
     key: &RelayIdentity,
   ) -> Option<PooledRelay<F::Socket>> {
-    self
-      .state
-      .lock()
-      .unwrap()
-      .entries
-      .borrow()
-      .get(key)
-      .cloned()
+    lock_pool(&self.state).entries.borrow().get(key).cloned()
   }
 
   /// Replays the current membership and follows subsequent snapshots.
   pub fn relay_stream(&self) -> WatchStream<BTreeMap<RelayIdentity, PooledRelay<F::Socket>>> {
-    WatchStream::new(self.state.lock().unwrap().entries.subscribe())
+    WatchStream::new(lock_pool(&self.state).entries.subscribe())
   }
 
   /// Observable membership snapshots for this pool.
@@ -454,12 +452,12 @@ impl<F: RelayFactory> RelayPool<F> {
 
   /// Emits newly admitted handles or an explicit lag error for a slow observer.
   pub fn added(&self) -> crate::rx::Rx<PooledRelay<F::Socket>, crate::StreamError> {
-    Self::changes(self.state.lock().unwrap().added.clone())
+    Self::changes(lock_pool(&self.state).added.clone())
   }
 
   /// Emits detached handles or an explicit lag error for a slow observer.
   pub fn removed(&self) -> crate::rx::Rx<PooledRelay<F::Socket>, crate::StreamError> {
-    Self::changes(self.state.lock().unwrap().removed.clone())
+    Self::changes(lock_pool(&self.state).removed.clone())
   }
 
   fn changes(
@@ -511,7 +509,7 @@ impl<F: RelayFactory> RelayPool<F> {
     config: PoolConfig,
   ) -> Result<PooledRelay<F::Socket>, RelayPoolError<F::Error>> {
     config.validate().map_err(RelayPoolError::Config)?;
-    let mut state = self.state.lock().unwrap();
+    let mut state = lock_pool(&self.state);
     if state.shutdown {
       return Err(RelayPoolError::Shutdown);
     }
@@ -622,7 +620,7 @@ impl<F: RelayFactory> RelayPool<F> {
     expected: Option<&Arc<Entry<F::Socket>>>,
     close: bool,
   ) -> PoolRemoval {
-    let state = self.state.lock().unwrap();
+    let state = lock_pool(&self.state);
     let mut removed = None;
     state.entries.send_if_modified(|entries| {
       if let Some(current) = entries.get(identity)
@@ -663,7 +661,7 @@ impl<F: RelayFactory> RelayPool<F> {
   /// Returns true only for the call that performed the permanent transition.
   pub fn shutdown(&self) -> bool {
     let (entries, attachments, waker) = {
-      let mut state = self.state.lock().unwrap();
+      let mut state = lock_pool(&self.state);
       if state.shutdown {
         return false;
       }
@@ -1026,7 +1024,7 @@ impl<S: TypedRelaySocket> PoolDriver<S> {
 
   fn take_pending(&mut self) {
     let pending = {
-      let mut state = self.state.lock().unwrap();
+      let mut state = lock_pool(&self.state);
       state
         .drivers
         .iter_mut()
@@ -1047,7 +1045,7 @@ impl<S: TypedRelaySocket> PoolDriver<S> {
   }
 
   fn is_drained_after_shutdown(&self) -> bool {
-    let state = self.state.lock().unwrap();
+    let state = lock_pool(&self.state);
     state.shutdown && state.drivers.is_empty() && self.children.is_empty()
   }
 }
@@ -1059,11 +1057,11 @@ impl<S: TypedRelaySocket> Future for PoolDriver<S> {
     loop {
       // Register before examining either map. Admission and shutdown wake
       // this task after releasing the pool lock.
-      self.state.lock().unwrap().driver_waker.register(cx.waker());
+      lock_pool(&self.state).driver_waker.register(cx.waker());
       self.take_pending();
       match Pin::new(&mut self.children).poll_next(cx) {
         Poll::Ready(Some((generation, entry, result))) => {
-          let mut state = self.state.lock().unwrap();
+          let mut state = lock_pool(&self.state);
           state.drivers.remove(&generation);
           if !state.shutdown {
             entry.termination.terminate(PoolTermination::DriverStopped);
