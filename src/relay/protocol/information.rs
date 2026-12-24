@@ -7,6 +7,7 @@ use std::time::Duration;
 use url::Url;
 
 pub const DEFAULT_INFORMATION_CACHE_MS: u64 = 86_400_000;
+const INFORMATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub type RelayInformation = Value;
 
 #[async_trait]
@@ -78,7 +79,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         {
           return Some(value);
         }
-        let info = Self::fetch_information_document(&key).await?;
+        let info = self.fetch_information(&key).await?;
         if let Some(cache) = cache {
           // A failed persistence layer must never invalidate a usable NIP-11
           // response. Failed fetches are never copied into the shared cache.
@@ -98,6 +99,23 @@ impl<S: TypedRelaySocket> Relay<S> {
     supported_nips(&self.get_information().await?)
   }
 
+  async fn fetch_information(&self, url: &str) -> Option<RelayInformation> {
+    let options = self.options();
+    let client = match &options.connector {
+      // Never fall back to a direct request when the connector refuses.
+      Some(connector) => connector.http_client().ok()?,
+      None => reqwest::Client::builder(),
+    };
+    let timeout = options.connect_timeout.unwrap_or_default();
+    fetch(url, client, timeout.max(INFORMATION_TIMEOUT)).await
+  }
+
+  /// Fetches a document over a direct connection.
+  ///
+  /// This has no relay options, so it ignores any configured connector. Use
+  /// [`get_information`](Self::get_information) on a relay, or
+  /// [`fetch_information_using`](Self::fetch_information_using) with
+  /// [`TransportConnector::http_client`](crate::transport::TransportConnector::http_client).
   pub async fn fetch_information_document(url: &str) -> Option<RelayInformation> {
     Self::fetch_information_using(url, reqwest::Client::builder()).await
   }
@@ -106,30 +124,38 @@ impl<S: TypedRelaySocket> Relay<S> {
     url: &str,
     client: reqwest::ClientBuilder,
   ) -> Option<RelayInformation> {
-    let url = http_url(url)?;
-    let response = client
-      .timeout(Duration::from_secs(10))
-      .build()
-      .ok()?
-      .get(url)
-      .header(reqwest::header::ACCEPT, "application/nostr+json")
-      .send()
-      .await
-      .ok()?
-      .error_for_status()
-      .ok()?;
-    // Content-Length is optional and cannot be trusted to enforce this bound.
-    let mut body = Vec::new();
-    let mut chunks = response.bytes_stream();
-    while let Some(chunk) = chunks.next().await {
-      let chunk = chunk.ok()?;
-      if body.len().saturating_add(chunk.len()) > 1024 * 1024 {
-        return None;
-      }
-      body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice::<Value>(&body)
-      .ok()
-      .filter(Value::is_object)
+    fetch(url, client, INFORMATION_TIMEOUT).await
   }
+}
+
+async fn fetch(
+  url: &str,
+  client: reqwest::ClientBuilder,
+  timeout: Duration,
+) -> Option<RelayInformation> {
+  let url = http_url(url)?;
+  let response = client
+    .timeout(timeout)
+    .build()
+    .ok()?
+    .get(url)
+    .header(reqwest::header::ACCEPT, "application/nostr+json")
+    .send()
+    .await
+    .ok()?
+    .error_for_status()
+    .ok()?;
+  // Content-Length is optional and cannot be trusted to enforce this bound.
+  let mut body = Vec::new();
+  let mut chunks = response.bytes_stream();
+  while let Some(chunk) = chunks.next().await {
+    let chunk = chunk.ok()?;
+    if body.len().saturating_add(chunk.len()) > 1024 * 1024 {
+      return None;
+    }
+    body.extend_from_slice(&chunk);
+  }
+  serde_json::from_slice::<Value>(&body)
+    .ok()
+    .filter(Value::is_object)
 }

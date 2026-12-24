@@ -12,6 +12,7 @@ tokio-stream = { version = "0.1", features = ["sync", "io-util"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 async-stream = "0.3"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio-socks = "0.5.3"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "logging", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
 serde = { version = "1", features = ["derive"] }
@@ -46,7 +47,7 @@ lightning-invoice = { version = "0.34", features = ["std"] }
 cashu = { version = "0.18.8", default-features = false, features = ["wallet"] }
 num-bigint = "0.4"
 aes-gcm = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
 ur = "0.5.2"
 ciborium = "0.2"
 unicode-normalization = "0.1"

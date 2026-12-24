@@ -514,6 +514,15 @@ pub trait TransportConnector: Send + Sync + 'static {
   ) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
     self.connect(url)
   }
+
+  /// Returns the HTTP client settings used for relay information (NIP-11).
+  ///
+  /// The default client connects directly. A connector that hides or changes
+  /// the network route must override this, or the information request bypasses
+  /// that route. An error skips the request instead of sending it directly.
+  fn http_client(&self) -> Result<reqwest::ClientBuilder, ConnectionError> {
+    Ok(reqwest::Client::builder())
+  }
 }
 
 /// Native Tokio connector backed by `tokio-tungstenite` and rustls.
@@ -1215,6 +1224,7 @@ mod tests {
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     let connector = TokioWebSocketConnector;
+    assert!(connector.http_client().unwrap().build().is_ok());
     let invalid = connector
       .connect(Arc::from("invalid url"))
       .await

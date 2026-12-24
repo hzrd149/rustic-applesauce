@@ -7,11 +7,15 @@ use super::{
 };
 use crate::relay::support::{AUTH_LOG_TEXT_LIMIT, truncate_for_log};
 use crate::rx::{BehaviorSubject, Observer, Termination};
+use crate::transport::{
+  ConnectionError, SocksConnector, TokioWebSocketConnector, TransportConnector,
+};
 use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::task::{ArcWake, waker_ref};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,8 +44,49 @@ pub struct RelayAuthState {
   pub response: Option<RelayPublishResponse>,
 }
 
+/// A shared transport connector for new relays. Clones compare equal.
+#[derive(Clone)]
+pub struct RelayConnector(Arc<dyn TransportConnector>);
+
+impl RelayConnector {
+  pub fn new(connector: impl TransportConnector) -> Self {
+    Self(Arc::new(connector))
+  }
+
+  pub(super) fn http_client(&self) -> Result<reqwest::ClientBuilder, ConnectionError> {
+    self.0.http_client()
+  }
+}
+
+impl fmt::Debug for RelayConnector {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    // Connectors may hold proxy credentials.
+    f.write_str("RelayConnector(..)")
+  }
+}
+
+impl PartialEq for RelayConnector {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.0, &other.0)
+  }
+}
+
+impl Eq for RelayConnector {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayOptions {
+  /// Opens the relay's WebSocket and configures its NIP-11 requests. `None`
+  /// connects directly.
+  ///
+  /// This is applied when [`Relay::websocket`] or
+  /// [`WebSocketRelayFactory`](crate::relay::WebSocketRelayFactory) creates the
+  /// socket. Other [`RelayFactory`](crate::relay::RelayFactory) types must apply
+  /// it through [`transport`](Self::transport), and [`Relay::with_runtime_options`] cannot change the
+  /// connector of an existing socket.
+  pub connector: Option<RelayConnector>,
+  /// Maximum duration of one connection attempt. `None` keeps the
+  /// [`ConnectionConfig`](crate::transport::ConnectionConfig) value.
+  pub connect_timeout: Option<Duration>,
   pub keep_alive: Duration,
   pub enable_ping: bool,
   pub ping_frequency: Duration,
@@ -60,6 +105,8 @@ pub struct RelayOptions {
 impl Default for RelayOptions {
   fn default() -> Self {
     Self {
+      connector: None,
+      connect_timeout: None,
       keep_alive: Duration::from_secs(30),
       enable_ping: false,
       ping_frequency: Duration::from_secs(29),
@@ -73,6 +120,43 @@ impl Default for RelayOptions {
       subscription_reconnect: RetryPolicy::default(),
       request_reconnect: RetryPolicy::default(),
       publish_retry: RetryPolicy::default(),
+    }
+  }
+}
+
+impl RelayOptions {
+  /// Routes the WebSocket and NIP-11 requests through a SOCKS5 proxy.
+  ///
+  /// This also raises the timeouts to suit Tor: 60 seconds to connect and for
+  /// event and count replies, and 90 seconds for a whole publish. Change the
+  /// fields afterwards to override them.
+  ///
+  /// ```
+  /// use rustic_applesauce::relay::RelayOptions;
+  /// use rustic_applesauce::transport::SocksConnector;
+  ///
+  /// let tor = SocksConnector::new("socks5h://127.0.0.1:9050")?;
+  /// let options = RelayOptions::default().with_socks_proxy(tor);
+  /// # Ok::<(), rustic_applesauce::transport::SocksProxyError>(())
+  /// ```
+  pub fn with_socks_proxy(mut self, proxy: SocksConnector) -> Self {
+    self.connector = Some(RelayConnector::new(proxy));
+    self.connect_timeout = Some(Duration::from_secs(60));
+    // Operation deadlines include the time spent opening the connection.
+    self.event_timeout = Duration::from_secs(60);
+    self.count_timeout = Duration::from_secs(60);
+    self.publish_timeout = Duration::from_secs(90);
+    self
+  }
+
+  /// Returns the configured connector, or the direct connector without one.
+  ///
+  /// Custom [`RelayFactory`](crate::relay::RelayFactory) types can pass this to
+  /// [`managed_socket_with_connector`](crate::transport::managed_socket_with_connector).
+  pub fn transport(&self) -> Arc<dyn TransportConnector> {
+    match &self.connector {
+      Some(connector) => connector.0.clone(),
+      None => Arc::new(TokioWebSocketConnector),
     }
   }
 }

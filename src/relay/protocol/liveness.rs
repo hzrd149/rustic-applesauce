@@ -3,7 +3,8 @@ use super::{
   RelayOptions, TypedRelaySocket, next_subscription_id, state::unix_ms,
 };
 use crate::transport::connection::{
-  ConnectionConfig, ConnectionError, ManagedSocketSetupError, SocketDriver, managed_socket,
+  ConnectionConfig, ConnectionError, ManagedSocketSetupError, SocketDriver,
+  managed_socket_with_connector,
 };
 use async_stream::stream;
 use futures_util::StreamExt;
@@ -106,13 +107,14 @@ impl Relay<Nip01Codec<ManagedSocket>> {
     url: impl Into<Arc<str>>,
     options: RelayOptions,
   ) -> Result<(Self, SocketDriver), ManagedSocketSetupError> {
-    let (socket, driver) = managed_socket(
-      url,
-      ConnectionConfig {
-        idle_timeout: options.keep_alive,
-        ..Default::default()
-      },
-    )?;
+    let mut config = ConnectionConfig {
+      idle_timeout: options.keep_alive,
+      ..Default::default()
+    };
+    if let Some(timeout) = options.connect_timeout {
+      config.connect_timeout = timeout;
+    }
+    let (socket, driver) = managed_socket_with_connector(url, config, options.transport())?;
     Ok((Self::with_options(Nip01Codec::new(socket), options), driver))
   }
 }

@@ -191,6 +191,8 @@ async fn relay_passive_delivery_reports_lag_and_can_disable_notice_retention() {
 #[test]
 fn relay_defaults_and_exponential_reconnect_timer_match_upstream_limits() {
   let options = RelayOptions::default();
+  assert_eq!(options.connector, None);
+  assert_eq!(options.connect_timeout, None);
   assert_eq!(options.notice_limit, 100);
   assert_eq!(options.count_timeout, SECOND * 10);
   assert_eq!(options.keep_alive, SECOND * 30);

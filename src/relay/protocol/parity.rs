@@ -327,6 +327,7 @@ mod information;
 mod liveness;
 mod logging;
 mod observable;
+mod proxy;
 mod request;
 
 #[test]

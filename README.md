@@ -173,6 +173,27 @@ while let Some(value) = request.next().await {
 pool.shutdown(); // evicts connections; pooled handles observe it
 ```
 
+### Tor and SOCKS proxies
+
+`SocksConnector` routes relay connections through a SOCKS5 proxy, such as a local Tor daemon. Set it in `RelayOptions` for one relay or a whole pool.
+
+```rust
+use rustic_applesauce::relay::{PoolConfig, RelayOptions, RelayPool, WebSocketRelayFactory};
+use rustic_applesauce::transport::SocksConnector;
+
+let tor = SocksConnector::new("socks5h://127.0.0.1:9050")?;
+let options = RelayOptions::default().with_socks_proxy(tor); // also raises timeouts for Tor
+let config = PoolConfig::default().with_relay_options(options);
+let (pool, driver) = RelayPool::new(WebSocketRelayFactory, config)?;
+let relay = pool.relay("ws://example.onion")?;
+```
+
+- WebSocket connections and the relay's NIP-11 requests both use the proxy, and the proxy resolves hostnames.
+- If the proxy fails, the connection fails. It never falls back to a direct connection.
+- `SocksConnector::onion_only()` proxies only `.onion` relays. All other relays then see the user's IP address.
+- Only relay traffic is proxied. Other HTTP requests, such as NIP-05, Lightning, Blossom and attachments, still connect directly.
+- For another transport, implement `TransportConnector` and set `RelayOptions::connector`. Override its `http_client` method too, or NIP-11 requests connect directly.
+
 ## Crate map
 
 - `rustic_applesauce::streams` — lazy operations, bounded views, hot sharing, and the operator set.

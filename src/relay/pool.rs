@@ -11,7 +11,10 @@ use crate::streams::{
   BoxStream, Capacity, CapacityError, Driver, DriverError, OperationSpec, ResetPolicy, ShareConfig,
   ShareError, Shared,
 };
-use crate::transport::{ConnectionConfig, ConnectionConfigError, ManagedSocket, managed_socket};
+use crate::transport::{
+  ConnectionConfig, ConnectionConfigError, ManagedSocket, TokioWebSocketConnector,
+  managed_socket_with_connector,
+};
 use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::future::Future;
@@ -138,6 +141,9 @@ impl PoolConfig {
   /// Supplies high-level client defaults to every newly admitted relay.
   pub fn with_relay_options(mut self, options: RelayOptions) -> Self {
     self.connection.idle_timeout = options.keep_alive;
+    if let Some(timeout) = options.connect_timeout {
+      self.connection.connect_timeout = timeout;
+    }
     self.options = Some(options);
     self
   }
@@ -1117,9 +1123,14 @@ impl RelayFactory for WebSocketRelayFactory {
     identity: &RelayIdentity,
     config: &PoolConfig,
   ) -> Result<(Relay<Self::Socket>, Driver), Self::Error> {
-    let (socket, driver) = managed_socket(
+    let connector = match &config.options {
+      Some(options) => options.transport(),
+      None => Arc::new(TokioWebSocketConnector),
+    };
+    let (socket, driver) = managed_socket_with_connector(
       Arc::<str>::from(identity.as_str()),
       config.connection.clone(),
+      connector,
     )
     .map_err(WebSocketRelayFactoryError::Setup)?;
     let relay = Relay::with_config(Nip01Codec::new(socket), config.relay);
